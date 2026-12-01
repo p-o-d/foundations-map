@@ -94,6 +94,7 @@ pub fn draw_station_frame(painter: &Painter, center: Pos2, half: f32, stroke: f3
 
 /// Faceted hexagonal glass badge for static landmarks (anomaly, resource zone).
 /// Highlights with `SELECTION_COLOR` when selected.
+#[allow(dead_code)]
 pub fn draw_static_frame(painter: &Painter, center: Pos2, half: f32, stroke: f32, selected: bool) {
     let col = if selected {
         SELECTION_COLOR

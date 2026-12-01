@@ -1592,15 +1592,16 @@ fn draw_icons_2d(
             icons::draw_hover_ring(painter, item.screen, half, frame_color);
         }
 
-        match item.icon.super_category() {
-            SuperCategory::Station => {
-                icons::draw_station_frame(painter, item.screen, half, stroke, frame_color);
-            }
-            SuperCategory::Ship => {}
-            SuperCategory::Static => {
-                icons::draw_static_frame(painter, item.screen, half, stroke, item.selected);
-            }
-        }
+        icons::draw_icon_frame(
+            painter,
+            item.icon,
+            item.screen,
+            half,
+            stroke,
+            frame_color,
+            item.selected,
+            item.wreck,
+        );
         icons::draw_glyph(
             painter,
             item.icon,
