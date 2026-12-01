@@ -2,7 +2,9 @@ use egui::{Color32, CornerRadius, Margin, Pos2, Sense, Stroke, Vec2};
 use map_domain::filter::MapFilterMode;
 use map_domain::ids::{ObjectId, SectorId};
 use map_domain::universe::Universe;
-use map_domain::world::{EntityId, LiveObjectKind, SnapshotMeta, World};
+use map_domain::world::{
+    EntityId, LiveObjectKind, SnapshotMeta, TradeDirection, TradeOffer, World,
+};
 
 use crate::settings::AppSettings;
 use crate::theme;
@@ -23,8 +25,11 @@ pub struct SearchHit {
     pub accent: Color32,
     pub target: SearchTarget,
     pub score: u8,
+    /// Secondary sort key (higher comes first) so ware offers keep price order.
+    rank_tie: i64,
 }
 
+#[derive(Default)]
 pub struct TopBar {
     pub search_text: String,
     pub search_open: bool,
@@ -32,19 +37,9 @@ pub struct TopBar {
     pub focus_search_next_frame: bool,
     pub settings_open: bool,
     pub shortcuts_open: bool,
-}
-
-impl Default for TopBar {
-    fn default() -> Self {
-        Self {
-            search_text: String::new(),
-            search_open: false,
-            search_cursor: 0,
-            focus_search_next_frame: false,
-            settings_open: false,
-            shortcuts_open: false,
-        }
-    }
+    /// Tracks whether the locale ComboBox inside Settings was open on the
+    /// previous frame so clicking an option never dismisses the Settings popover.
+    settings_locale_combo_was_open: bool,
 }
 
 #[derive(Default)]
@@ -54,6 +49,10 @@ pub struct TopBarResponse {
     pub filter_changed_to: Option<MapFilterMode>,
     pub search_selected: Option<SearchTarget>,
     pub locate_player_clicked: bool,
+    pub switch_to_2d_clicked: bool,
+    pub switch_to_3d_clicked: bool,
+    /// True when clicking outside dismissed an open popover this frame.
+    pub dismissed_popover: bool,
     /// True when the search bar or popovers consumed Escape this frame.
     pub consumed_escape: bool,
 }
@@ -115,76 +114,81 @@ pub fn search_universe(
                 accent: f_col,
                 target: SearchTarget::Sector(sec.id),
                 score,
+                rank_tie: 0,
             });
         }
     }
 
     // 2. Live stations & ships (only when query >= 2 chars to keep snappy)
-    if let Some(world) = world {
-        if q.len() >= 2 {
-            for (&eid, &sector_id) in &world.sectors {
-                if world.parent_of(eid).is_some() {
-                    continue;
-                }
-                let code = world.codes.get(&eid).map(String::as_str).unwrap_or("");
-                let code_lc = code.to_lowercase();
-                let code_match = !code_lc.is_empty() && code_lc.contains(&q);
+    if let Some(world) = world
+        && q.len() >= 2
+    {
+        for (&eid, &sector_id) in &world.sectors {
+            if world.parent_of(eid).is_some() {
+                continue;
+            }
+            let code = world.codes.get(&eid).map(String::as_str).unwrap_or("");
+            let code_lc = code.to_lowercase();
+            let code_match = !code_lc.is_empty() && code_lc.contains(&q);
 
-                let label = crate::colors::resolve_entity_label_without_code(world, universe, eid);
-                let label_lc = label.to_lowercase();
-                let label_match = label_lc.contains(&q);
+            let label = crate::colors::resolve_entity_label_without_code(world, universe, eid);
+            let label_lc = label.to_lowercase();
+            let label_match = label_lc.contains(&q);
 
-                if !code_match && !label_match {
-                    continue;
-                }
+            if !code_match && !label_match {
+                continue;
+            }
 
-                let is_station = matches!(world.kinds.get(&eid), Some(LiveObjectKind::Station));
-                let score = if code_lc == q {
-                    98
-                } else if code_match {
-                    88
-                } else if label_lc.starts_with(&q) {
-                    if is_station { 84 } else { 76 }
-                } else if is_station {
-                    74
-                } else {
-                    62
-                };
+            let is_station = matches!(world.kinds.get(&eid), Some(LiveObjectKind::Station));
+            let score = if code_lc == q {
+                98
+            } else if code_match {
+                88
+            } else if label_lc.starts_with(&q) {
+                if is_station { 84 } else { 76 }
+            } else if is_station {
+                74
+            } else {
+                62
+            };
 
-                let sec_name = universe
-                    .sector(sector_id)
-                    .map(|s| s.name.as_str())
-                    .unwrap_or("Unknown Sector");
-                let f_col = world
-                    .factions
-                    .get(&eid)
-                    .copied()
-                    .map(|fid| crate::colors::faction_color(universe, fid))
-                    .unwrap_or(theme::TEXT_MUTED);
-                let subtitle = if code.is_empty() {
-                    sec_name.to_string()
-                } else {
-                    format!("{code} · {sec_name}")
-                };
+            let sec_name = universe
+                .sector(sector_id)
+                .map(|s| s.name.as_str())
+                .unwrap_or("Unknown Sector");
+            let f_col = world
+                .factions
+                .get(&eid)
+                .copied()
+                .map(|fid| crate::colors::faction_color(universe, fid))
+                .unwrap_or(theme::TEXT_MUTED);
+            let subtitle = if code.is_empty() {
+                sec_name.to_string()
+            } else {
+                format!("{code} · {sec_name}")
+            };
 
-                hits.push(SearchHit {
-                    title: label,
-                    subtitle,
-                    badge: if is_station { "STATION" } else { "SHIP" },
-                    accent: f_col,
-                    target: SearchTarget::LiveEntity {
-                        sector: sector_id,
-                        entity: eid,
-                    },
-                    score,
-                });
+            hits.push(SearchHit {
+                title: label,
+                subtitle,
+                badge: if is_station { "STATION" } else { "SHIP" },
+                accent: f_col,
+                target: SearchTarget::LiveEntity {
+                    sector: sector_id,
+                    entity: eid,
+                },
+                score,
+                rank_tie: 0,
+            });
 
-                // Early cap on raw collection so typing "a" on 13k entities stays instant
-                if hits.len() > 250 {
-                    break;
-                }
+            // Early cap on raw collection so typing "a" on 13k entities stays instant
+            if hits.len() > 250 {
+                break;
             }
         }
+
+        // 2b. Ware Trade Search — stations actively Selling or Buying matching wares
+        hits.extend(search_ware_trades(&q, universe, world));
     }
 
     // 3. Static landmarks / anomalies / gates
@@ -207,15 +211,176 @@ pub fn search_universe(
                             obj: obj.id,
                         },
                         score: 68,
+                        rank_tie: 0,
                     });
                 }
             }
         }
     }
 
-    hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
+    hits.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| b.rank_tie.cmp(&a.rank_tie))
+            .then_with(|| a.title.cmp(&b.title))
+    });
     hits.truncate(limit);
     hits
+}
+
+/// Match ware names/IDs against live station trade offers and return the best
+/// Sellers (lowest price first) and Buyers (highest price first).
+fn search_ware_trades(q: &str, universe: &Universe, world: &World) -> Vec<SearchHit> {
+    if q.len() < 2 || world.trade_offers.is_empty() {
+        return Vec::new();
+    }
+    let q_compact: String = q
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
+        .collect();
+
+    struct TradeCandidate<'a> {
+        score: u8,
+        eid: EntityId,
+        sector_id: SectorId,
+        ware_name: String,
+        offer: &'a TradeOffer,
+    }
+
+    let mut sells: Vec<TradeCandidate<'_>> = Vec::new();
+    let mut buys: Vec<TradeCandidate<'_>> = Vec::new();
+
+    for (&eid, offers) in &world.trade_offers {
+        if world.wreck_entities.contains(&eid) {
+            continue;
+        }
+        let Some(&sector_id) = world.sectors.get(&eid) else {
+            continue;
+        };
+        for offer in offers {
+            match offer.direction {
+                TradeDirection::Sell if offer.amount <= 0 && offer.desired <= 0 => continue,
+                TradeDirection::Buy if offer.desired <= 0 => continue,
+                _ => {}
+            }
+            let ware_display = universe
+                .ware_names
+                .get(&offer.ware_id)
+                .cloned()
+                .unwrap_or_else(|| title_case_ware(&offer.ware_id));
+            let name_lc = ware_display.to_lowercase();
+            let id_lc = offer.ware_id.to_lowercase();
+
+            let score = if name_lc == q || (!q_compact.is_empty() && id_lc == q_compact) {
+                94
+            } else if name_lc.starts_with(q)
+                || (!q_compact.is_empty() && q_compact.len() >= 3 && id_lc.starts_with(&q_compact))
+            {
+                87
+            } else if name_lc.contains(q)
+                || (!q_compact.is_empty() && q_compact.len() >= 3 && id_lc.contains(&q_compact))
+            {
+                80
+            } else {
+                0
+            };
+            if score == 0 {
+                continue;
+            }
+
+            let cand = TradeCandidate {
+                score,
+                eid,
+                sector_id,
+                ware_name: ware_display,
+                offer,
+            };
+            match offer.direction {
+                TradeDirection::Sell => sells.push(cand),
+                TradeDirection::Buy => buys.push(cand),
+            }
+        }
+    }
+
+    // Best sellers: highest match quality, then cheapest price, then highest available stock
+    sells.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.offer.price.cmp(&b.offer.price))
+            .then_with(|| b.offer.amount.cmp(&a.offer.amount))
+    });
+    // Best buyers: highest match quality, then highest buy price, then highest demand
+    buys.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| b.offer.price.cmp(&a.offer.price))
+            .then_with(|| b.offer.desired.cmp(&a.offer.desired))
+    });
+
+    const MAX_PER_SIDE: usize = 6;
+    let mut out = Vec::with_capacity(MAX_PER_SIDE * 2);
+
+    let make_hit = |c: TradeCandidate<'_>, rank_tie: i64| -> SearchHit {
+        let station = crate::colors::resolve_entity_label_without_code(world, universe, c.eid);
+        let sec_name = universe
+            .sector(c.sector_id)
+            .map(|s| s.name.as_str())
+            .unwrap_or("Unknown Sector");
+        let price_txt = theme::format_credits(c.offer.price);
+        let (badge, accent, stock_txt) = match c.offer.direction {
+            TradeDirection::Sell => (
+                "SELLS",
+                theme::WARN_AMBER,
+                format!("{} stock", format_money(c.offer.amount.max(0) as u64)),
+            ),
+            TradeDirection::Buy => (
+                "BUYS",
+                theme::SUCCESS_GREEN,
+                format!("wants {}", format_money(c.offer.desired.max(0) as u64)),
+            ),
+        };
+        SearchHit {
+            title: station,
+            subtitle: format!(
+                "{} · {} · {} · {}",
+                c.ware_name, price_txt, stock_txt, sec_name
+            ),
+            badge,
+            accent,
+            target: SearchTarget::LiveEntity {
+                sector: c.sector_id,
+                entity: c.eid,
+            },
+            score: c.score,
+            rank_tie,
+        }
+    };
+
+    for (i, c) in sells.into_iter().take(MAX_PER_SIDE).enumerate() {
+        // Interleave top sellers & buyers (even ranks for SELLS, odd for BUYS)
+        let rank_tie = ((MAX_PER_SIDE - i) as i64) * 2 + 1;
+        out.push(make_hit(c, rank_tie));
+    }
+    for (i, c) in buys.into_iter().take(MAX_PER_SIDE).enumerate() {
+        let rank_tie = ((MAX_PER_SIDE - i) as i64) * 2;
+        out.push(make_hit(c, rank_tie));
+    }
+    out
+}
+
+fn title_case_ware(ware_id: &str) -> String {
+    ware_id
+        .split('_')
+        .filter(|s| !s.is_empty())
+        .map(|part| {
+            let mut ch = part.chars();
+            match ch.next() {
+                Some(first) => first.to_uppercase().chain(ch).collect::<String>(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 impl TopBar {
@@ -229,6 +394,7 @@ impl TopBar {
         snapshot_error: Option<&str>,
         loading: bool,
         in_3d_mode: bool,
+        has_selected_sector: bool,
         current_filter: MapFilterMode,
         filter_match_count: Option<usize>,
         settings: &mut AppSettings,
@@ -236,10 +402,13 @@ impl TopBar {
         let mut resp = TopBarResponse::default();
         let search_id = ui.make_persistent_id("global-omni-search");
 
-        // Handle Esc closing popovers or search first
+        // Handle Esc closing popovers or search first (unless an inner egui popup
+        // like a ComboBox dropdown is open — let egui dismiss that dropdown first).
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.settings_open {
-                self.settings_open = false;
+                if !ui.ctx().any_popup_open() && !self.settings_locale_combo_was_open {
+                    self.settings_open = false;
+                }
                 resp.consumed_escape = true;
             } else if self.shortcuts_open {
                 self.shortcuts_open = false;
@@ -252,39 +421,155 @@ impl TopBar {
             }
         }
 
+        // Responsive layout breakpoints so 800x600 never clips or overflows
+        let avail_w = ui.available_width();
+        let show_brand_text = avail_w >= 960.0;
+        let show_full_switcher = avail_w >= 1050.0;
+        let show_full_telemetry = avail_w >= 1140.0;
+        let show_player_label = avail_w >= 1280.0;
+        let show_refresh_label = avail_w >= 980.0;
+        let search_w = if avail_w >= 1240.0 {
+            240.0
+        } else if avail_w >= 1050.0 {
+            195.0
+        } else if avail_w >= 860.0 {
+            165.0
+        } else {
+            140.0
+        };
+        let filter_w = if avail_w >= 1140.0 { 134.0 } else { 108.0 };
+
         let mut search_rect = egui::Rect::NOTHING;
         let mut settings_btn_rect = egui::Rect::NOTHING;
         let mut shortcuts_btn_rect = egui::Rect::NOTHING;
 
         ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.spacing_mut().item_spacing.x = if avail_w >= 1050.0 { 8.0 } else { 6.0 };
 
             // ── Brand Mark ────────────────────────────────────────────────
             draw_brand_emblem(ui);
-            ui.label(
-                egui::RichText::new("FOUNDATIONS")
-                    .size(13.0)
-                    .strong()
-                    .color(theme::TEXT_PRIMARY),
-            );
-            ui.add_space(-4.0);
-            ui.label(
-                egui::RichText::new("MAP")
-                    .size(13.0)
-                    .strong()
-                    .color(theme::ACCENT),
-            );
-
-            ui.add_space(6.0);
+            if show_brand_text {
+                ui.label(
+                    egui::RichText::new("FOUNDATIONS")
+                        .size(13.0)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.add_space(-4.0);
+                ui.label(
+                    egui::RichText::new("MAP")
+                        .size(13.0)
+                        .strong()
+                        .color(theme::ACCENT),
+                );
+                ui.add_space(4.0);
+            }
             ui.separator();
-            ui.add_space(2.0);
+
+            // ── Segmented 2D Map | 3D Sector View Switcher ────────────────
+            egui::Frame::new()
+                .fill(theme::BG_DARK)
+                .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::same(2))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+
+                        let map_lbl = if show_full_switcher { "2D Map" } else { "2D" };
+                        let map_active = !in_3d_mode;
+                        let map_btn = ui.add(
+                            egui::Button::new(
+                                egui::RichText::new(map_lbl).size(11.5).strong().color(
+                                    if map_active {
+                                        theme::ACCENT
+                                    } else {
+                                        theme::TEXT_SECONDARY
+                                    },
+                                ),
+                            )
+                            .fill(if map_active {
+                                theme::ACCENT_SOFT
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(if map_active {
+                                Stroke::new(1.0, theme::with_alpha(theme::ACCENT, 150))
+                            } else {
+                                Stroke::NONE
+                            })
+                            .corner_radius(CornerRadius::same(5))
+                            .min_size(Vec2::new(0.0, 22.0)),
+                        );
+                        if map_btn
+                            .on_hover_text("2D Universe Map (Esc from 3D)")
+                            .clicked()
+                            && in_3d_mode
+                        {
+                            resp.switch_to_2d_clicked = true;
+                        }
+
+                        let sec_lbl = if show_full_switcher {
+                            "3D Sector"
+                        } else {
+                            "3D"
+                        };
+                        let sec_active = in_3d_mode;
+                        let can_enter_3d = in_3d_mode || has_selected_sector;
+                        let sec_btn = ui.add_enabled(
+                            can_enter_3d,
+                            egui::Button::new(
+                                egui::RichText::new(sec_lbl).size(11.5).strong().color(
+                                    if sec_active {
+                                        theme::ACCENT
+                                    } else if can_enter_3d {
+                                        theme::TEXT_PRIMARY
+                                    } else {
+                                        theme::TEXT_FAINT
+                                    },
+                                ),
+                            )
+                            .fill(if sec_active {
+                                theme::ACCENT_SOFT
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(if sec_active {
+                                Stroke::new(1.0, theme::with_alpha(theme::ACCENT, 150))
+                            } else {
+                                Stroke::NONE
+                            })
+                            .corner_radius(CornerRadius::same(5))
+                            .min_size(Vec2::new(0.0, 22.0)),
+                        );
+                        let sec_tip = if can_enter_3d {
+                            "3D Sector Holotable (Enter)"
+                        } else {
+                            "Select a sector on the 2D map first"
+                        };
+                        if sec_btn
+                            .on_hover_text(sec_tip)
+                            .on_disabled_hover_text(sec_tip)
+                            .clicked()
+                            && !in_3d_mode
+                            && has_selected_sector
+                        {
+                            resp.switch_to_3d_clicked = true;
+                        }
+                    });
+                });
 
             // ── Global Omni-Search Input ──────────────────────────────────
+            let search_hint = if avail_w >= 1050.0 {
+                "⌕ Search sectors, stations, wares… (/)"
+            } else {
+                "⌕ Search map & wares… (/)"
+            };
             let search_out = ui.add(
                 egui::TextEdit::singleline(&mut self.search_text)
                     .id(search_id)
-                    .hint_text("⌕ Search sectors, stations, ships, codes… (/)")
-                    .desired_width(250.0)
+                    .hint_text(search_hint)
+                    .desired_width(search_w)
                     .margin(Margin::symmetric(8, 4)),
             );
             search_rect = search_out.rect;
@@ -299,8 +584,8 @@ impl TopBar {
                 self.search_cursor = 0;
             }
 
-            if !self.search_text.is_empty() {
-                if ui
+            if !self.search_text.is_empty()
+                && ui
                     .add(
                         egui::Button::new(
                             egui::RichText::new("✕").size(10.5).color(theme::TEXT_MUTED),
@@ -312,21 +597,19 @@ impl TopBar {
                     )
                     .on_hover_text("Clear search")
                     .clicked()
-                {
-                    self.search_text.clear();
-                    self.search_open = false;
-                }
+            {
+                self.search_text.clear();
+                self.search_open = false;
             }
 
-            // ── Map Filter Selector (highlighted when active) ─────────────
-            ui.add_space(4.0);
-            let filter_active = current_filter != MapFilterMode::Normal;
-            let filter_label = match (filter_active, filter_match_count) {
-                (true, Some(n)) => format!("{} ({})", current_filter.label(), n),
-                _ => current_filter.label().to_string(),
-            };
-            let mut chosen_filter = current_filter;
-            ui.add_enabled_ui(!in_3d_mode, |ui| {
+            // ── Map Filter Selector (only shown in 2D Universe Map mode) ──
+            if !in_3d_mode {
+                let filter_active = current_filter != MapFilterMode::Normal;
+                let filter_label = match (filter_active, filter_match_count) {
+                    (true, Some(n)) => format!("{} ({})", current_filter.label(), n),
+                    _ => current_filter.label().to_string(),
+                };
+                let mut chosen_filter = current_filter;
                 let text = if filter_active {
                     egui::RichText::new(filter_label)
                         .size(12.0)
@@ -338,28 +621,29 @@ impl TopBar {
                         .color(theme::TEXT_SECONDARY)
                 };
                 egui::ComboBox::from_id_salt("filter-dropdown")
-                    .width(138.0)
+                    .width(filter_w)
                     .selected_text(text)
                     .show_ui(ui, |ui| {
                         for mode in MapFilterMode::all() {
                             ui.selectable_value(&mut chosen_filter, mode, mode.label());
                         }
                     });
-            });
-            if chosen_filter != current_filter {
-                resp.filter_changed_to = Some(chosen_filter);
-            }
-            if filter_active && !in_3d_mode {
-                if ui
-                    .add(
-                        egui::Button::new(egui::RichText::new("✕").size(10.0).color(theme::ACCENT))
+                if chosen_filter != current_filter {
+                    resp.filter_changed_to = Some(chosen_filter);
+                }
+                if filter_active
+                    && ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("✕").size(10.0).color(theme::ACCENT),
+                            )
                             .fill(theme::ACCENT_SOFT)
                             .stroke(Stroke::new(1.0, theme::with_alpha(theme::ACCENT, 120)))
                             .corner_radius(CornerRadius::same(5))
                             .min_size(Vec2::new(22.0, 22.0)),
-                    )
-                    .on_hover_text("Clear map filter (1)")
-                    .clicked()
+                        )
+                        .on_hover_text("Clear map filter (1)")
+                        .clicked()
                 {
                     resp.filter_changed_to = Some(MapFilterMode::Normal);
                 }
@@ -435,19 +719,24 @@ impl TopBar {
                     self.shortcuts_open = false;
                 }
 
-                // Refresh save button
+                // Refresh save button (compact icon-only at narrow widths)
+                let refresh_lbl = if show_refresh_label {
+                    "↻ Refresh"
+                } else {
+                    "↻"
+                };
                 if ui
                     .add_enabled(
                         !loading,
                         egui::Button::new(
-                            egui::RichText::new("↻ Refresh")
+                            egui::RichText::new(refresh_lbl)
                                 .size(12.0)
                                 .color(theme::TEXT_PRIMARY),
                         )
                         .fill(theme::BG_WIDGET)
                         .stroke(Stroke::new(1.0, theme::BORDER))
                         .corner_radius(CornerRadius::same(6))
-                        .min_size(Vec2::new(0.0, 26.0)),
+                        .min_size(Vec2::new(26.0, 26.0)),
                     )
                     .on_hover_text("Reload latest X4 savegame (R / F5)")
                     .clicked()
@@ -455,38 +744,55 @@ impl TopBar {
                     resp.refresh_clicked = true;
                 }
 
-                ui.add_space(4.0);
-
-                // Telemetry / Loading / Error status
+                // Telemetry / Loading / Error status (responsive at narrow widths)
                 if loading {
-                    egui::Frame::new()
-                        .fill(theme::ACCENT_SOFT)
-                        .stroke(Stroke::new(1.0, theme::with_alpha(theme::ACCENT, 120)))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(8, 3))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.add(egui::Spinner::new().size(13.0).color(theme::ACCENT));
-                                ui.label(
-                                    egui::RichText::new(if snapshot.is_some() {
-                                        "Reloading save…"
-                                    } else {
-                                        "Loading save…"
-                                    })
-                                    .size(11.5)
-                                    .color(theme::ACCENT),
+                    if show_full_telemetry {
+                        egui::Frame::new()
+                            .fill(theme::ACCENT_SOFT)
+                            .stroke(Stroke::new(1.0, theme::with_alpha(theme::ACCENT, 120)))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.with_layout(
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Spinner::new().size(13.0).color(theme::ACCENT),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(if snapshot.is_some() {
+                                                "Reloading save…"
+                                            } else {
+                                                "Loading save…"
+                                            })
+                                            .size(11.5)
+                                            .color(theme::ACCENT),
+                                        );
+                                    },
                                 );
                             });
-                        });
+                    } else {
+                        ui.add(egui::Spinner::new().size(15.0).color(theme::ACCENT))
+                            .on_hover_text(if snapshot.is_some() {
+                                "Reloading save…"
+                            } else {
+                                "Loading save…"
+                            });
+                    }
                 } else if let Some(err) = snapshot_error {
                     egui::Frame::new()
                         .fill(theme::with_alpha(theme::DANGER_RED, 28))
                         .stroke(Stroke::new(1.0, theme::with_alpha(theme::DANGER_RED, 130)))
                         .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(8, 3))
+                        .inner_margin(Margin::symmetric(7, 3))
                         .show(ui, |ui| {
+                            let msg = if show_full_telemetry {
+                                "⚠ Save load failed"
+                            } else {
+                                "⚠"
+                            };
                             ui.label(
-                                egui::RichText::new("⚠ Save load failed")
+                                egui::RichText::new(msg)
                                     .size(11.5)
                                     .strong()
                                     .color(theme::DANGER_RED),
@@ -494,53 +800,80 @@ impl TopBar {
                             .on_hover_text(err);
                         });
                 } else if let Some(meta) = snapshot {
-                    // Snapshot age pill
-                    egui::Frame::new()
-                        .fill(theme::BG_DARK)
-                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(8, 3))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                ui.label(
-                                    egui::RichText::new("●")
-                                        .size(9.0)
-                                        .color(theme::SUCCESS_GREEN),
-                                );
-                                ui.label(
-                                    egui::RichText::new(format_age(meta.mtime))
-                                        .size(11.5)
-                                        .color(theme::TEXT_SECONDARY),
-                                );
-                                ui.label(egui::RichText::new("·").color(theme::TEXT_FAINT));
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{} Cr",
-                                        format_money(meta.player_money)
-                                    ))
-                                    .size(11.5)
-                                    .monospace()
-                                    .color(theme::TEXT_PRIMARY),
-                                );
-                                ui.label(egui::RichText::new("·").color(theme::TEXT_FAINT));
-                                ui.label(
-                                    egui::RichText::new(theme::format_game_time(
-                                        meta.game_time_seconds as f64,
-                                    ))
-                                    .size(11.5)
-                                    .monospace()
-                                    .color(theme::TEXT_SECONDARY),
+                    let age_txt = format_age(meta.mtime);
+                    let money_txt = format!("{} Cr", format_money(meta.player_money));
+                    let time_txt = theme::format_game_time(meta.game_time_seconds as f64);
+
+                    if show_full_telemetry {
+                        egui::Frame::new()
+                            .fill(theme::BG_DARK)
+                            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.with_layout(
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.label(
+                                            egui::RichText::new("●")
+                                                .size(9.0)
+                                                .color(theme::SUCCESS_GREEN),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(&age_txt)
+                                                .size(11.5)
+                                                .color(theme::TEXT_SECONDARY),
+                                        );
+                                        ui.label(egui::RichText::new("·").color(theme::TEXT_FAINT));
+                                        ui.label(
+                                            egui::RichText::new(&money_txt)
+                                                .size(11.5)
+                                                .monospace()
+                                                .color(theme::TEXT_PRIMARY),
+                                        );
+                                        ui.label(egui::RichText::new("·").color(theme::TEXT_FAINT));
+                                        ui.label(
+                                            egui::RichText::new(&time_txt)
+                                                .size(11.5)
+                                                .monospace()
+                                                .color(theme::TEXT_SECONDARY),
+                                        );
+                                    },
                                 );
                             });
-                        });
+                    } else {
+                        // Compact live status dot with full telemetry on hover
+                        let tip =
+                            format!("Save: {age_txt}\nCredits: {money_txt}\nPlaytime: {time_txt}");
+                        egui::Frame::new()
+                            .fill(theme::BG_DARK)
+                            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(6, 4))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new("●")
+                                        .size(9.5)
+                                        .color(theme::SUCCESS_GREEN),
+                                )
+                                .on_hover_text(tip);
+                            });
+                    }
 
-                    // Clickable Player Location pill (jumps straight to player's sector)
+                    // Clickable Player Location button (full pill wide, compact ◎ icon narrow)
                     if !meta.player_location_name.is_empty() {
+                        let loc_lbl = if show_player_label {
+                            format!("◎ {}", meta.player_location_name)
+                        } else {
+                            "◎".to_string()
+                        };
+                        let loc_tip =
+                            format!("Jump to player sector: {}", meta.player_location_name);
                         if ui
                             .add(
                                 egui::Button::new(
-                                    egui::RichText::new(format!("◎ {}", meta.player_location_name))
+                                    egui::RichText::new(loc_lbl)
                                         .size(11.5)
                                         .color(theme::PLAYER_CYAN),
                                 )
@@ -550,15 +883,15 @@ impl TopBar {
                                     theme::with_alpha(theme::PLAYER_CYAN, 110),
                                 ))
                                 .corner_radius(CornerRadius::same(6))
-                                .min_size(Vec2::new(0.0, 24.0)),
+                                .min_size(Vec2::new(26.0, 24.0)),
                             )
-                            .on_hover_text("Jump to player's current sector")
+                            .on_hover_text(loc_tip)
                             .clicked()
                         {
                             resp.locate_player_clicked = true;
                         }
                     }
-                } else {
+                } else if show_full_telemetry {
                     ui.label(
                         egui::RichText::new("No save loaded")
                             .size(11.5)
@@ -567,6 +900,8 @@ impl TopBar {
                 }
             });
         });
+
+        let screen = ui.ctx().content_rect();
 
         // ── Floating Omni-Search Results Popover ──────────────────────────
         if self.search_open && !self.search_text.trim().is_empty() {
@@ -593,36 +928,40 @@ impl TopBar {
                 }
             }
 
-            let popup_pos = Pos2::new(search_rect.left(), search_rect.bottom() + 6.0);
+            let pop_w = 400.0_f32.min((screen.width() - 24.0).max(240.0));
+            let pop_x = search_rect.left().clamp(
+                screen.left() + 10.0,
+                (screen.right() - pop_w - 14.0).max(10.0),
+            );
+            let popup_pos = Pos2::new(pop_x, search_rect.bottom() + 6.0);
+            let max_scroll_h = (screen.bottom() - popup_pos.y - 28.0).clamp(160.0, 380.0);
+
             let area_resp = egui::Area::new(egui::Id::new("omni-search-popover"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(popup_pos)
                 .show(ui.ctx(), |ui| {
-                    theme::hud_frame()
+                    theme::popover_frame()
                         .inner_margin(Margin::same(6))
                         .show(ui, |ui| {
-                            ui.set_width(360.0);
+                            ui.set_width(pop_w);
                             if hits.is_empty() {
                                 ui.add_space(6.0);
                                 ui.label(
-                                    egui::RichText::new("No matching sectors, stations, or ships.")
-                                        .size(12.0)
-                                        .color(theme::TEXT_MUTED),
+                                    egui::RichText::new(
+                                        "No matching sectors, stations, ships, or wares.",
+                                    )
+                                    .size(12.0)
+                                    .color(theme::TEXT_MUTED),
                                 );
                                 ui.add_space(6.0);
                             } else {
-                                egui::ScrollArea::vertical()
-                                    .max_height(360.0)
-                                    .show(ui, |ui| {
+                                egui::ScrollArea::vertical().max_height(max_scroll_h).show(
+                                    ui,
+                                    |ui| {
                                         for (idx, hit) in hits.iter().enumerate() {
-                                            let is_cur = idx == self.search_cursor;
-                                            let row_fill = if is_cur {
-                                                theme::BG_HOVER
-                                            } else {
-                                                Color32::TRANSPARENT
-                                            };
+                                            let bg_idx = ui.painter().add(egui::Shape::Noop);
                                             let row = egui::Frame::new()
-                                                .fill(row_fill)
+                                                .fill(Color32::TRANSPARENT)
                                                 .corner_radius(CornerRadius::same(6))
                                                 .inner_margin(Margin::symmetric(8, 5))
                                                 .show(ui, |ui| {
@@ -633,20 +972,41 @@ impl TopBar {
                                                                 .size(9.0)
                                                                 .color(hit.accent),
                                                         );
-                                                        ui.vertical(|ui| {
-                                                            ui.spacing_mut().item_spacing.y = 1.0;
-                                                            ui.label(
-                                                                egui::RichText::new(&hit.title)
-                                                                    .size(12.5)
-                                                                    .strong()
-                                                                    .color(theme::TEXT_PRIMARY),
-                                                            );
-                                                            ui.label(
-                                                                egui::RichText::new(&hit.subtitle)
-                                                                    .size(10.5)
-                                                                    .color(theme::TEXT_MUTED),
-                                                            );
-                                                        });
+                                                        let text_w = (ui.available_width() - 78.0)
+                                                            .max(120.0);
+                                                        ui.allocate_ui_with_layout(
+                                                            Vec2::new(text_w, 0.0),
+                                                            egui::Layout::top_down(
+                                                                egui::Align::LEFT,
+                                                            ),
+                                                            |ui| {
+                                                                ui.spacing_mut().item_spacing.y =
+                                                                    1.0;
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(
+                                                                            &hit.title,
+                                                                        )
+                                                                        .size(12.5)
+                                                                        .strong()
+                                                                        .color(theme::TEXT_PRIMARY),
+                                                                    )
+                                                                    .truncate()
+                                                                    .selectable(false),
+                                                                );
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(
+                                                                            &hit.subtitle,
+                                                                        )
+                                                                        .size(10.5)
+                                                                        .color(theme::TEXT_MUTED),
+                                                                    )
+                                                                    .truncate()
+                                                                    .selectable(false),
+                                                                );
+                                                            },
+                                                        );
                                                         ui.with_layout(
                                                             egui::Layout::right_to_left(
                                                                 egui::Align::Center,
@@ -666,6 +1026,20 @@ impl TopBar {
                                                     egui::CursorIcon::PointingHand,
                                                 );
                                             }
+                                            if idx == self.search_cursor || click.hovered() {
+                                                ui.painter().set(
+                                                    bg_idx,
+                                                    egui::Shape::Rect(
+                                                        egui::epaint::RectShape::new(
+                                                            row.response.rect,
+                                                            CornerRadius::same(6),
+                                                            theme::BG_HOVER,
+                                                            Stroke::new(1.0, theme::BORDER_SUBTLE),
+                                                            egui::StrokeKind::Inside,
+                                                        ),
+                                                    ),
+                                                );
+                                            }
                                             if click.clicked() {
                                                 resp.search_selected = Some(hit.target.clone());
                                                 self.search_open = false;
@@ -673,33 +1047,39 @@ impl TopBar {
                                                 ui.memory_mut(|m| m.surrender_focus(search_id));
                                             }
                                         }
-                                    });
+                                    },
+                                );
                             }
                         });
                 });
 
             // Close popover on click outside search bar & popover
-            if ui.input(|i| i.pointer.any_click()) {
-                if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                    if !search_rect.contains(pos) && !area_resp.response.rect.contains(pos) {
-                        self.search_open = false;
-                    }
-                }
+            if ui.input(|i| i.pointer.any_click())
+                && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+                && !search_rect.contains(pos)
+                && !area_resp.response.rect.contains(pos)
+            {
+                self.search_open = false;
+                resp.dismissed_popover = true;
             }
         }
 
         // ── Settings Popover ──────────────────────────────────────────────
         if self.settings_open {
-            let pop_w = 270.0;
+            let pop_w = 270.0_f32.min((screen.width() - 28.0).max(220.0));
             let pos = Pos2::new(
-                (settings_btn_rect.right() - pop_w).max(12.0),
+                (settings_btn_rect.right() - pop_w).clamp(
+                    screen.left() + 10.0,
+                    (screen.right() - pop_w - 14.0).max(10.0),
+                ),
                 settings_btn_rect.bottom() + 8.0,
             );
+            let mut locale_combo_open = false;
             let area = egui::Area::new(egui::Id::new("settings-popover"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(pos)
                 .show(ui.ctx(), |ui| {
-                    theme::hud_frame()
+                    theme::popover_frame()
                         .inner_margin(Margin::same(12))
                         .show(ui, |ui| {
                             ui.set_width(pop_w);
@@ -717,17 +1097,20 @@ impl TopBar {
                             ui.add_space(3.0);
                             let mut chosen = settings.locale;
                             ui.add_enabled_ui(!loading, |ui| {
-                                egui::ComboBox::from_id_salt("settings-locale-dropdown")
-                                    .width(pop_w - 8.0)
-                                    .selected_text(map_io::game_path::locale_display_name(
-                                        settings.locale,
-                                    ))
-                                    .show_ui(ui, |ui| {
-                                        for &id in &universe.available_locales {
-                                            let label = map_io::game_path::locale_display_name(id);
-                                            ui.selectable_value(&mut chosen, id, label);
-                                        }
-                                    });
+                                let combo =
+                                    egui::ComboBox::from_id_salt("settings-locale-dropdown")
+                                        .width(pop_w - 8.0)
+                                        .selected_text(map_io::game_path::locale_display_name(
+                                            settings.locale,
+                                        ))
+                                        .show_ui(ui, |ui| {
+                                            for &id in &universe.available_locales {
+                                                let label =
+                                                    map_io::game_path::locale_display_name(id);
+                                                ui.selectable_value(&mut chosen, id, label);
+                                            }
+                                        });
+                                locale_combo_open = combo.inner.is_some();
                             });
                             if chosen != settings.locale {
                                 resp.locale_changed_to = Some(chosen);
@@ -763,48 +1146,57 @@ impl TopBar {
                                 "Persistent gate destination tags",
                             );
 
-                            if let Some(meta) = snapshot {
-                                if !meta.game_version.is_empty() {
-                                    ui.add_space(8.0);
-                                    ui.separator();
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "X4 Save Version: v{}",
-                                            meta.game_version
-                                        ))
-                                        .size(11.0)
-                                        .color(theme::TEXT_MUTED),
-                                    );
-                                }
+                            if let Some(meta) = snapshot
+                                && !meta.game_version.is_empty()
+                            {
+                                ui.add_space(8.0);
+                                ui.separator();
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "X4 Save Version: v{}",
+                                        meta.game_version
+                                    ))
+                                    .size(11.0)
+                                    .color(theme::TEXT_MUTED),
+                                );
                             }
                         });
                 });
 
-            if ui.input(|i| i.pointer.any_click()) {
-                if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
-                    if !settings_btn_rect.contains(p) && !area.response.rect.contains(p) {
-                        // Don't close if clicking inside an open ComboBox popup
-                        if !ui.ctx().is_pointer_over_egui() {
-                            self.settings_open = false;
-                        }
-                    }
-                }
+            // Close Settings on click outside UNLESS the locale ComboBox popup is
+            // (or just was) open — clicking a dropdown item must never dismiss Settings!
+            if ui.input(|i| i.pointer.any_click())
+                && let Some(p) = ui.input(|i| i.pointer.interact_pos())
+                && !settings_btn_rect.contains(p)
+                && !area.response.rect.contains(p)
+                && !locale_combo_open
+                && !self.settings_locale_combo_was_open
+                && !ui.ctx().any_popup_open()
+            {
+                self.settings_open = false;
+                resp.dismissed_popover = true;
             }
+            self.settings_locale_combo_was_open = locale_combo_open;
+        } else {
+            self.settings_locale_combo_was_open = false;
         }
 
         // ── Keyboard Shortcuts Popover ────────────────────────────────────
         if self.shortcuts_open {
-            let pop_w = 275.0;
+            let pop_w = 275.0_f32.min((screen.width() - 28.0).max(220.0));
             let pos = Pos2::new(
-                (shortcuts_btn_rect.right() - pop_w).max(12.0),
+                (shortcuts_btn_rect.right() - pop_w).clamp(
+                    screen.left() + 10.0,
+                    (screen.right() - pop_w - 14.0).max(10.0),
+                ),
                 shortcuts_btn_rect.bottom() + 8.0,
             );
             let area = egui::Area::new(egui::Id::new("shortcuts-popover"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(pos)
                 .show(ui.ctx(), |ui| {
-                    theme::hud_frame()
+                    theme::popover_frame()
                         .inner_margin(Margin::same(12))
                         .show(ui, |ui| {
                             ui.set_width(pop_w);
@@ -819,7 +1211,7 @@ impl TopBar {
                             ui.add_space(6.0);
 
                             let shortcuts = [
-                                ("Ctrl+F / /", "Global omni-search"),
+                                ("Ctrl+F / /", "Omni-search (sectors, wares…)"),
                                 ("Esc", "Clear selection / Exit 3D"),
                                 ("Enter", "Open 3D view for sector"),
                                 ("F / 0", "Fit universe map or 3D sector"),
@@ -854,12 +1246,13 @@ impl TopBar {
                         });
                 });
 
-            if ui.input(|i| i.pointer.any_click()) {
-                if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
-                    if !shortcuts_btn_rect.contains(p) && !area.response.rect.contains(p) {
-                        self.shortcuts_open = false;
-                    }
-                }
+            if ui.input(|i| i.pointer.any_click())
+                && let Some(p) = ui.input(|i| i.pointer.interact_pos())
+                && !shortcuts_btn_rect.contains(p)
+                && !area.response.rect.contains(p)
+            {
+                self.shortcuts_open = false;
+                resp.dismissed_popover = true;
             }
         }
 
@@ -903,17 +1296,7 @@ fn format_age(mtime: std::time::SystemTime) -> String {
 
 /// Integer thousands separator with commas.
 fn format_money(n: u64) -> String {
-    let s = n.to_string();
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len + len / 3);
-    for (i, &b) in bytes.iter().enumerate() {
-        if i > 0 && (len - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(b as char);
-    }
-    out
+    theme::fmt_thousands(n)
 }
 
 #[cfg(test)]
@@ -929,8 +1312,10 @@ mod tests {
 
     #[test]
     fn search_text_can_be_set() {
-        let mut bar = TopBar::default();
-        bar.search_text = "argon".into();
+        let bar = TopBar {
+            search_text: "argon".into(),
+            ..Default::default()
+        };
         assert_eq!(bar.search_text, "argon");
     }
 
@@ -996,6 +1381,95 @@ mod tests {
                 entity: 42
             }
         );
+    }
+
+    #[test]
+    fn search_universe_finds_ware_buyers_and_sellers_ranked_by_price() {
+        let mut u = Universe::default();
+        u.sectors.push(Sector {
+            id: SectorId(1),
+            name: "Argon Prime".into(),
+            map_position: glam::Vec2::ZERO,
+            faction: None,
+            static_objects: vec![],
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+        });
+        u.ware_names.insert("hullparts".into(), "Hull Parts".into());
+
+        let mut w = World::new();
+        for (eid, name) in [
+            (10, "Cheap Factory"),
+            (11, "Pricey Factory"),
+            (12, "Shipyard Buyer"),
+        ] {
+            w.insert_entity(
+                eid,
+                name.into(),
+                LiveObjectKind::Station,
+                None,
+                glam::Vec3::ZERO,
+                SectorId(1),
+                None,
+                None,
+            );
+        }
+        w.trade_offers.insert(
+            10,
+            vec![TradeOffer {
+                ware_id: "hullparts".into(),
+                direction: TradeDirection::Sell,
+                price: 180,
+                amount: 4200,
+                desired: 5000,
+            }],
+        );
+        w.trade_offers.insert(
+            11,
+            vec![TradeOffer {
+                ware_id: "hullparts".into(),
+                direction: TradeDirection::Sell,
+                price: 250,
+                amount: 1200,
+                desired: 5000,
+            }],
+        );
+        w.trade_offers.insert(
+            12,
+            vec![TradeOffer {
+                ware_id: "hullparts".into(),
+                direction: TradeDirection::Buy,
+                price: 265,
+                amount: 0,
+                desired: 3000,
+            }],
+        );
+
+        let hits = search_universe("hull parts", &u, Some(&w), 10);
+        assert_eq!(hits.len(), 3);
+        // Cheapest seller ranks above pricier seller
+        let sell_targets: Vec<EntityId> = hits
+            .iter()
+            .filter(|h| h.badge == "SELLS")
+            .filter_map(|h| match h.target {
+                SearchTarget::LiveEntity { entity, .. } => Some(entity),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sell_targets, vec![10, 11]);
+        // Buyer is surfaced with BUYS badge and price/stock/sector subtitle
+        let buy_hit = hits.iter().find(|h| h.badge == "BUYS").expect("buy hit");
+        assert_eq!(
+            buy_hit.target,
+            SearchTarget::LiveEntity {
+                sector: SectorId(1),
+                entity: 12
+            }
+        );
+        assert!(buy_hit.subtitle.contains("Hull Parts"));
+        assert!(buy_hit.subtitle.contains("265 Cr"));
+        assert!(buy_hit.subtitle.contains("Argon Prime"));
     }
 
     #[test]

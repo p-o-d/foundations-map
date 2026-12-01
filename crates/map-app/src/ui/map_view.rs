@@ -82,13 +82,13 @@ fn filter_tooltip_ui(
                                 .color(theme::TEXT_MUTED),
                         );
                     }
-                    if let Some(fid) = world.factions.get(eid) {
-                        if Some(*fid) != ownerless_fid {
-                            let f_col = crate::colors::faction_color(universe, *fid);
-                            let f_name = crate::colors::faction_name(universe, *fid);
-                            ui.label(egui::RichText::new("·").color(theme::TEXT_FAINT));
-                            ui.label(egui::RichText::new(f_name).size(11.0).color(f_col));
-                        }
+                    if let Some(fid) = world.factions.get(eid)
+                        && Some(*fid) != ownerless_fid
+                    {
+                        let f_col = crate::colors::faction_color(universe, *fid);
+                        let f_name = crate::colors::faction_name(universe, *fid);
+                        ui.label(egui::RichText::new("·").color(theme::TEXT_FAINT));
+                        ui.label(egui::RichText::new(f_name).size(11.0).color(f_col));
                     }
                 });
             }
@@ -144,16 +144,16 @@ fn normal_tooltip_ui(
             theme::pill_badge(ui, "YOU", theme::PLAYER_CYAN);
         }
     });
-    if let Some(cid) = sector.cluster_id {
-        if let Some(cl) = universe.clusters.iter().find(|c| c.id == cid) {
-            if !cl.name.is_empty() && cl.name != sector.name {
-                ui.label(
-                    egui::RichText::new(&cl.name)
-                        .size(10.5)
-                        .color(theme::TEXT_MUTED),
-                );
-            }
-        }
+    if let Some(cid) = sector.cluster_id
+        && let Some(cl) = universe.clusters.iter().find(|c| c.id == cid)
+        && !cl.name.is_empty()
+        && cl.name != sector.name
+    {
+        ui.label(
+            egui::RichText::new(&cl.name)
+                .size(10.5)
+                .color(theme::TEXT_MUTED),
+        );
     }
     if let Some(fid) = sector.faction {
         let f_col = crate::colors::faction_color(universe, fid);
@@ -372,6 +372,7 @@ pub struct MapView {
     pub pan: Vec2,
     pub zoom: f32,
     min_zoom: f32,
+    fit_zoom: f32,
     fit_pending: bool,
     last_rect_size: Vec2,
 
@@ -383,6 +384,10 @@ pub struct MapView {
     // Cached obstacle-avoiding connection routes in universe space
     route_cache_key: (usize, usize),
     cached_routes: Vec<CachedRoute>,
+
+    // Screen rects occupied by floating HUD overlays on the previous frame,
+    // used to block hover/drag/click-through onto the underlying map canvas.
+    last_hud_rects: Vec<Rect>,
 }
 
 impl Default for MapView {
@@ -391,6 +396,7 @@ impl Default for MapView {
             pan: Vec2::ZERO,
             zoom: 4.0,
             min_zoom: 1.0,
+            fit_zoom: 4.0,
             fit_pending: true,
             last_rect_size: Vec2::ZERO,
             anim_goal_pan: None,
@@ -398,6 +404,7 @@ impl Default for MapView {
             pending_focus_sector: None,
             route_cache_key: (0, 0),
             cached_routes: Vec::new(),
+            last_hud_rects: Vec::new(),
         }
     }
 }
@@ -455,6 +462,7 @@ impl MapView {
         let margin = 0.14;
         self.zoom = ((rect.width() / span_x).min(rect.height() / span_z) * (1.0 - margin))
             .clamp(1.0, 400.0);
+        self.fit_zoom = self.zoom;
         self.min_zoom = (self.zoom * 0.75).max(0.5);
         let cx = (min_x + max_x) / 2.0;
         let cz = (min_z + max_z) / 2.0;
@@ -540,19 +548,19 @@ impl MapView {
         self.last_rect_size = rect.size();
 
         // Resolve pending focus_sector into smooth animation goals
-        if let Some(target_sid) = self.pending_focus_sector.take() {
-            if let Some(sec) = universe.sector(target_sid) {
-                let target_zoom = self.zoom.max(11.0).clamp(self.min_zoom, 400.0);
-                let hex_r = (target_zoom * 3.0).clamp(12.0, 80.0);
-                let off =
-                    hex_offset_pixels(sec.index_in_cluster, sec.cluster_sector_count, hex_r * 2.0);
-                let goal_pan = Vec2::new(
-                    -sec.map_position.x * target_zoom - off.x,
-                    sec.map_position.y * target_zoom - off.y,
-                );
-                self.anim_goal_zoom = Some(target_zoom);
-                self.anim_goal_pan = Some(goal_pan);
-            }
+        if let Some(target_sid) = self.pending_focus_sector.take()
+            && let Some(sec) = universe.sector(target_sid)
+        {
+            let target_zoom = self.zoom.max(11.0).clamp(self.min_zoom, 400.0);
+            let hex_r = (target_zoom * 3.0).clamp(12.0, 80.0);
+            let off =
+                hex_offset_pixels(sec.index_in_cluster, sec.cluster_sector_count, hex_r * 2.0);
+            let goal_pan = Vec2::new(
+                -sec.map_position.x * target_zoom - off.x,
+                sec.map_position.y * target_zoom - off.y,
+            );
+            self.anim_goal_zoom = Some(target_zoom);
+            self.anim_goal_pan = Some(goal_pan);
         }
 
         // Smooth animated pan/zoom tick
@@ -613,34 +621,8 @@ impl MapView {
             })
             .collect();
 
-        // Hit detection (hover + click + double-click)
+        // Hit detection helper (ignore pointer positions over floating HUD pills)
         let hit_r = hex_r + 3.0;
-        let hovered_sector: Option<SectorId> = response.hover_pos().and_then(|ptr| {
-            sector_screens
-                .iter()
-                .filter(|(_, p)| (*p - ptr).length() < hit_r)
-                .min_by(|(_, a), (_, b)| {
-                    (*a - ptr)
-                        .length()
-                        .partial_cmp(&(*b - ptr).length())
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .map(|(id, _)| *id)
-        });
-
-        if hovered_sector.is_some() && !response.dragged() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-
-        let clicked_pos = response
-            .clicked()
-            .then(|| response.interact_pointer_pos())
-            .flatten();
-        let dbl_clicked_pos = response
-            .double_clicked()
-            .then(|| response.interact_pointer_pos())
-            .flatten();
-
         let pick_at = |ptr: Pos2| -> Option<SectorId> {
             sector_screens
                 .iter()
@@ -653,8 +635,14 @@ impl MapView {
                 })
                 .map(|(id, _)| *id)
         };
-        let clicked_sector = clicked_pos.and_then(pick_at);
-        let double_clicked_sector = dbl_clicked_pos.and_then(pick_at);
+        let effective_hover_pos = response
+            .hover_pos()
+            .filter(|p| !self.last_hud_rects.iter().any(|r| r.contains(*p)));
+        let hovered_sector: Option<SectorId> = effective_hover_pos.and_then(pick_at);
+
+        if hovered_sector.is_some() && !response.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
 
         // ── 2. Multi-Sector Cluster Hexagons ──────────────────────────────
         let mut cluster_sector_counts: HashMap<ClusterId, u32> = HashMap::new();
@@ -763,6 +751,12 @@ impl MapView {
         }
 
         // ── 4. Sector Hexagons, Beacons, Labels & Count Badges ────────────
+        let cluster_names: HashMap<ClusterId, &str> = universe
+            .clusters
+            .iter()
+            .map(|c| (c.id, c.name.as_str()))
+            .collect();
+
         for (sector, &(_, screen_pos)) in universe.sectors.iter().zip(sector_screens.iter()) {
             if !rect.expand(hex_r + 60.0).contains(screen_pos) {
                 continue;
@@ -856,6 +850,52 @@ impl MapView {
                 Stroke::new(border_width, border_color),
             ));
 
+            // Subtle inner hex bevel & upper-rim highlight for tactile depth
+            if hex_r >= 14.0 && (is_selected || is_hovered || !filtered_out) {
+                let inner_r = (hex_r - 2.4).max(6.0);
+                let inner_pts: Vec<Pos2> = (0..6)
+                    .map(|i| {
+                        let a = std::f32::consts::FRAC_PI_3 * i as f32;
+                        Pos2::new(
+                            screen_pos.x + inner_r * a.cos(),
+                            screen_pos.y + inner_r * a.sin(),
+                        )
+                    })
+                    .collect();
+                if is_selected || is_hovered {
+                    let inner_col = if is_selected {
+                        theme::with_alpha(theme::SELECTION, 90)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 58)
+                    };
+                    painter.add(egui::Shape::closed_line(
+                        inner_pts.clone(),
+                        Stroke::new(1.0, inner_col),
+                    ));
+                    // Crisp top-edge specular bevel (left → top-left → top-right → right)
+                    let rim = vec![inner_pts[3], inner_pts[4], inner_pts[5], inner_pts[0]];
+                    painter.add(egui::Shape::line(
+                        rim,
+                        Stroke::new(
+                            1.1,
+                            Color32::from_rgba_unmultiplied(
+                                255,
+                                255,
+                                255,
+                                if is_selected { 110 } else { 88 },
+                            ),
+                        ),
+                    ));
+                } else if hex_r >= 20.0 {
+                    // Subtle resting bevel on larger zoomed-in tiles
+                    let rim = vec![inner_pts[3], inner_pts[4], inner_pts[5], inner_pts[0]];
+                    painter.add(egui::Shape::line(
+                        rim,
+                        Stroke::new(0.9, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+                    ));
+                }
+            }
+
             // Player indicator dot at top vertex of player's current sector
             if is_player_here {
                 let beacon_pos = Pos2::new(screen_pos.x, screen_pos.y - hex_r - 1.0);
@@ -863,7 +903,9 @@ impl MapView {
                 painter.circle_filled(beacon_pos, 2.8, theme::PLAYER_CYAN);
             }
 
-            // Sector name label with subtle dark pill backing so routes don't obscure text
+            // Sector name label with subtle dark pill backing so routes don't obscure text.
+            // Multi-sector clusters strip the redundant cluster prefix (already drawn above
+            // the cluster hex) and clamp width so adjacent sibling labels never collide.
             let show_label =
                 hex_r >= 13.5 || is_selected || is_hovered || is_filter_match || is_player_here;
             if show_label {
@@ -877,11 +919,35 @@ impl MapView {
                     theme::TEXT_PRIMARY
                 };
                 let font_size = (hex_r * 0.42).clamp(9.0, 12.0);
-                let galley = painter.layout_no_wrap(
-                    sector.name.clone(),
+                let cluster_name = sector
+                    .cluster_id
+                    .and_then(|cid| cluster_names.get(&cid).copied());
+                let raw_label = if is_selected || is_hovered {
+                    sector.name.clone()
+                } else {
+                    sector_display_label(
+                        &sector.name,
+                        cluster_name,
+                        sector.cluster_sector_count,
+                        hex_r,
+                        settings.show_cluster_labels,
+                    )
+                };
+                let max_label_w = if is_selected || is_hovered {
+                    f32::INFINITY
+                } else if sector.cluster_sector_count > 1 {
+                    (hex_r * 1.75).max(36.0)
+                } else {
+                    (hex_r * 2.35).max(58.0)
+                };
+                let label_text = fit_label_width(
+                    &painter,
+                    raw_label,
                     FontId::proportional(font_size),
-                    label_col,
+                    max_label_w,
                 );
+                let galley =
+                    painter.layout_no_wrap(label_text, FontId::proportional(font_size), label_col);
                 let pill_sz = galley.size() + Vec2::new(6.0, 2.0);
                 let pill_pos =
                     Pos2::new(screen_pos.x - pill_sz.x * 0.5, screen_pos.y + hex_r + 2.0);
@@ -889,13 +955,16 @@ impl MapView {
                 painter.rect_filled(
                     pill_rect,
                     CornerRadius::same(3),
-                    theme::with_alpha(theme::BG_VOID, 185),
+                    theme::with_alpha(theme::BG_VOID, 195),
                 );
                 painter.galley(pill_rect.min + Vec2::new(3.0, 1.0), galley, label_col);
             }
 
-            // Count badges (collision-free spacing & LOD at low zoom)
-            if settings.show_map_badges && (hex_r >= 14.5 || is_selected || is_hovered) {
+            // Count badges (collision-free spacing, LOD at low zoom, hidden on filtered-out hexes)
+            if settings.show_map_badges
+                && (!filtered_out || is_selected || is_hovered)
+                && (hex_r >= 14.5 || is_selected || is_hovered)
+            {
                 let total_count = world
                     .map(|w| {
                         w.entities_in_sector(sector.id)
@@ -943,51 +1012,57 @@ impl MapView {
             }
         }
 
+        // ── 4b. Crisp Subtle Radial Edge Vignette around 2D Canvas ───────
+        draw_canvas_vignette(&painter, rect);
+
         // ── 5. Hover Tooltip (Filter Mode OR Rich Normal Mode) ────────────
-        if let Some(hid) = hovered_sector {
-            if let Some(sec) = universe.sector(hid) {
-                let layer = ui.layer_id();
-                if let Some(hits) = filter.and_then(|f| f.get(&hid)) {
-                    egui::Tooltip::always_open(
-                        ui.ctx().clone(),
-                        layer,
-                        egui::Id::new("sector_filter_tip"),
-                        egui::PopupAnchor::Pointer,
-                    )
-                    .at_pointer()
-                    .show(|ui| {
-                        filter_tooltip_ui(ui, &sec.name, hits, universe, world, ownerless_fid);
-                    });
-                } else if filter.is_none() {
-                    egui::Tooltip::always_open(
-                        ui.ctx().clone(),
-                        layer,
-                        egui::Id::new("sector_normal_tip"),
-                        egui::PopupAnchor::Pointer,
-                    )
-                    .at_pointer()
-                    .show(|ui| {
-                        normal_tooltip_ui(
-                            ui,
-                            sec,
-                            universe,
-                            world,
-                            player_faction_id,
-                            player_sector == Some(hid),
-                        );
-                    });
-                }
+        if let Some(hid) = hovered_sector
+            && let Some(sec) = universe.sector(hid)
+        {
+            let layer = ui.layer_id();
+            if let Some(hits) = filter.and_then(|f| f.get(&hid)) {
+                egui::Tooltip::always_open(
+                    ui.ctx().clone(),
+                    layer,
+                    egui::Id::new("sector_filter_tip"),
+                    egui::PopupAnchor::Pointer,
+                )
+                .at_pointer()
+                .show(|ui| {
+                    filter_tooltip_ui(ui, &sec.name, hits, universe, world, ownerless_fid);
+                });
+            } else if filter.is_none() {
+                egui::Tooltip::always_open(
+                    ui.ctx().clone(),
+                    layer,
+                    egui::Id::new("sector_normal_tip"),
+                    egui::PopupAnchor::Pointer,
+                )
+                .at_pointer()
+                .show(|ui| {
+                    normal_tooltip_ui(
+                        ui,
+                        sec,
+                        universe,
+                        world,
+                        player_faction_id,
+                        player_sector == Some(hid),
+                    );
+                });
             }
         }
 
         // ── 6. Pan & Pointer-Centered Zoom ────────────────────────────────
-        if response.dragged() {
+        let drag_started_on_hud = ui
+            .input(|i| i.pointer.press_origin())
+            .is_some_and(|p| self.last_hud_rects.iter().any(|r| r.contains(p)));
+        if response.dragged() && !drag_started_on_hud {
             self.pan += response.drag_delta();
             self.anim_goal_pan = None;
             self.anim_goal_zoom = None;
         }
 
-        if let Some(hover_pos) = response.hover_pos() {
+        if let Some(hover_pos) = effective_hover_pos {
             let scroll_delta = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll_delta != 0.0 {
                 let zoom_factor = (scroll_delta * 0.0012).exp();
@@ -1004,19 +1079,22 @@ impl MapView {
 
         // ── 7. Floating Translucent Map HUD Overlays ──────────────────────
         let mut clear_filter_clicked = false;
+        let mut hud_button_clicked = false;
+        let mut hud_rects: Vec<Rect> = Vec::with_capacity(3);
 
         // Active Filter Banner (top-center of map)
         if let Some(fmap) = filter {
+            let banner_w = (rect.width() - 28.0).clamp(180.0, 380.0);
             let banner_rect = Rect::from_center_size(
                 Pos2::new(rect.center().x, rect.top() + 26.0),
-                Vec2::new(360.0, 32.0),
+                Vec2::new(banner_w, 32.0),
             );
             let mut banner_ui = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(banner_rect)
                     .layout(egui::Layout::top_down(egui::Align::Center)),
             );
-            theme::hud_frame().show(&mut banner_ui, |ui| {
+            let hud_resp = theme::hud_frame().show(&mut banner_ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new("●")
@@ -1046,22 +1124,27 @@ impl MapView {
                         .clicked()
                     {
                         clear_filter_clicked = true;
+                        hud_button_clicked = true;
                     }
                 });
             });
+            hud_rects.push(hud_resp.response.rect);
         }
 
         // Bottom-left Zoom & Fit Controls
         let zoom_hud_rect = Rect::from_min_max(
             Pos2::new(rect.left() + 14.0, rect.bottom() - 48.0),
-            Pos2::new(rect.left() + 220.0, rect.bottom() - 12.0),
+            Pos2::new(
+                (rect.left() + 220.0).min(rect.right() - 14.0),
+                rect.bottom() - 12.0,
+            ),
         );
         let mut zoom_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(zoom_hud_rect)
                 .layout(egui::Layout::bottom_up(egui::Align::LEFT)),
         );
-        theme::hud_frame().show(&mut zoom_ui, |ui| {
+        let zoom_resp = theme::hud_frame().show(&mut zoom_ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if ui
@@ -1075,8 +1158,9 @@ impl MapView {
                     .clicked()
                 {
                     self.zoom_by(1.0 / 1.25);
+                    hud_button_clicked = true;
                 }
-                let zoom_pct = ((self.zoom / self.min_zoom.max(0.1)) * 100.0).round() as i32;
+                let zoom_pct = ((self.zoom / self.fit_zoom.max(0.1)) * 100.0).round() as i32;
                 ui.label(
                     egui::RichText::new(format!("{zoom_pct}%"))
                         .size(11.0)
@@ -1094,6 +1178,7 @@ impl MapView {
                     .clicked()
                 {
                     self.zoom_by(1.25);
+                    hud_button_clicked = true;
                 }
                 ui.separator();
                 if ui
@@ -1111,12 +1196,14 @@ impl MapView {
                     .clicked()
                 {
                     self.request_fit();
+                    hud_button_clicked = true;
                 }
             });
         });
+        hud_rects.push(zoom_resp.response.rect);
 
-        // Bottom-right Compact Legend Pill (hidden on narrow viewports)
-        if rect.width() > 540.0 {
+        // Bottom-right Compact Legend Pill (hidden on narrow viewports so it never collides with Zoom HUD)
+        if rect.width() >= 580.0 {
             let leg_rect = Rect::from_min_max(
                 Pos2::new(rect.right() - 340.0, rect.bottom() - 48.0),
                 Pos2::new(rect.right() - 14.0, rect.bottom() - 12.0),
@@ -1126,8 +1213,8 @@ impl MapView {
                     .max_rect(leg_rect)
                     .layout(egui::Layout::bottom_up(egui::Align::RIGHT)),
             );
-            theme::hud_frame().show(&mut leg_ui, |ui| {
-                ui.horizontal(|ui| {
+            let leg_resp = theme::hud_frame().show(&mut leg_ui, |ui| {
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.label(
                         egui::RichText::new("━ Gate")
@@ -1151,7 +1238,28 @@ impl MapView {
                     );
                 });
             });
+            hud_rects.push(leg_resp.response.rect);
         }
+
+        // Compute map click actions AFTER HUD overlays so clicking Zoom/Fit/Clear/Legend
+        // never leaks through to the canvas or accidentally deselects the current sector.
+        let over_hud = |p: Pos2| {
+            hud_rects.iter().any(|r| r.contains(p))
+                || self.last_hud_rects.iter().any(|r| r.contains(p))
+        };
+        let clicked_pos = (!hud_button_clicked && response.clicked())
+            .then(|| response.interact_pointer_pos())
+            .flatten()
+            .filter(|p| !over_hud(*p));
+        let dbl_clicked_pos = (!hud_button_clicked && response.double_clicked())
+            .then(|| response.interact_pointer_pos())
+            .flatten()
+            .filter(|p| !over_hud(*p));
+
+        let clicked_sector = clicked_pos.and_then(pick_at);
+        let double_clicked_sector = dbl_clicked_pos.and_then(pick_at);
+
+        self.last_hud_rects = hud_rects;
 
         MapViewResponse {
             clicked_sector,
@@ -1160,6 +1268,137 @@ impl MapView {
             clear_filter_clicked,
             response,
         }
+    }
+}
+
+/// Choose a concise, collision-free display label for a sector on the 2D map.
+/// When a sector belongs to a multi-sector cluster whose title is already rendered
+/// above the cluster hex, strips the redundant cluster name prefix (e.g.
+/// `"Hatikvah's Choice III"` -> `"III"`) at medium/low zoom.
+fn sector_display_label(
+    sector_name: &str,
+    cluster_name: Option<&str>,
+    cluster_sector_count: u32,
+    hex_r: f32,
+    show_cluster_labels: bool,
+) -> String {
+    if cluster_sector_count > 1
+        && show_cluster_labels
+        && hex_r < 36.0
+        && let Some(cname) = cluster_name
+        && !cname.is_empty()
+        && let Some(rest) = sector_name.strip_prefix(cname)
+    {
+        let trimmed = rest.trim_start_matches([' ', '-', '·', ':']);
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    sector_name.to_string()
+}
+
+/// Truncate `text` with `"…"` so its rendered width fits within `max_width`.
+fn fit_label_width(painter: &egui::Painter, text: String, font: FontId, max_width: f32) -> String {
+    if !max_width.is_finite() {
+        return text;
+    }
+    let full = painter.layout_no_wrap(text.clone(), font.clone(), Color32::WHITE);
+    if full.size().x <= max_width {
+        return text;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 1usize;
+    let mut hi = chars.len();
+    let mut best = String::from("…");
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let mut cand: String = chars[..mid].iter().collect();
+        cand.push('…');
+        let w = painter
+            .layout_no_wrap(cand.clone(), font.clone(), Color32::WHITE)
+            .size()
+            .x;
+        if w <= max_width {
+            best = cand;
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    best
+}
+
+/// Build a smooth 16-vertex radial-style edge vignette mesh around `rect`.
+fn build_vignette_mesh(rect: Rect) -> Option<egui::Mesh> {
+    if rect.width() < 24.0 || rect.height() < 24.0 {
+        return None;
+    }
+    let inset_x = (rect.width() * 0.14)
+        .clamp(10.0, 140.0)
+        .min(rect.width() * 0.4);
+    let inset_y = (rect.height() * 0.16)
+        .clamp(10.0, 120.0)
+        .min(rect.height() * 0.4);
+    let inner = rect.shrink2(Vec2::new(inset_x, inset_y));
+
+    let corner_col = Color32::from_rgba_unmultiplied(2, 4, 10, 132);
+    let edge_col = Color32::from_rgba_unmultiplied(2, 4, 10, 60);
+    let clear = Color32::TRANSPARENT;
+
+    let ring_pts = |r: Rect| -> [Pos2; 8] {
+        let c = r.center();
+        [
+            r.left_top(),
+            Pos2::new(c.x, r.top()),
+            r.right_top(),
+            Pos2::new(r.right(), c.y),
+            r.right_bottom(),
+            Pos2::new(c.x, r.bottom()),
+            r.left_bottom(),
+            Pos2::new(r.left(), c.y),
+        ]
+    };
+
+    let outer = ring_pts(rect);
+    let inner_pts = ring_pts(inner);
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(16);
+    mesh.indices.reserve(48);
+
+    for (i, pos) in outer.into_iter().enumerate() {
+        let color = if i.is_multiple_of(2) {
+            corner_col
+        } else {
+            edge_col
+        };
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos,
+            uv: egui::epaint::WHITE_UV,
+            color,
+        });
+    }
+    for pos in inner_pts {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos,
+            uv: egui::epaint::WHITE_UV,
+            color: clear,
+        });
+    }
+
+    for i in 0..8u32 {
+        let next = (i + 1) % 8;
+        mesh.add_triangle(i, next, 8 + next);
+        mesh.add_triangle(i, 8 + next, 8 + i);
+    }
+
+    Some(mesh)
+}
+
+/// Draw a subtle radial-style dark vignette around the 2D canvas border so the
+/// galaxy map feels framed like a recessed tactical display.
+fn draw_canvas_vignette(painter: &egui::Painter, rect: Rect) {
+    if let Some(mesh) = build_vignette_mesh(rect) {
+        painter.add(egui::Shape::mesh(mesh));
     }
 }
 
@@ -1208,7 +1447,7 @@ fn draw_tactical_grid(painter: &egui::Painter, rect: Rect, pan: Vec2, zoom: f32)
 fn draw_empty_universe_overlay(ui: &mut egui::Ui, rect: Rect) {
     let card_rect = Rect::from_center_size(rect.center(), Vec2::new(430.0, 175.0));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(card_rect));
-    theme::hud_frame()
+    theme::popover_frame()
         .inner_margin(egui::Margin::same(18))
         .show(&mut child, |ui| {
             ui.vertical_centered(|ui| {
@@ -1317,5 +1556,58 @@ mod tests {
         let rect = Rect::from_center_size(Pos2::new(400.0, 300.0), Vec2::new(800.0, 600.0));
         let screen = mv.universe_to_screen(rect, GVec2::ZERO);
         assert_eq!(screen, Pos2::new(450.0, 270.0));
+    }
+
+    #[test]
+    fn build_vignette_mesh_produces_valid_ring() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let mesh = build_vignette_mesh(rect).expect("valid vignette mesh");
+        assert_eq!(mesh.vertices.len(), 16);
+        assert_eq!(mesh.indices.len(), 48);
+        // Inner ring vertices fade completely to transparent.
+        for v in &mesh.vertices[8..] {
+            assert_eq!(v.color, Color32::TRANSPARENT);
+        }
+        // Tiny rects skip vignette safely.
+        assert!(build_vignette_mesh(Rect::from_min_size(Pos2::ZERO, Vec2::splat(10.0))).is_none());
+    }
+
+    #[test]
+    fn sector_display_label_strips_redundant_cluster_prefix() {
+        assert_eq!(
+            sector_display_label(
+                "Hatikvah's Choice III",
+                Some("Hatikvah's Choice"),
+                2,
+                18.0,
+                true
+            ),
+            "III"
+        );
+        // Keeps full name when single-sector cluster, cluster labels off, or zoomed way in.
+        assert_eq!(
+            sector_display_label("Argon Prime", Some("Argon Prime"), 1, 18.0, true),
+            "Argon Prime"
+        );
+        assert_eq!(
+            sector_display_label(
+                "Hatikvah's Choice III",
+                Some("Hatikvah's Choice"),
+                2,
+                18.0,
+                false
+            ),
+            "Hatikvah's Choice III"
+        );
+        assert_eq!(
+            sector_display_label(
+                "Hatikvah's Choice III",
+                Some("Hatikvah's Choice"),
+                2,
+                40.0,
+                true
+            ),
+            "Hatikvah's Choice III"
+        );
     }
 }

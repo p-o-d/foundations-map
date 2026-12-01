@@ -72,17 +72,17 @@ impl SectorPanel {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                if let Some(cid) = sector.cluster_id {
-                    if let Some(cl) = universe.clusters.iter().find(|c| c.id == cid) {
-                        if !cl.name.is_empty() && cl.name != sector.name {
-                            ui.label(
-                                egui::RichText::new(cl.name.to_uppercase())
-                                    .size(10.0)
-                                    .strong()
-                                    .color(theme::TEXT_MUTED),
-                            );
-                        }
-                    }
+                if let Some(cid) = sector.cluster_id
+                    && let Some(cl) = universe.clusters.iter().find(|c| c.id == cid)
+                    && !cl.name.is_empty()
+                    && cl.name != sector.name
+                {
+                    ui.label(
+                        egui::RichText::new(cl.name.to_uppercase())
+                            .size(10.0)
+                            .strong()
+                            .color(theme::TEXT_MUTED),
+                    );
                 }
                 ui.label(
                     egui::RichText::new(&sector.name)
@@ -238,13 +238,35 @@ impl SectorPanel {
 
         // ── B. Quick-Filter Bar for Sector Objects Browser ────────────────
         ui.horizontal(|ui| {
-            let filter_w = (ui.available_width() - 62.0).max(90.0);
-            ui.add(
+            let has_filter = !self.list_filter.is_empty();
+            let extra_w = if has_filter { 86.0 } else { 62.0 };
+            let filter_w = (ui.available_width() - extra_w).max(80.0);
+            let filter_out = ui.add(
                 egui::TextEdit::singleline(&mut self.list_filter)
                     .hint_text("⌕ Filter objects…")
                     .desired_width(filter_w)
                     .margin(Margin::symmetric(7, 3)),
             );
+            if filter_out.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.list_filter.clear();
+                ui.memory_mut(|m| m.surrender_focus(filter_out.id));
+            }
+            if has_filter
+                && ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("✕").size(10.0).color(theme::TEXT_MUTED),
+                        )
+                        .fill(theme::BG_WIDGET)
+                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(5))
+                        .min_size(Vec2::new(20.0, 22.0)),
+                    )
+                    .on_hover_text("Clear filter")
+                    .clicked()
+            {
+                self.list_filter.clear();
+            }
             let p_btn = ui.add(
                 egui::Button::new(egui::RichText::new("Player").size(11.0).color(
                     if self.player_only {
@@ -366,7 +388,7 @@ impl SectorPanel {
                 }
             }
 
-            let groups: [(&str, &mut Vec<(EntityId, String)>, bool, bool); 5] = [
+            let groups = [
                 ("STATIONS", &mut stations, true, false),
                 ("CAPITALS", &mut capitals, false, false),
                 ("MEDIUM SHIPS", &mut mediums, false, false),
@@ -623,6 +645,9 @@ fn show_2d_sector_dashboard(
                     .map(|fid| crate::colors::faction_color(universe, fid))
                     .unwrap_or(theme::TEXT_MUTED);
 
+                // Reserve a background shape slot BEFORE painting row text so the
+                // hover fill renders cleanly behind the label and direction arrow.
+                let bg_idx = ui.painter().add(egui::Shape::Noop);
                 let row = egui::Frame::new()
                     .fill(Color32::TRANSPARENT)
                     .corner_radius(CornerRadius::same(5))
@@ -641,10 +666,14 @@ fn show_2d_sector_dashboard(
                                     }),
                             );
                             ui.label(egui::RichText::new("●").size(8.5).color(f_col));
-                            ui.label(
-                                egui::RichText::new(&nb.name)
-                                    .size(12.5)
-                                    .color(theme::TEXT_PRIMARY),
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&nb.name)
+                                        .size(12.5)
+                                        .color(theme::TEXT_PRIMARY),
+                                )
+                                .truncate()
+                                .selectable(false),
                             );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -666,10 +695,15 @@ fn show_2d_sector_dashboard(
 
                 let interact = row.response.interact(Sense::click());
                 if interact.hovered() {
-                    ui.painter().rect_filled(
-                        row.response.rect,
-                        CornerRadius::same(5),
-                        theme::with_alpha(theme::BG_HOVER, 110),
+                    ui.painter().set(
+                        bg_idx,
+                        egui::Shape::Rect(egui::epaint::RectShape::new(
+                            row.response.rect,
+                            CornerRadius::same(5),
+                            theme::BG_HOVER,
+                            Stroke::new(1.0, theme::BORDER_SUBTLE),
+                            egui::StrokeKind::Inside,
+                        )),
                     );
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
@@ -983,19 +1017,12 @@ fn selectable_object_row(
     icon: Option<crate::renderer::atlas::IconId>,
     wreck: bool,
 ) -> bool {
-    let bg = if selected {
-        theme::SELECTION_SOFT
-    } else {
-        Color32::TRANSPARENT
-    };
-    let stroke = if selected {
-        Stroke::new(1.0, theme::with_alpha(theme::SELECTION, 140))
-    } else {
-        Stroke::NONE
-    };
+    // Reserve a background shape slot BEFORE painting row contents so both
+    // selected and hover fills render cleanly behind the icon and text.
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
     let frame = egui::Frame::new()
-        .fill(bg)
-        .stroke(stroke)
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(5))
         .inner_margin(Margin::symmetric(6, 4))
         .show(ui, |ui| {
@@ -1043,11 +1070,27 @@ fn selectable_object_row(
         });
 
     let resp = frame.response.interact(Sense::click());
-    if resp.hovered() && !selected {
-        ui.painter().rect_filled(
-            frame.response.rect,
-            CornerRadius::same(5),
-            theme::with_alpha(theme::BG_HOVER, 100),
+    if selected {
+        ui.painter().set(
+            bg_idx,
+            egui::Shape::Rect(egui::epaint::RectShape::new(
+                frame.response.rect,
+                CornerRadius::same(5),
+                theme::SELECTION_SOFT,
+                Stroke::new(1.0, theme::with_alpha(theme::SELECTION, 140)),
+                egui::StrokeKind::Inside,
+            )),
+        );
+    } else if resp.hovered() {
+        ui.painter().set(
+            bg_idx,
+            egui::Shape::Rect(egui::epaint::RectShape::new(
+                frame.response.rect,
+                CornerRadius::same(5),
+                theme::BG_HOVER,
+                Stroke::new(1.0, theme::BORDER_SUBTLE),
+                egui::StrokeKind::Inside,
+            )),
         );
     }
     if resp.hovered() {
@@ -1058,16 +1101,7 @@ fn selectable_object_row(
 
 fn fmt_thousands(n: i64) -> String {
     let sign = if n < 0 { "-" } else { "" };
-    let abs = n.unsigned_abs().to_string();
-    let bytes = abs.as_bytes();
-    let mut out = String::with_capacity(bytes.len() + bytes.len() / 3);
-    for (i, b) in bytes.iter().enumerate() {
-        if i != 0 && (bytes.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(*b as char);
-    }
-    format!("{sign}{out}")
+    format!("{sign}{}", theme::fmt_thousands(n.unsigned_abs()))
 }
 
 fn render_trade_section(ui: &mut egui::Ui, offers: &[TradeOffer], universe: &Universe) {

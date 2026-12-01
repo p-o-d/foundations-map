@@ -111,7 +111,7 @@ pub fn selected_card_frame() -> egui::Frame {
 /// Translucent floating HUD pill/bar layered over 2D map or 3D viewport.
 pub fn hud_frame() -> egui::Frame {
     egui::Frame::new()
-        .fill(with_alpha(BG_PANEL, 232))
+        .fill(with_alpha(BG_PANEL, 244))
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(8, 6))
@@ -119,7 +119,23 @@ pub fn hud_frame() -> egui::Frame {
             offset: [0, 4],
             blur: 14,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+        })
+}
+
+/// Fully opaque elevated popover container (Omni-Search, Settings, Shortcuts).
+/// Uses solid `BG_SURFACE` so underlying panels never bleed through on sRGB Vulkan.
+pub fn popover_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(BG_SURFACE)
+        .stroke(Stroke::new(1.0, BORDER_STRONG))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(10))
+        .shadow(Shadow {
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, 165),
         })
 }
 
@@ -171,7 +187,7 @@ pub fn format_credits(amount: i64) -> String {
     }
     let len = digits.len();
     for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (len - i) % 3 == 0 {
+        if i > 0 && (len - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -185,7 +201,7 @@ pub fn fmt_thousands(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -211,8 +227,10 @@ pub fn apply(ctx: &egui::Context) {
     }
     ctx.set_fonts(fonts);
 
-    let mut style = Style::default();
-    style.visuals = dark_visuals();
+    let mut style = Style {
+        visuals: dark_visuals(),
+        ..Default::default()
+    };
 
     // Typographic hierarchy
     style.text_styles.insert(

@@ -68,14 +68,15 @@ impl App {
             top_bar: TopBar::default(),
             map_view: MapView::default(),
             sector_panel: SectorPanel::default(),
+            #[allow(clippy::default_constructed_unit_structs)]
             sector_view: SectorView3D::default(),
             _save_watcher: save_watcher,
         };
 
-        if app.settings.locale != 44 {
-            if let Some(game_dir) = map_io::game_path::detect() {
-                app.reload_galaxy(app.settings.locale, &game_dir);
-            }
+        if app.settings.locale != 44
+            && let Some(game_dir) = map_io::game_path::detect()
+        {
+            app.reload_galaxy(app.settings.locale, &game_dir);
         }
 
         app
@@ -185,10 +186,10 @@ impl App {
             SearchTarget::LiveEntity { sector, entity } => {
                 self.enter_sector_3d(sector);
                 self.view_mode = self.view_mode.clone().select_entity(entity);
-                if let Some((_, world)) = &self.snapshot {
-                    if let Some(&pos) = world.positions.get(&entity) {
-                        self.camera.animate_focus_on(pos);
-                    }
+                if let Some((_, world)) = &self.snapshot
+                    && let Some(&pos) = world.positions.get(&entity)
+                {
+                    self.camera.animate_focus_on(pos);
                 }
             }
         }
@@ -260,6 +261,7 @@ impl eframe::App for App {
             .show_inside(ui, |ui| {
                 let meta = self.snapshot.as_ref().map(|(m, _)| m);
                 let world = self.snapshot.as_ref().map(|(_, w)| w);
+                let has_selected_sector = self.view_mode.selected_sector().is_some();
                 top_resp = self.top_bar.show(
                     ui,
                     &self.universe,
@@ -268,33 +270,44 @@ impl eframe::App for App {
                     self.snapshot_error.as_deref(),
                     self.snapshot_loading,
                     in_3d,
+                    has_selected_sector,
                     self.filter_mode,
                     filter_match_count,
                     &mut self.settings,
                 );
             });
 
+        if top_resp.switch_to_2d_clicked && in_3d {
+            self.view_mode = self.view_mode.clone().close_sector_3d();
+        }
+        if top_resp.switch_to_3d_clicked
+            && !in_3d
+            && let Some(sid) = self.view_mode.selected_sector()
+        {
+            self.enter_sector_3d(sid);
+        }
         if let Some(mode) = top_resp.filter_changed_to {
             self.filter_mode = mode;
         }
         if top_resp.refresh_clicked {
             self.trigger_refresh();
         }
-        if let Some(new_locale) = top_resp.locale_changed_to {
-            if let Some(game_dir) = map_io::game_path::detect() {
-                self.reload_galaxy(new_locale, &game_dir);
-            }
+        if let Some(new_locale) = top_resp.locale_changed_to
+            && let Some(game_dir) = map_io::game_path::detect()
+        {
+            self.reload_galaxy(new_locale, &game_dir);
         }
+        let search_just_selected = top_resp.search_selected.is_some();
         if let Some(target) = top_resp.search_selected {
             self.handle_search_target(target);
         }
-        if top_resp.locate_player_clicked {
-            if let Some(psid) = player_sector {
-                self.view_mode = ViewMode::UniverseMap {
-                    selected: Some(psid),
-                };
-                self.map_view.focus_sector(psid);
-            }
+        if top_resp.locate_player_clicked
+            && let Some(psid) = player_sector
+        {
+            self.view_mode = ViewMode::UniverseMap {
+                selected: Some(psid),
+            };
+            self.map_view.focus_sector(psid);
         }
 
         // ── 2. Global Keyboard Shortcuts ──────────────────────────────────
@@ -368,13 +381,14 @@ impl eframe::App for App {
             }
 
             // Enter opens 3D sector view when a sector is selected in 2D
-            if let ViewMode::UniverseMap {
-                selected: Some(sid),
-            } = self.view_mode
+            // (guarded so pressing Enter inside omni-search doesn't double-fire into 3D).
+            if !search_just_selected
+                && let ViewMode::UniverseMap {
+                    selected: Some(sid),
+                } = self.view_mode
+                && ui.input(|i| i.key_pressed(egui::Key::Enter))
             {
-                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    self.enter_sector_3d(sid);
-                }
+                self.enter_sector_3d(sid);
             }
 
             // Zoom shortcuts (+ / = and -)
@@ -431,8 +445,9 @@ impl eframe::App for App {
             let mut panel_action_back_parent = false;
             let mut panel_action_jump_sector = None;
 
+            let default_panel_w = (ui.available_width() * 0.36).clamp(260.0, 340.0);
             egui::Panel::right("sector_panel")
-                .default_size(340.0)
+                .default_size(default_panel_w)
                 .size_range(260.0..=560.0)
                 .resizable(true)
                 .frame(
@@ -461,10 +476,8 @@ impl eframe::App for App {
                     panel_action_jump_sector = resp.jump_to_sector;
                 });
 
-            if panel_action_open_3d {
-                if let Some(sid) = self.view_mode.selected_sector() {
-                    self.enter_sector_3d(sid);
-                }
+            if panel_action_open_3d && let Some(sid) = self.view_mode.selected_sector() {
+                self.enter_sector_3d(sid);
             }
             if panel_action_back_map {
                 self.view_mode = self.view_mode.clone().close_sector_3d();
@@ -481,35 +494,32 @@ impl eframe::App for App {
             }
             if let Some(obj_id) = panel_action_obj {
                 self.view_mode = self.view_mode.clone().select_object(obj_id);
-                if let ViewMode::SectorView { sector, .. } = &self.view_mode {
-                    if let Some(pos) = self
+                if let ViewMode::SectorView { sector, .. } = &self.view_mode
+                    && let Some(pos) = self
                         .universe
                         .sector(*sector)
                         .and_then(|s| s.static_objects.iter().find(|o| o.id == obj_id))
                         .map(|o| o.position)
-                    {
-                        self.camera.animate_focus_on(pos);
-                    }
+                {
+                    self.camera.animate_focus_on(pos);
                 }
             }
             if let Some(eid) = panel_action_entity {
                 self.view_mode = self.view_mode.clone().select_entity(eid);
-                if let Some((_, world)) = &self.snapshot {
-                    if let Some(&pos) = world.positions.get(&eid) {
-                        self.camera.animate_focus_on(pos);
-                    }
+                if let Some((_, world)) = &self.snapshot
+                    && let Some(&pos) = world.positions.get(&eid)
+                {
+                    self.camera.animate_focus_on(pos);
                 }
             }
-            if panel_action_back_parent {
-                if let (Some(eid), Some((_, world))) =
+            if panel_action_back_parent
+                && let (Some(eid), Some((_, world))) =
                     (self.view_mode.selected_entity(), self.snapshot.as_ref())
-                {
-                    if let Some(parent) = world.parent_of(eid) {
-                        self.view_mode = self.view_mode.clone().select_entity(parent);
-                        if let Some(&pos) = world.positions.get(&parent) {
-                            self.camera.animate_focus_on(pos);
-                        }
-                    }
+                && let Some(parent) = world.parent_of(eid)
+            {
+                self.view_mode = self.view_mode.clone().select_entity(parent);
+                if let Some(&pos) = world.positions.get(&parent) {
+                    self.camera.animate_focus_on(pos);
                 }
             }
             if let Some(dest_sid) = panel_action_jump_sector {
@@ -565,15 +575,15 @@ impl eframe::App for App {
                                 }
                                 Some(ClickedTarget::Entity(eid)) => {
                                     self.view_mode = self.view_mode.clone().select_entity(eid);
-                                    if let Some((_, world)) = &self.snapshot {
-                                        if let Some(&pos) = world.positions.get(&eid) {
-                                            self.camera.animate_focus_on(pos);
-                                        }
+                                    if let Some((_, world)) = &self.snapshot
+                                        && let Some(&pos) = world.positions.get(&eid)
+                                    {
+                                        self.camera.animate_focus_on(pos);
                                     }
                                 }
                                 None => {}
                             }
-                            if sv_resp.clicked_empty {
+                            if sv_resp.clicked_empty && !top_resp.dismissed_popover {
                                 // Non-destructive deselect: keep camera orbit angle intact!
                                 self.view_mode = self.view_mode.clone().deselect_all_in_sector();
                             }
@@ -600,7 +610,7 @@ impl eframe::App for App {
                             self.enter_sector_3d(sector_id);
                         } else if let Some(sector_id) = mvr.clicked_sector {
                             self.view_mode = self.view_mode.clone().select_sector(sector_id);
-                        } else if mvr.clicked_empty {
+                        } else if mvr.clicked_empty && !top_resp.dismissed_popover {
                             self.view_mode = self.view_mode.clone().deselect_sector();
                         }
                     }
