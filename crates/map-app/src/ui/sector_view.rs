@@ -12,7 +12,9 @@ use crate::renderer::atlas::{
     static_kind_label,
 };
 use crate::renderer::camera::{OrbitCamera, content_bounds};
-use crate::renderer::gpu::{FootInstance, SceneCallback, SceneParams, StemVertex};
+use crate::renderer::gpu::{
+    FootInstance, HaloInstance, SceneCallback, SceneParams, StemVertex, radar_ring_radii,
+};
 use crate::renderer::icons;
 use crate::settings::AppSettings;
 use crate::theme;
@@ -31,12 +33,18 @@ pub struct SectorViewResponse {
     /// Set when the user double-clicks a jumpgate or superhighway to jump to
     /// the destination sector.
     pub jump_to_sector: Option<SectorId>,
-    /// True when the user clicked the Fit All button inside the 3D HUD.
+    /// True when the user clicked the Fit All button inside the 3D HUD
+    /// or double-clicked empty canvas space.
     pub fit_all_clicked: bool,
 }
 
 #[derive(Default)]
-pub struct SectorView3D;
+pub struct SectorView3D {
+    /// Cached screen rect of the floating bottom HUD toolbar from the previous
+    /// frame so clicks/drags/scrolls on the HUD frame padding never leak through
+    /// to the 3D canvas beneath it.
+    last_hud_rect: Option<Rect>,
+}
 
 /// Collect representative 3D positions for framing & sector boundary calculation:
 /// all static objects plus top-level live stations (so sectors with distant
@@ -48,10 +56,10 @@ pub fn sector_frame_positions(sector: &Sector, world: Option<&World>) -> Vec<Vec
             if world.parent_of(eid).is_some() {
                 continue;
             }
-            if matches!(world.kinds.get(&eid), Some(LiveObjectKind::Station)) {
-                if let Some(&pos) = world.positions.get(&eid) {
-                    pts.push(pos);
-                }
+            if matches!(world.kinds.get(&eid), Some(LiveObjectKind::Station))
+                && let Some(&pos) = world.positions.get(&eid)
+            {
+                pts.push(pos);
             }
         }
     }
@@ -88,10 +96,11 @@ fn resolve_gate_destination(
         } else {
             conn.from
         };
-        if let Some(sec) = universe.sector(other) {
-            if !sec.name.is_empty() && obj_lc.contains(&sec.name.to_lowercase()) {
-                return Some((sec.id, sec.name.clone()));
-            }
+        if let Some(sec) = universe.sector(other)
+            && !sec.name.is_empty()
+            && obj_lc.contains(&sec.name.to_lowercase())
+        {
+            return Some((sec.id, sec.name.clone()));
         }
     }
     None
@@ -129,17 +138,6 @@ impl SectorView3D {
         let mut fit_all_clicked = false;
         let mut jump_to_sector: Option<SectorId> = None;
 
-        // Smooth camera damping tick
-        let dt = ui.input(|i| i.unstable_dt).min(0.1);
-        let time = ui.input(|i| i.time) as f32;
-        if camera.tick(dt) {
-            ui.ctx().request_repaint();
-        } else if selected_obj.is_some() || selected_entity.is_some() {
-            // Gentle ~30fps pulse for the selected-entity holo-beacon ring
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(33));
-        }
-
         let available = ui.available_rect_before_wrap();
         let header_h = 38.0;
         let header_rect =
@@ -149,12 +147,61 @@ impl SectorView3D {
             Vec2::new(available.width(), (available.height() - header_h).max(1.0)),
         );
 
-        // ── 1. Sleek 3D Viewport Header Bar ───────────────────────────────
+        let dt = ui.input(|i| i.unstable_dt).min(0.1);
+        let time = ui.input(|i| i.time) as f32;
+
+        // Smooth keyboard WASD / Arrow-key ecliptic panning (when no text box has focus)
+        if !ui.ctx().egui_wants_keyboard_input() {
+            let (rx, fz, fast) = ui.input(|i| {
+                if i.modifiers.command || i.modifiers.ctrl || i.modifiers.alt {
+                    return (0.0_f32, 0.0_f32, false);
+                }
+                let mut rx = 0.0_f32;
+                let mut fz = 0.0_f32;
+                if i.key_down(egui::Key::D) || i.key_down(egui::Key::ArrowRight) {
+                    rx += 1.0;
+                }
+                if i.key_down(egui::Key::A) || i.key_down(egui::Key::ArrowLeft) {
+                    rx -= 1.0;
+                }
+                if i.key_down(egui::Key::W) || i.key_down(egui::Key::ArrowUp) {
+                    fz += 1.0;
+                }
+                if i.key_down(egui::Key::S) || i.key_down(egui::Key::ArrowDown) {
+                    fz -= 1.0;
+                }
+                (rx, fz, i.modifiers.shift)
+            });
+            if rx != 0.0 || fz != 0.0 {
+                camera.pan_keyboard(rx, fz, dt, fast);
+                ui.ctx().request_repaint();
+            }
+        }
+
+        // Smooth camera damping tick + gentle pulse for selection beacon / anomalies
+        let has_anomalies = sector.is_some_and(|s| {
+            s.static_objects
+                .iter()
+                .any(|o| matches!(o.kind, StaticObjectKind::Anomaly))
+        });
+        if camera.tick(dt) {
+            ui.ctx().request_repaint();
+        } else if selected_obj.is_some() || selected_entity.is_some() || has_anomalies {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(33));
+        }
+
+        // ── 1. Sleek Responsive 3D Viewport Header Bar ────────────────────
         ui.painter().rect_filled(header_rect, 0.0, theme::BG_PANEL);
         ui.painter().line_segment(
             [header_rect.left_bottom(), header_rect.right_bottom()],
             Stroke::new(1.0, theme::BORDER_SUBTLE),
         );
+
+        let vw = view_rect.width();
+        let show_cluster_crumb = vw >= 620.0;
+        let show_faction_pill = vw >= 520.0;
+        let show_header_counts = vw >= 580.0;
 
         let header_inner = header_rect.shrink2(Vec2::new(12.0, 4.0));
         let mut header_ui = ui.new_child(
@@ -162,10 +209,15 @@ impl SectorView3D {
                 .max_rect(header_inner)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
+        let back_label = if vw < 480.0 {
+            "← Map"
+        } else {
+            "← Universe"
+        };
         if header_ui
             .add(
                 egui::Button::new(
-                    egui::RichText::new("← Universe")
+                    egui::RichText::new(back_label)
                         .size(12.0)
                         .color(theme::TEXT_SECONDARY),
                 )
@@ -180,36 +232,39 @@ impl SectorView3D {
         }
 
         if let Some(s) = sector {
-            // Breadcrumb: Cluster › Sector
-            if let Some(cid) = s.cluster_id {
-                if let Some(cl) = universe.clusters.iter().find(|c| c.id == cid) {
-                    if !cl.name.is_empty() && cl.name != s.name {
-                        header_ui
-                            .label(egui::RichText::new("›").size(13.0).color(theme::TEXT_FAINT));
-                        header_ui.label(
-                            egui::RichText::new(&cl.name)
-                                .size(12.0)
-                                .color(theme::TEXT_MUTED),
-                        );
-                    }
-                }
+            // Breadcrumb: Cluster › Sector (cluster hidden on narrow widths)
+            if show_cluster_crumb
+                && let Some(cid) = s.cluster_id
+                && let Some(cl) = universe.clusters.iter().find(|c| c.id == cid)
+                && !cl.name.is_empty()
+                && cl.name != s.name
+            {
+                header_ui.label(egui::RichText::new("›").size(13.0).color(theme::TEXT_FAINT));
+                header_ui.label(
+                    egui::RichText::new(&cl.name)
+                        .size(12.0)
+                        .color(theme::TEXT_MUTED),
+                );
             }
             header_ui.label(egui::RichText::new("›").size(13.0).color(theme::TEXT_FAINT));
-            header_ui.label(
-                egui::RichText::new(&s.name)
-                    .size(14.0)
-                    .strong()
-                    .color(theme::TEXT_PRIMARY),
+            header_ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&s.name)
+                        .size(14.0)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                )
+                .truncate(),
             );
 
-            if let Some(fid) = s.faction {
+            if show_faction_pill && let Some(fid) = s.faction {
                 let f_name = crate::colors::faction_name(universe, fid);
                 let f_col = crate::colors::faction_color(universe, fid);
                 header_ui.add_space(4.0);
                 theme::pill_badge(&mut header_ui, f_name, f_col);
             }
 
-            // Right side of header: live sector counts + close pill
+            // Right side of header: live sector counts (on wide viewports) + close pill
             header_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add(
@@ -227,7 +282,7 @@ impl SectorView3D {
                     close_clicked = true;
                 }
 
-                if let Some(w) = world {
+                if show_header_counts && let Some(w) = world {
                     let (mut stations, mut ships) = (0usize, 0usize);
                     for &eid in w.entities_in_sector(s.id) {
                         if w.parent_of(eid).is_some() || w.wreck_entities.contains(&eid) {
@@ -249,8 +304,31 @@ impl SectorView3D {
             });
         }
 
-        // ── 2. Camera Interaction on 3D Canvas ────────────────────────────
+        // ── 2. Precompute Floating Chrome Regions & Canvas Interaction ────
+        let compass_r = 34.0;
+        let compass_center = Pos2::new(
+            view_rect.left() + 18.0 + compass_r,
+            view_rect.bottom() - 18.0 - compass_r,
+        );
+        let compass_rect = Rect::from_center_size(compass_center, Vec2::splat(compass_r * 2.0));
+
+        let hud_left = view_rect.left() + 100.0;
+        let hud_right = view_rect.right() - 14.0;
+        let hud_avail_w = (hud_right - hud_left).max(0.0);
+        let hud_two_row = hud_avail_w < 540.0;
+        let hud_h = if hud_two_row { 74.0 } else { 44.0 };
+        let hud_area_rect = Rect::from_min_max(
+            Pos2::new(hud_left, view_rect.bottom() - 12.0 - hud_h),
+            Pos2::new(hud_right, view_rect.bottom() - 12.0),
+        );
+        let prev_hud_rect = self.last_hud_rect;
+        let in_prev_chrome =
+            |p: Pos2| compass_rect.contains(p) || prev_hud_rect.is_some_and(|r| r.contains(p));
+
         let canvas_resp = ui.allocate_rect(view_rect, Sense::click_and_drag());
+        let ptr_pos = ui.ctx().pointer_latest_pos();
+        let ptr_in_chrome = ptr_pos.is_some_and(in_prev_chrome);
+
         if canvas_resp.dragged_by(egui::PointerButton::Primary) {
             let delta = canvas_resp.drag_delta();
             camera.rotate(delta.x * 0.0055, -delta.y * 0.0055);
@@ -262,7 +340,7 @@ impl SectorView3D {
             camera.pan_screen(delta.x, delta.y, view_rect.height());
         }
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-        if canvas_resp.contains_pointer() && scroll != 0.0 {
+        if canvas_resp.hovered() && !ptr_in_chrome && scroll != 0.0 {
             camera.zoom(scroll * 0.015);
         }
 
@@ -314,7 +392,7 @@ impl SectorView3D {
                 selected_entity.and_then(|eid| world.and_then(|w| w.positions.get(&eid).copied()))
             });
 
-        // ── 4. Build GPU Stems & Ecliptic Foot Anchors ────────────────────
+        // ── 4. Build GPU Stems, Ecliptic Foot Anchors, & Landmark Halos ───
         let (stems, feet) = if let Some(sec) = sector {
             build_stems_and_feet(
                 sec,
@@ -328,6 +406,9 @@ impl SectorView3D {
         } else {
             (Vec::new(), Vec::new())
         };
+        let halos = sector
+            .map(|sec| build_halos(sec, sector_radius))
+            .unwrap_or_default();
 
         let ppp = ui.ctx().pixels_per_point();
         let viewport_px = [
@@ -355,71 +436,79 @@ impl SectorView3D {
                     selected_pos,
                     stems,
                     feet,
+                    halos,
                     viewport_px,
                 },
             },
         );
         ui.painter().add(cb);
 
-        // ── 5. Hit Testing (computed before overlays so hover highlights work)
-        let hovered = canvas_resp.hover_pos().and_then(|pos| {
-            sector.and_then(|sec| pick_target(pos, view_rect, vp, sec, world, settings))
-        });
+        // ── 5. Hover Hit Testing (strictly excluding HUD & compass chrome)
+        let hovered = canvas_resp
+            .hover_pos()
+            .filter(|pos| !in_prev_chrome(*pos))
+            .and_then(|pos| {
+                sector.and_then(|sec| {
+                    pick_target(
+                        pos,
+                        view_rect,
+                        vp,
+                        cam_eye,
+                        cam_forward,
+                        sec,
+                        world,
+                        selected_obj,
+                        selected_entity,
+                        settings,
+                    )
+                })
+            });
 
         if hovered.is_some() && !canvas_resp.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
-        let mut clicked: Option<ClickedTarget> = None;
-        let mut clicked_empty = false;
-        if canvas_resp.double_clicked() {
-            if let (Some(pos), Some(sec)) = (canvas_resp.interact_pointer_pos(), sector) {
-                if let Some(ClickedTarget::Static(oid)) =
-                    pick_target(pos, view_rect, vp, sec, world, settings)
-                {
-                    if let Some(obj) = sec.static_objects.iter().find(|o| o.id == oid) {
-                        if matches!(obj.kind, StaticObjectKind::Gate | StaticObjectKind::Highway) {
-                            if let Some((dest_id, _)) = resolve_gate_destination(obj, sec, universe)
-                            {
-                                jump_to_sector = Some(dest_id);
-                            }
-                        }
-                    }
-                }
-            }
-        } else if canvas_resp.clicked() {
-            if let (Some(pos), Some(sec)) = (canvas_resp.interact_pointer_pos(), sector) {
-                clicked = pick_target(pos, view_rect, vp, sec, world, settings);
-                if clicked.is_none() {
-                    clicked_empty = true;
-                }
-            }
-        }
-
         // ── 6. Clipped 2D-Over-3D Tactical Overlays ───────────────────────
         let view_painter = ui.painter_at(view_rect);
         let pulse = (time * 3.5).sin() * 0.5 + 0.5;
+        let hud_guard_rect = prev_hud_rect.unwrap_or(hud_area_rect);
 
-        // Gates & Superhighways
-        if settings.show_3d_gates {
-            if let Some(sec) = sector {
-                draw_gates_2d(
-                    &view_painter,
-                    view_rect,
-                    vp,
-                    cam_eye,
-                    sector_center,
-                    sec,
-                    universe,
-                    selected_obj,
-                    hovered,
-                    settings.show_3d_gate_labels,
-                    pulse,
-                );
-            }
+        // Projected radar range ring distance labels (e.g. 50 km, 100 km, 200 km)
+        if settings.show_3d_grid {
+            draw_range_ring_labels(
+                &view_painter,
+                view_rect,
+                vp,
+                sector_center,
+                sector_radius,
+                compass_rect,
+                hud_guard_rect,
+            );
         }
 
-        // Depth-sorted Stations, Ships, and Static Objects
+        // Gates & Superhighways (with glow arcs, directional chevrons & anti-overlap tags)
+        if settings.show_3d_gates
+            && let Some(sec) = sector
+        {
+            draw_gates_2d(
+                &view_painter,
+                view_rect,
+                vp,
+                cam_eye,
+                sector_center,
+                sec,
+                universe,
+                selected_obj,
+                hovered,
+                settings.show_3d_gate_labels,
+                pulse,
+                time,
+                compass_rect,
+                hud_guard_rect,
+            );
+        }
+
+        // Depth-sorted Stations, Ships, and Static Objects (with anomaly pulse + docked pills)
         if let Some(sec) = sector {
             draw_icons_2d(
                 &view_painter,
@@ -436,10 +525,11 @@ impl SectorView3D {
                 hovered,
                 settings,
                 pulse,
+                time,
             );
         }
 
-        // Hover Tooltip Card (clamped neatly inside view_rect)
+        // Hover Tooltip Card (clamped cleanly inside view_rect, above HUD bar)
         if let (Some(target), Some(sec)) = (hovered, sector) {
             draw_hover_card(
                 &view_painter,
@@ -450,22 +540,38 @@ impl SectorView3D {
                 universe,
                 &fid_to_str,
                 target,
+                hud_guard_rect,
+            );
+        }
+
+        // Subtle controls hint (top-right inside 3D viewport, responsive to width)
+        if vw >= 360.0 {
+            let hint = if vw >= 620.0 {
+                "L-Drag Orbit · R-Drag / WASD Pan · Scroll Zoom · Dbl-Click Empty Fit / Gate Jump"
+            } else {
+                "L-Orbit · R/WASD Pan · Scroll · Dbl-Click Fit/Jump"
+            };
+            view_painter.text(
+                Pos2::new(view_rect.right() - 12.0, view_rect.top() + 10.0),
+                egui::Align2::RIGHT_TOP,
+                hint,
+                FontId::proportional(10.5),
+                theme::with_alpha(theme::TEXT_MUTED, 165),
             );
         }
 
         // ── 7. Bottom-Left Interactive 3D Orientation Compass ─────────────
-        let compass_r = 34.0;
-        let compass_center = Pos2::new(
-            view_rect.left() + 18.0 + compass_r,
-            view_rect.bottom() - 18.0 - compass_r,
-        );
-        let compass_rect = Rect::from_center_size(compass_center, Vec2::splat(compass_r * 2.0));
         let compass_resp = ui
-            .allocate_rect(compass_rect, Sense::click())
+            .interact(
+                compass_rect,
+                ui.id().with("sector_3d_compass"),
+                Sense::click_and_drag(),
+            )
             .on_hover_text("3D Orientation Compass — click to align North-Up");
         if compass_resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
+        let mut chrome_interacted = compass_resp.clicked() || compass_resp.dragged();
         if compass_resp.clicked() {
             camera.animate_to_preset(std::f32::consts::PI, 1.15);
         }
@@ -478,94 +584,116 @@ impl SectorView3D {
         );
 
         // ── 8. Floating Bottom-Center 3D Tactical HUD Toolbar ─────────────
-        let hud_area_rect = Rect::from_min_max(
-            Pos2::new(view_rect.left() + 100.0, view_rect.bottom() - 52.0),
-            Pos2::new(view_rect.right() - 14.0, view_rect.bottom() - 12.0),
-        );
-        if hud_area_rect.width() > 260.0 {
+        if hud_avail_w > 220.0 {
+            // Register an interactive backdrop shield on the HUD frame rect BEFORE
+            // painting buttons so padding/gaps never leak clicks or drags to canvas_resp.
+            if let Some(prev_r) = self.last_hud_rect {
+                let bg_resp = ui.interact(
+                    prev_r,
+                    ui.id().with("sector_3d_hud_bg"),
+                    Sense::click_and_drag(),
+                );
+                chrome_interacted |= bg_resp.clicked() || bg_resp.dragged();
+            }
+
             let mut hud_ui = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(hud_area_rect)
                     .layout(egui::Layout::bottom_up(egui::Align::Center)),
             );
-            theme::hud_frame().show(&mut hud_ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    if hud_btn(ui, "Fit", false)
-                        .on_hover_text("Frame entire sector (F)")
-                        .clicked()
-                    {
-                        fit_all_clicked = true;
-                    }
-                    if hud_btn(ui, "Top", false)
-                        .on_hover_text("Top-down tactical view (T)")
-                        .clicked()
-                    {
-                        camera.animate_top_down();
-                    }
-                    if hud_btn(ui, "Iso", false)
-                        .on_hover_text("3D isometric overview")
-                        .clicked()
-                    {
-                        camera.animate_isometric();
-                    }
-
-                    ui.separator();
-
-                    if hud_btn(ui, "Grid", settings.show_3d_grid)
-                        .on_hover_text("Toggle tactical ecliptic grid & sector hex")
-                        .clicked()
-                    {
-                        settings.show_3d_grid = !settings.show_3d_grid;
-                    }
-                    if hud_btn(ui, "Stems", settings.show_3d_stems)
-                        .on_hover_text("Toggle vertical 3D elevation drop-lines")
-                        .clicked()
-                    {
-                        settings.show_3d_stems = !settings.show_3d_stems;
-                    }
-                    if hud_btn(ui, "Gates", settings.show_3d_gates)
-                        .on_hover_text("Toggle jumpgates & superhighways")
-                        .clicked()
-                    {
-                        settings.show_3d_gates = !settings.show_3d_gates;
-                    }
-                    if hud_btn(ui, "Labels", settings.show_3d_gate_labels)
-                        .on_hover_text("Toggle gate destination tags")
-                        .clicked()
-                    {
-                        settings.show_3d_gate_labels = !settings.show_3d_gate_labels;
-                    }
-                    if hud_btn(ui, "Stations", settings.show_3d_stations)
-                        .on_hover_text("Toggle live stations")
-                        .clicked()
-                    {
-                        settings.show_3d_stations = !settings.show_3d_stations;
-                    }
-                    if hud_btn(ui, "Ships", settings.show_3d_ships)
-                        .on_hover_text("Toggle live ships")
-                        .clicked()
-                    {
-                        settings.show_3d_ships = !settings.show_3d_ships;
-                    }
-                    if hud_btn(ui, "Wrecks", settings.show_3d_wrecks)
-                        .on_hover_text("Toggle destroyed ship & station wrecks")
-                        .clicked()
-                    {
-                        settings.show_3d_wrecks = !settings.show_3d_wrecks;
-                    }
-                });
+            let mut hud_btn_clicked = false;
+            let frame_resp = theme::hud_frame().show(&mut hud_ui, |ui| {
+                if hud_two_row {
+                    ui.vertical_centered(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            hud_btn_clicked |=
+                                draw_hud_cam_buttons(ui, camera, &mut fit_all_clicked);
+                            ui.separator();
+                            hud_btn_clicked |= draw_hud_layer_group_a(ui, settings);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            hud_btn_clicked |= draw_hud_layer_group_b(ui, settings);
+                        });
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        hud_btn_clicked |= draw_hud_cam_buttons(ui, camera, &mut fit_all_clicked);
+                        ui.separator();
+                        hud_btn_clicked |= draw_hud_layer_group_a(ui, settings);
+                        hud_btn_clicked |= draw_hud_layer_group_b(ui, settings);
+                    });
+                }
             });
+            chrome_interacted |= hud_btn_clicked;
+            self.last_hud_rect = Some(frame_resp.response.rect);
+        } else {
+            self.last_hud_rect = None;
         }
 
-        // Subtle controls hint (top-right inside 3D viewport)
-        view_painter.text(
-            Pos2::new(view_rect.right() - 12.0, view_rect.top() + 10.0),
-            egui::Align2::RIGHT_TOP,
-            "L-Drag Orbit · R-Drag Pan · Scroll Zoom · Dbl-Click Gate Jump",
-            FontId::proportional(10.5),
-            theme::with_alpha(theme::TEXT_MUTED, 165),
-        );
+        // ── 9. Finalize Canvas Click & Double-Click (strictly after chrome) ─
+        let in_chrome_now =
+            |p: Pos2| compass_rect.contains(p) || self.last_hud_rect.is_some_and(|r| r.contains(p));
+        let mut clicked: Option<ClickedTarget> = None;
+        let mut clicked_empty = false;
+        if !chrome_interacted {
+            if canvas_resp.double_clicked()
+                && let (Some(pos), Some(sec)) = (canvas_resp.interact_pointer_pos(), sector)
+                && !in_chrome_now(pos)
+            {
+                match pick_target(
+                    pos,
+                    view_rect,
+                    vp,
+                    cam_eye,
+                    cam_forward,
+                    sec,
+                    world,
+                    selected_obj,
+                    selected_entity,
+                    settings,
+                ) {
+                    Some(ClickedTarget::Static(oid)) => {
+                        if let Some(obj) = sec.static_objects.iter().find(|o| o.id == oid)
+                            && matches!(
+                                obj.kind,
+                                StaticObjectKind::Gate | StaticObjectKind::Highway
+                            )
+                            && let Some((dest_id, _)) = resolve_gate_destination(obj, sec, universe)
+                        {
+                            jump_to_sector = Some(dest_id);
+                        }
+                    }
+                    None => {
+                        // Double-clicking empty space smoothly frames the entire sector
+                        fit_all_clicked = true;
+                    }
+                    Some(ClickedTarget::Entity(_)) => {}
+                }
+            } else if canvas_resp.clicked()
+                && let (Some(pos), Some(sec)) = (canvas_resp.interact_pointer_pos(), sector)
+                && !in_chrome_now(pos)
+            {
+                clicked = pick_target(
+                    pos,
+                    view_rect,
+                    vp,
+                    cam_eye,
+                    cam_forward,
+                    sec,
+                    world,
+                    selected_obj,
+                    selected_entity,
+                    settings,
+                );
+                if clicked.is_none() {
+                    clicked_empty = true;
+                }
+            }
+        }
 
         SectorViewResponse {
             close_clicked,
@@ -575,6 +703,252 @@ impl SectorView3D {
             fit_all_clicked,
         }
     }
+}
+
+/// Format a radar range ring distance in km cleanly (e.g. `50 km`, `12.5 km`).
+fn format_ring_km(km: f32) -> String {
+    if (km - km.round()).abs() < 0.05 {
+        format!("{} km", km.round() as i64)
+    } else {
+        format!("{km:.1} km")
+    }
+}
+
+/// Project crisp distance labels (e.g. `50 km`, `100 km`, `200 km`) onto the
+/// 3D ecliptic radar range rings along the North (+Z) axis, falling back to
+/// East (+X) when offscreen or colliding with HUD/compass chrome.
+fn draw_range_ring_labels(
+    painter: &egui::Painter,
+    view_rect: Rect,
+    vp: Mat4,
+    sector_center: Vec3,
+    sector_radius: f32,
+    compass_rect: Rect,
+    hud_rect: Rect,
+) {
+    let radii = radar_ring_radii(sector_radius);
+    let safe_rect = view_rect.shrink(10.0);
+    let mut placed: Vec<Rect> = vec![compass_rect.expand(6.0), hud_rect.expand(6.0)];
+    let font = FontId::monospace(9.5);
+    let text_col = theme::with_alpha(
+        theme::lerp_color(theme::TEXT_MUTED, theme::ACCENT, 0.50),
+        220,
+    );
+    let bg_col = theme::with_alpha(theme::BG_VOID, 185);
+    let border_col = theme::with_alpha(theme::ACCENT, 65);
+
+    for r in radii {
+        let label = format_ring_km(r);
+        let galley = painter.layout_no_wrap(label, font.clone(), text_col);
+        let sz = galley.rect.size() + Vec2::new(8.0, 3.0);
+
+        // Prefer North (+Z) ring crossing, fall back to East (+X)
+        let candidates = [
+            sector_center + Vec3::new(0.0, 0.0, r),
+            sector_center + Vec3::new(r, 0.0, 0.0),
+        ];
+        for world_pt in candidates {
+            let Some(sp) = project_point(vp, view_rect, world_pt, 1.0) else {
+                continue;
+            };
+            let pill_rect = Rect::from_center_size(sp + Vec2::new(0.0, -1.0), sz);
+            if !safe_rect.contains_rect(pill_rect) {
+                continue;
+            }
+            if placed.iter().any(|p| p.expand(3.0).intersects(pill_rect)) {
+                continue;
+            }
+            painter.rect_filled(pill_rect, CornerRadius::same(4), bg_col);
+            painter.rect_stroke(
+                pill_rect,
+                CornerRadius::same(4),
+                Stroke::new(0.8, border_col),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(pill_rect.min + Vec2::new(4.0, 1.5), galley, text_col);
+            placed.push(pill_rect);
+            break;
+        }
+    }
+
+    // Subtle North cardinal marker just outside the sector hex on +Z
+    let north_pt = sector_center + Vec3::new(0.0, 0.0, sector_radius.max(40.0) * 1.24);
+    if let Some(sp) = project_point(vp, view_rect, north_pt, 1.0) {
+        let n_rect = Rect::from_center_size(sp, Vec2::new(16.0, 14.0));
+        if safe_rect.contains_rect(n_rect) && !placed.iter().any(|p| p.intersects(n_rect)) {
+            painter.text(
+                sp,
+                egui::Align2::CENTER_CENTER,
+                "N",
+                FontId::monospace(10.0),
+                theme::with_alpha(theme::ACCENT, 210),
+            );
+        }
+    }
+}
+
+/// Build GPU instanced 3D ecliptic landmark halos:
+/// - Soft translucent volumetric mineral/gas aura discs around `ResourceZone`s
+/// - Pulsing violet energy rings around `Anomaly` objects
+fn build_halos(sector: &Sector, sector_radius: f32) -> Vec<HaloInstance> {
+    let mut halos = Vec::new();
+    let res_radius = (sector_radius * 0.145).clamp(14.0, 56.0);
+    let anom_radius = (sector_radius * 0.075).clamp(7.0, 26.0);
+
+    for (idx, obj) in sector.static_objects.iter().enumerate() {
+        let phase = (idx as f32 * 0.37) % 1.0;
+        match obj.kind {
+            StaticObjectKind::ResourceZone => {
+                let col = classify_resource_halo_color(obj);
+                halos.push(HaloInstance {
+                    pos: [obj.position.x, 0.0, obj.position.z],
+                    radius: res_radius,
+                    color: [col[0], col[1], col[2], 0.30],
+                    kind: 0.0,
+                    phase,
+                    _pad: [0.0; 2],
+                });
+            }
+            StaticObjectKind::Anomaly => {
+                // Main pulsing violet energy rings centered on the anomaly
+                halos.push(HaloInstance {
+                    pos: [obj.position.x, obj.position.y, obj.position.z],
+                    radius: anom_radius,
+                    color: [0.66, 0.52, 0.97, 0.78],
+                    kind: 1.0,
+                    phase,
+                    _pad: [0.0; 2],
+                });
+                // Subtle ecliptic shadow echo if elevated off the XZ plane
+                if obj.position.y.abs() > 2.0 {
+                    halos.push(HaloInstance {
+                        pos: [obj.position.x, 0.0, obj.position.z],
+                        radius: anom_radius * 0.72,
+                        color: [0.66, 0.52, 0.97, 0.34],
+                        kind: 1.0,
+                        phase: (phase + 0.25) % 1.0,
+                        _pad: [0.0; 2],
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    halos
+}
+
+/// Choose a subtle, atmospheric mineral/gas tint for a `ResourceZone` aura.
+fn classify_resource_halo_color(obj: &StaticObject) -> [f32; 3] {
+    let mut haystack = obj.name.to_lowercase();
+    for (k, v) in &obj.details {
+        haystack.push(' ');
+        haystack.push_str(&k.to_lowercase());
+        haystack.push(' ');
+        haystack.push_str(&v.to_lowercase());
+    }
+    if haystack.contains("helium")
+        || haystack.contains("hydrogen")
+        || haystack.contains("methane")
+        || haystack.contains("gas")
+        || haystack.contains("nebula")
+    {
+        [0.20, 0.82, 0.72] // soft emerald-teal gas cloud
+    } else if haystack.contains("ice") || haystack.contains("water") {
+        [0.36, 0.80, 0.98] // glacial cyan ice field
+    } else if haystack.contains("nividium") {
+        [0.80, 0.64, 0.98] // luminous crystalline violet
+    } else {
+        [0.92, 0.68, 0.28] // warm amber-copper ore/silicon belt
+    }
+}
+
+fn draw_hud_cam_buttons(
+    ui: &mut egui::Ui,
+    camera: &mut OrbitCamera,
+    fit_all_clicked: &mut bool,
+) -> bool {
+    let mut clicked = false;
+    if hud_btn(ui, "Fit", false)
+        .on_hover_text("Frame entire sector (F or Dbl-Click empty)")
+        .clicked()
+    {
+        *fit_all_clicked = true;
+        clicked = true;
+    }
+    if hud_btn(ui, "Top", false)
+        .on_hover_text("Top-down tactical view (T)")
+        .clicked()
+    {
+        camera.animate_top_down();
+        clicked = true;
+    }
+    if hud_btn(ui, "Iso", false)
+        .on_hover_text("3D isometric overview")
+        .clicked()
+    {
+        camera.animate_isometric();
+        clicked = true;
+    }
+    clicked
+}
+
+fn draw_hud_layer_group_a(ui: &mut egui::Ui, settings: &mut AppSettings) -> bool {
+    let mut clicked = false;
+    if hud_btn(ui, "Grid", settings.show_3d_grid)
+        .on_hover_text("Toggle tactical ecliptic grid & sector hex")
+        .clicked()
+    {
+        settings.show_3d_grid = !settings.show_3d_grid;
+        clicked = true;
+    }
+    if hud_btn(ui, "Stems", settings.show_3d_stems)
+        .on_hover_text("Toggle vertical 3D elevation drop-lines")
+        .clicked()
+    {
+        settings.show_3d_stems = !settings.show_3d_stems;
+        clicked = true;
+    }
+    if hud_btn(ui, "Gates", settings.show_3d_gates)
+        .on_hover_text("Toggle jumpgates & superhighways")
+        .clicked()
+    {
+        settings.show_3d_gates = !settings.show_3d_gates;
+        clicked = true;
+    }
+    clicked
+}
+
+fn draw_hud_layer_group_b(ui: &mut egui::Ui, settings: &mut AppSettings) -> bool {
+    let mut clicked = false;
+    if hud_btn(ui, "Labels", settings.show_3d_gate_labels)
+        .on_hover_text("Toggle gate destination tags")
+        .clicked()
+    {
+        settings.show_3d_gate_labels = !settings.show_3d_gate_labels;
+        clicked = true;
+    }
+    if hud_btn(ui, "Stations", settings.show_3d_stations)
+        .on_hover_text("Toggle live stations")
+        .clicked()
+    {
+        settings.show_3d_stations = !settings.show_3d_stations;
+        clicked = true;
+    }
+    if hud_btn(ui, "Ships", settings.show_3d_ships)
+        .on_hover_text("Toggle live ships")
+        .clicked()
+    {
+        settings.show_3d_ships = !settings.show_3d_ships;
+        clicked = true;
+    }
+    if hud_btn(ui, "Wrecks", settings.show_3d_wrecks)
+        .on_hover_text("Toggle destroyed ship & station wrecks")
+        .clicked()
+    {
+        settings.show_3d_wrecks = !settings.show_3d_wrecks;
+        clicked = true;
+    }
+    clicked
 }
 
 fn hud_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
@@ -742,6 +1116,7 @@ struct ProjectedIcon {
     selected: bool,
     hovered: bool,
     wreck: bool,
+    docked_count: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -760,6 +1135,7 @@ fn draw_icons_2d(
     hovered: Option<ClickedTarget>,
     settings: &AppSettings,
     pulse: f32,
+    time: f32,
 ) {
     let mut items: Vec<ProjectedIcon> = Vec::with_capacity(256);
 
@@ -784,6 +1160,7 @@ fn draw_icons_2d(
             selected: selected_obj == Some(obj.id),
             hovered: hovered == Some(ClickedTarget::Static(obj.id)),
             wreck: false,
+            docked_count: 0,
         });
     }
 
@@ -819,6 +1196,16 @@ fn draw_icons_2d(
                 .factions
                 .get(&eid)
                 .and_then(|f| fid_to_str.get(f).copied());
+            let docked_count = if !wreck
+                && (is_station
+                    || matches!(
+                        kind,
+                        LiveObjectKind::ShipExtraLarge | LiveObjectKind::ShipLarge
+                    )) {
+                world.children_of(eid).len()
+            } else {
+                0
+            };
             let icon = classify_live_entity(world, eid, kind, macro_name, owner_str);
             let color = world
                 .factions
@@ -834,6 +1221,7 @@ fn draw_icons_2d(
                 selected: selected_entity == Some(eid),
                 hovered: hovered == Some(ClickedTarget::Entity(eid)),
                 wreck,
+                docked_count,
             });
         }
     }
@@ -876,6 +1264,10 @@ fn draw_icons_2d(
             item.color
         };
 
+        if item.icon == IconId::Anomaly {
+            icons::draw_anomaly_pulse(painter, item.screen, half, time, item.selected);
+        }
+
         if item.selected {
             icons::draw_selection_reticle(
                 painter,
@@ -905,23 +1297,69 @@ fn draw_icons_2d(
             frame_color,
             item.wreck,
         );
+        if item.docked_count > 0 {
+            icons::draw_docked_badge(
+                painter,
+                item.screen,
+                half,
+                item.docked_count,
+                frame_color,
+                item.selected,
+            );
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pick_target(
     ptr: Pos2,
     rect: Rect,
     vp: Mat4,
+    cam_eye: Vec3,
+    cam_forward: Vec3,
     sector: &Sector,
     world: Option<&World>,
+    selected_obj: Option<ObjectId>,
+    selected_entity: Option<EntityId>,
     settings: &AppSettings,
 ) -> Option<ClickedTarget> {
-    let mut best: Option<(f32, ClickedTarget)> = None;
+    struct HitCandidate {
+        dist_px: f32,
+        rank: u8,
+        cam_depth: f32,
+        target: ClickedTarget,
+    }
+    let mut best: Option<HitCandidate> = None;
 
-    let consider = |sp: Pos2, target: ClickedTarget, best: &mut Option<(f32, ClickedTarget)>| {
+    let consider = |sp: Pos2,
+                    rank: u8,
+                    cam_depth: f32,
+                    target: ClickedTarget,
+                    best: &mut Option<HitCandidate>| {
         let d = sp.distance(ptr);
-        if d < 22.0 && best.as_ref().map_or(true, |(b, _)| d < *b) {
-            *best = Some((d, target));
+        if d >= 22.0 {
+            return;
+        }
+        let wins = best.as_ref().is_none_or(|b| {
+            // When two icons overlap closely on screen (within 7px), match
+            // `draw_icons_2d` layering priority (selected > station/gate > ship, then nearer).
+            if (d - b.dist_px).abs() <= 7.0 {
+                if rank != b.rank {
+                    rank > b.rank
+                } else {
+                    cam_depth < b.cam_depth
+                }
+            } else {
+                d < b.dist_px
+            }
+        });
+        if wins {
+            *best = Some(HitCandidate {
+                dist_px: d,
+                rank,
+                cam_depth,
+                target,
+            });
         }
     };
 
@@ -931,7 +1369,15 @@ fn pick_target(
             continue;
         }
         if let Some(sp) = project_point(vp, rect, obj.position, 1.2) {
-            consider(sp, ClickedTarget::Static(obj.id), &mut best);
+            let depth = (obj.position - cam_eye).dot(cam_forward);
+            let rank = if selected_obj == Some(obj.id) {
+                3
+            } else if is_gate || matches!(obj.kind, StaticObjectKind::Station) {
+                1
+            } else {
+                0
+            };
+            consider(sp, rank, depth, ClickedTarget::Static(obj.id), &mut best);
         }
     }
     if let Some(world) = world {
@@ -957,11 +1403,19 @@ fn pick_target(
                 continue;
             }
             if let Some(sp) = project_point(vp, rect, pos, 1.2) {
-                consider(sp, ClickedTarget::Entity(eid), &mut best);
+                let depth = (pos - cam_eye).dot(cam_forward);
+                let rank = if selected_entity == Some(eid) {
+                    3
+                } else if is_station {
+                    1
+                } else {
+                    0
+                };
+                consider(sp, rank, depth, ClickedTarget::Entity(eid), &mut best);
             }
         }
     }
-    best.map(|(_, t)| t)
+    best.map(|b| b.target)
 }
 
 /// Sleek bottom-left 3D orientation compass widget rotating in sync with `camera`.
@@ -972,8 +1426,8 @@ fn draw_orientation_compass(
     camera: &OrbitCamera,
     hovered: bool,
 ) {
-    // Glass circular backing
-    painter.circle_filled(center, radius, theme::with_alpha(theme::BG_PANEL, 224));
+    // High-opacity obsidian backing so gate tags/grid never bleed through
+    painter.circle_filled(center, radius, theme::with_alpha(theme::BG_PANEL, 250));
     painter.circle_stroke(
         center,
         radius,
@@ -994,13 +1448,14 @@ fn draw_orientation_compass(
     );
 
     let (right, up, forward) = camera.basis();
-    let arm = radius * 0.66;
+    let arm = radius * 0.62;
 
     struct AxisArm {
         label: &'static str,
         dir: Vec3,
         color: Color32,
         major: bool,
+        label_prio: u8,
     }
     let arms = [
         AxisArm {
@@ -1008,36 +1463,42 @@ fn draw_orientation_compass(
             dir: Vec3::Z,
             color: theme::ACCENT,
             major: true,
+            label_prio: 3,
         },
         AxisArm {
             label: "S",
             dir: -Vec3::Z,
             color: theme::TEXT_FAINT,
             major: false,
+            label_prio: 0,
         },
         AxisArm {
             label: "E",
             dir: Vec3::X,
             color: Color32::from_rgb(248, 128, 128),
             major: true,
+            label_prio: 2,
         },
         AxisArm {
             label: "W",
             dir: -Vec3::X,
             color: theme::TEXT_FAINT,
             major: false,
+            label_prio: 0,
         },
         AxisArm {
             label: "U",
             dir: Vec3::Y,
             color: theme::SUCCESS_GREEN,
             major: true,
+            label_prio: 1,
         },
         AxisArm {
             label: "D",
             dir: -Vec3::Y,
             color: theme::TEXT_FAINT,
             major: false,
+            label_prio: 0,
         },
     ];
 
@@ -1054,26 +1515,62 @@ fn draw_orientation_compass(
     // Draw far arms first so near arms layer cleanly on top
     projected.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
 
-    for (a, offset, depth) in projected {
+    for &(a, offset, depth) in &projected {
         let end = center + offset;
-        let alpha = if depth < 0.0 { 245 } else { 125 };
+        let alpha = if depth < 0.0 { 245 } else { 130 };
         let col = theme::with_alpha(a.color, alpha);
         painter.line_segment(
             [center, end],
             Stroke::new(if a.major { 1.7 } else { 1.0 }, col),
         );
         if a.major {
-            painter.circle_filled(end, 2.5, col);
-            let lbl_pos = center + offset * 1.24;
-            painter.text(
-                lbl_pos,
-                egui::Align2::CENTER_CENTER,
-                a.label,
-                FontId::monospace(9.5),
-                col,
-            );
+            painter.circle_filled(end, 2.3, col);
         }
     }
+
+    // Place major axis labels (N > E > U priority) with overlap avoidance so
+    // `N` and `U` never collide on the same vertical ray at default pitch.
+    let mut major_labels: Vec<(&AxisArm, Vec2, f32)> =
+        projected.into_iter().filter(|(a, _, _)| a.major).collect();
+    major_labels.sort_by_key(|a| std::cmp::Reverse(a.0.label_prio));
+
+    let mut placed_labels: Vec<Pos2> = Vec::with_capacity(3);
+    for (a, offset, depth) in major_labels {
+        let len = offset.length();
+        if len < 4.0 {
+            continue;
+        }
+        let dir2 = offset / len;
+        let base_pos = center + dir2 * (len + 7.5).min(radius - 6.0);
+        let mut lbl_pos = base_pos;
+        if placed_labels.iter().any(|p| p.distance(lbl_pos) < 11.0) {
+            // Try gentle perpendicular nudge left/right so U stays legible next to N
+            let perp = Vec2::new(-dir2.y, dir2.x);
+            let cand_a = base_pos + perp * 10.5;
+            let cand_b = base_pos - perp * 10.5;
+            if cand_a.distance(center) <= radius - 4.0
+                && placed_labels.iter().all(|p| p.distance(cand_a) >= 10.0)
+            {
+                lbl_pos = cand_a;
+            } else if cand_b.distance(center) <= radius - 4.0
+                && placed_labels.iter().all(|p| p.distance(cand_b) >= 10.0)
+            {
+                lbl_pos = cand_b;
+            } else {
+                continue;
+            }
+        }
+        let alpha = if depth < 0.0 { 245 } else { 160 };
+        painter.text(
+            lbl_pos,
+            egui::Align2::CENTER_CENTER,
+            a.label,
+            FontId::monospace(9.5),
+            theme::with_alpha(a.color, alpha),
+        );
+        placed_labels.push(lbl_pos);
+    }
+
     painter.circle_filled(center, 2.2, theme::TEXT_SECONDARY);
 }
 
@@ -1087,6 +1584,7 @@ fn draw_hover_card(
     universe: &Universe,
     fid_to_str: &HashMap<FactionId, &str>,
     target: ClickedTarget,
+    hud_guard_rect: Rect,
 ) {
     let mut lines: Vec<(String, Color32, bool)> = Vec::new();
     let anchor_pos: Option<Pos2> = match target {
@@ -1096,14 +1594,14 @@ fn draw_hover_card(
                 let kind_str = static_kind_label(&obj.kind);
                 let elev = format!(" · Y {:+.1} km", obj.position.y);
                 lines.push((format!("{kind_str}{elev}"), theme::TEXT_SECONDARY, false));
-                if matches!(obj.kind, StaticObjectKind::Gate | StaticObjectKind::Highway) {
-                    if let Some((_, dest_name)) = resolve_gate_destination(obj, sector, universe) {
-                        lines.push((
-                            format!("→ {dest_name} (Double-click to jump)"),
-                            theme::ACCENT,
-                            false,
-                        ));
-                    }
+                if matches!(obj.kind, StaticObjectKind::Gate | StaticObjectKind::Highway)
+                    && let Some((_, dest_name)) = resolve_gate_destination(obj, sector, universe)
+                {
+                    lines.push((
+                        format!("→ {dest_name} (Double-click to jump)"),
+                        theme::ACCENT,
+                        false,
+                    ));
                 }
                 project_point(vp, view_rect, obj.position, 1.3)
             } else {
@@ -1214,27 +1712,32 @@ fn draw_hover_card(
     let card_w = max_w + pad_x * 2.0;
     let card_h = pad_y * 2.0 + line_h * lines.len() as f32;
 
-    // Prefer top-right of anchor, clamped neatly inside view_rect.
+    // Prefer top-right of anchor, clamped neatly inside view_rect and above the bottom HUD.
     let mut x = anchor.x + 14.0;
     let mut y = anchor.y - card_h - 10.0;
     if x + card_w > view_rect.right() - 8.0 {
         x = (anchor.x - card_w - 14.0).max(view_rect.left() + 8.0);
     }
+    let max_bottom = (hud_guard_rect.top() - 8.0).max(view_rect.top() + card_h + 16.0);
     if y < view_rect.top() + 8.0 {
-        y = (anchor.y + 14.0).min(view_rect.bottom() - card_h - 8.0);
+        y = (anchor.y + 14.0).min(max_bottom - card_h);
     }
+    y = y.clamp(
+        view_rect.top() + 8.0,
+        (max_bottom - card_h).max(view_rect.top() + 8.0),
+    );
     let card_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(card_w, card_h));
 
-    // Drop shadow + glass card surface
+    // Drop shadow + solid obsidian card surface
     painter.rect_filled(
         card_rect.translate(Vec2::new(0.0, 3.0)),
         CornerRadius::same(7),
-        Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+        Color32::from_rgba_unmultiplied(0, 0, 0, 125),
     );
     painter.rect_filled(
         card_rect,
         CornerRadius::same(7),
-        theme::with_alpha(theme::BG_PANEL, 242),
+        theme::with_alpha(theme::BG_PANEL, 248),
     );
     painter.rect_stroke(
         card_rect,
@@ -1250,6 +1753,94 @@ fn draw_hover_card(
     }
 }
 
+struct GateTagPlacement {
+    anchor: Pos2,
+    ring_px: f32,
+    size: Vec2,
+    galley: std::sync::Arc<egui::Galley>,
+    color: Color32,
+    priority: u8,
+}
+
+/// Resolve non-overlapping screen rects for gate destination tags, avoiding
+/// previously placed tags, all gate portal rings, the orientation compass, and
+/// the bottom HUD toolbar.
+fn resolve_tag_rects(tags: &[(Pos2, f32, Vec2)], view_rect: Rect, obstacles: &[Rect]) -> Vec<Rect> {
+    let safe = view_rect.shrink(6.0);
+    let mut occupied: Vec<Rect> = obstacles.to_vec();
+    let mut results: Vec<Rect> = Vec::with_capacity(tags.len());
+
+    let clamp_to_safe = |r: Rect| -> Rect {
+        let max_x = (safe.right() - r.width()).max(safe.left());
+        let max_y = (safe.bottom() - r.height()).max(safe.top());
+        let x = r.left().clamp(safe.left(), max_x);
+        let y = r.top().clamp(safe.top(), max_y);
+        Rect::from_min_size(Pos2::new(x, y), r.size())
+    };
+
+    for &(anchor, ring_px, sz) in tags {
+        let gap = ring_px + 7.0;
+        let step_y = sz.y + 5.0;
+        let candidates = [
+            // 1. Directly below portal
+            Pos2::new(anchor.x - sz.x * 0.5, anchor.y + gap),
+            // 2. Directly above portal
+            Pos2::new(anchor.x - sz.x * 0.5, anchor.y - gap - sz.y),
+            // 3. Right of portal
+            Pos2::new(anchor.x + gap + 3.0, anchor.y - sz.y * 0.5),
+            // 4. Left of portal
+            Pos2::new(anchor.x - gap - 3.0 - sz.x, anchor.y - sz.y * 0.5),
+            // 5. Stepped below & above (for tightly paired superhighways)
+            Pos2::new(anchor.x - sz.x * 0.5, anchor.y + gap + step_y),
+            Pos2::new(anchor.x - sz.x * 0.5, anchor.y - gap - sz.y - step_y),
+            Pos2::new(anchor.x + gap + 3.0, anchor.y + gap),
+            Pos2::new(anchor.x - gap - 3.0 - sz.x, anchor.y + gap),
+            Pos2::new(anchor.x + gap + 3.0, anchor.y - gap - sz.y),
+            Pos2::new(anchor.x - gap - 3.0 - sz.x, anchor.y - gap - sz.y),
+            Pos2::new(anchor.x - sz.x * 0.5, anchor.y + gap + step_y * 2.0),
+            Pos2::new(anchor.x - sz.x * 0.5, anchor.y - gap - sz.y - step_y * 2.0),
+        ];
+
+        let mut chosen: Option<Rect> = None;
+        for cand_min in candidates {
+            let rect = clamp_to_safe(Rect::from_min_size(cand_min, sz));
+            if !occupied.iter().any(|o| o.expand(3.0).intersects(rect)) {
+                chosen = Some(rect);
+                break;
+            }
+        }
+        let rect = chosen.unwrap_or_else(|| {
+            // Fallback: pick candidate with minimum overlap area
+            let mut best_r = clamp_to_safe(Rect::from_min_size(candidates[0], sz));
+            let mut best_overlap = f32::INFINITY;
+            for cand_min in candidates {
+                let r = clamp_to_safe(Rect::from_min_size(cand_min, sz));
+                let overlap: f32 = occupied
+                    .iter()
+                    .map(|o| {
+                        let inter = o.intersect(r);
+                        if inter.is_positive() {
+                            inter.width() * inter.height()
+                        } else {
+                            0.0
+                        }
+                    })
+                    .sum();
+                if overlap < best_overlap {
+                    best_overlap = overlap;
+                    best_r = r;
+                }
+            }
+            best_r
+        });
+
+        occupied.push(rect);
+        results.push(rect);
+    }
+
+    results
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_gates_2d(
     painter: &egui::Painter,
@@ -1263,12 +1854,18 @@ fn draw_gates_2d(
     hovered: Option<ClickedTarget>,
     show_labels: bool,
     pulse: f32,
+    time: f32,
+    compass_rect: Rect,
+    hud_guard_rect: Rect,
 ) {
     let fov_factor = 2.0 * 30.0_f32.to_radians().tan();
 
     const RING_PX: f32 = 9.5;
-    const ARROW_PX: f32 = 16.5;
+    const ARROW_PX: f32 = 17.5;
     const SEGMENTS: usize = 32;
+
+    let mut pending_tags: Vec<GateTagPlacement> = Vec::new();
+    let mut obstacles: Vec<Rect> = vec![compass_rect.expand(6.0), hud_guard_rect.expand(6.0)];
 
     for obj in &sector.static_objects {
         if !matches!(obj.kind, StaticObjectKind::Gate | StaticObjectKind::Highway) {
@@ -1284,7 +1881,7 @@ fn draw_gates_2d(
         }
 
         let is_superhighway = matches!(obj.kind, StaticObjectKind::Highway);
-        let is_entry = is_superhighway
+        let is_outbound = is_superhighway
             && obj
                 .details
                 .iter()
@@ -1307,7 +1904,7 @@ fn draw_gates_2d(
             } else {
                 theme::GATE_BLUE
             };
-            (c, theme::lerp_color(c, theme::ACCENT, 0.45))
+            (c, theme::lerp_color(c, theme::ACCENT, 0.50))
         };
 
         let dist = (obj.position - cam_eye).length().max(1.0);
@@ -1319,80 +1916,179 @@ fn draw_gates_2d(
         let axis_side = dir.cross(Vec3::Y).normalize_or_zero();
         let axis_up = Vec3::Y;
 
-        let mut pts = Vec::with_capacity(SEGMENTS);
-        let mut all_ok = true;
-        for i in 0..SEGMENTS {
-            let t = (i as f32 / SEGMENTS as f32) * std::f32::consts::TAU;
-            let p = obj.position + radius * (t.cos() * axis_side + t.sin() * axis_up);
-            match project_point(vp, view_rect, p, 2.0) {
-                Some(sp) => pts.push(sp),
-                None => {
-                    all_ok = false;
-                    break;
-                }
+        let project_ring = |r_scale: f32| -> Option<Vec<Pos2>> {
+            let mut pts = Vec::with_capacity(SEGMENTS);
+            for i in 0..SEGMENTS {
+                let t = (i as f32 / SEGMENTS as f32) * std::f32::consts::TAU;
+                let p =
+                    obj.position + (radius * r_scale) * (t.cos() * axis_side + t.sin() * axis_up);
+                pts.push(project_point(vp, view_rect, p, 2.0)?);
             }
-        }
-        if !all_ok {
-            continue;
-        }
+            Some(pts)
+        };
 
+        let Some(pts) = project_ring(1.0) else {
+            continue;
+        };
         let Some(s_center) = project_point(vp, view_rect, obj.position, 2.0) else {
             continue;
         };
+
+        // Reserve portal ring area so neighbouring gate tags never cover this ring
+        obstacles.push(Rect::from_center_size(
+            s_center,
+            Vec2::splat((ring_px + 6.0) * 2.0),
+        ));
 
         if is_selected {
             icons::draw_selection_reticle(
                 painter,
                 s_center,
-                ring_px + 2.0,
+                ring_px + 2.5,
                 theme::SELECTION,
                 pulse,
             );
         } else if is_hovered {
-            icons::draw_hover_ring(painter, s_center, ring_px + 1.5, ring_col);
+            icons::draw_hover_ring(painter, s_center, ring_px + 2.0, ring_col);
         }
 
-        // Single closed PathShape with subtle luminous portal interior fill
+        // Soft outer luminous portal glow ring
+        if let Some(outer_pts) = project_ring(1.28) {
+            painter.add(egui::Shape::Path(egui::epaint::PathShape {
+                points: outer_pts,
+                closed: true,
+                fill: Color32::TRANSPARENT,
+                stroke: egui::epaint::PathStroke::new(
+                    if is_selected { 3.2 } else { 2.4 },
+                    theme::with_alpha(ring_col, if is_selected { 80 } else { 52 }),
+                ),
+            }));
+        }
+
+        // Main portal ring with subtle luminous interior fill
         painter.add(egui::Shape::Path(egui::epaint::PathShape {
             points: pts,
             closed: true,
-            fill: theme::with_alpha(ring_col, if is_selected { 55 } else { 32 }),
+            fill: theme::with_alpha(ring_col, if is_selected { 60 } else { 34 }),
             stroke: egui::epaint::PathStroke::new(
-                if is_selected { 2.2 } else { 1.7 },
-                theme::with_alpha(ring_col, 240),
+                if is_selected { 2.2 } else { 1.75 },
+                theme::with_alpha(ring_col, 242),
             ),
         }));
 
-        let arrow_stroke = Stroke::new(if is_selected { 2.0 } else { 1.5 }, arrow_col);
+        // Inner energy core ring
+        if let Some(inner_pts) = project_ring(0.64) {
+            painter.add(egui::Shape::Path(egui::epaint::PathShape {
+                points: inner_pts,
+                closed: true,
+                fill: Color32::TRANSPARENT,
+                stroke: egui::epaint::PathStroke::new(0.9, theme::with_alpha(arrow_col, 115)),
+            }));
+        }
+
+        // Upgraded directional glow beam + sleek energy chevrons
+        let beam_glow = Stroke::new(
+            if is_selected { 4.2 } else { 3.4 },
+            theme::with_alpha(arrow_col, 55),
+        );
+        let arrow_stroke = Stroke::new(if is_selected { 1.9 } else { 1.45 }, arrow_col);
         if is_superhighway {
             let outer = obj.position - dir * arrow_len;
             if let Some(s_outer) = project_point(vp, view_rect, outer, 2.0) {
+                painter.line_segment([s_center, s_outer], beam_glow);
                 painter.line_segment([s_center, s_outer], arrow_stroke);
-                if is_entry {
-                    draw_arrowhead(painter, s_outer, s_center, arrow_col);
+                let (tail, tip) = if is_outbound {
+                    (s_center, s_outer)
                 } else {
-                    draw_arrowhead(painter, s_center, s_outer, arrow_col);
+                    (s_outer, s_center)
+                };
+                // Dual directional flow chevrons along the superhighway vector
+                let phase = (time * 0.9).fract();
+                let seg = tip - tail;
+                if seg.length() > 4.0 {
+                    let u1 = 0.45 + 0.14 * phase;
+                    let u2 = 0.88 + 0.10 * phase;
+                    draw_chevron(
+                        painter,
+                        tail + seg * u1.min(1.0),
+                        seg.normalized(),
+                        4.2,
+                        theme::with_alpha(arrow_col, 175),
+                        1.5,
+                    );
+                    draw_chevron(
+                        painter,
+                        tail + seg * u2.min(1.05),
+                        seg.normalized(),
+                        5.2,
+                        arrow_col,
+                        if is_selected { 2.0 } else { 1.7 },
+                    );
                 }
             }
         } else {
             let tip_inward = obj.position + dir * arrow_len;
             let tip_outward = obj.position - dir * arrow_len;
             if let Some(s_inward) = project_point(vp, view_rect, tip_inward, 2.0) {
+                painter.line_segment([s_center, s_inward], beam_glow);
                 painter.line_segment([s_center, s_inward], arrow_stroke);
-                draw_arrowhead(painter, s_inward, s_center, arrow_col);
+                let seg = s_inward - s_center;
+                if seg.length() > 3.0 {
+                    let d = seg.normalized();
+                    draw_chevron(
+                        painter,
+                        s_inward,
+                        d,
+                        5.0,
+                        arrow_col,
+                        if is_selected { 2.0 } else { 1.65 },
+                    );
+                    draw_chevron(
+                        painter,
+                        s_center + seg * 0.62,
+                        d,
+                        3.8,
+                        theme::with_alpha(arrow_col, 150),
+                        1.3,
+                    );
+                }
             }
             if let Some(s_outward) = project_point(vp, view_rect, tip_outward, 2.0) {
+                painter.line_segment([s_center, s_outward], beam_glow);
                 painter.line_segment([s_center, s_outward], arrow_stroke);
-                draw_arrowhead(painter, s_outward, s_center, arrow_col);
+                let seg = s_outward - s_center;
+                if seg.length() > 3.0 {
+                    let d = seg.normalized();
+                    draw_chevron(
+                        painter,
+                        s_outward,
+                        d,
+                        5.0,
+                        arrow_col,
+                        if is_selected { 2.0 } else { 1.65 },
+                    );
+                    draw_chevron(
+                        painter,
+                        s_center + seg * 0.62,
+                        d,
+                        3.8,
+                        theme::with_alpha(arrow_col, 150),
+                        1.3,
+                    );
+                }
             }
         }
 
-        // Subtle persistent destination tag pill near the gate
+        // Queue destination tag for anti-overlap layout
         if show_labels {
             let label = resolve_gate_destination(obj, sector, universe)
                 .map(|(_, name)| {
                     if is_superhighway {
-                        format!("⇒ {name}")
+                        if is_outbound {
+                            format!("⇒ {name}")
+                        } else {
+                            format!("⇐ {name}")
+                        }
                     } else {
                         format!("→ {name}")
                     }
@@ -1402,35 +2098,170 @@ fn draw_gates_2d(
                 let font = FontId::proportional(10.0);
                 let galley = painter.layout_no_wrap(label, font, ring_col);
                 let sz = galley.rect.size() + Vec2::new(10.0, 4.0);
-                let tag_pos = Pos2::new(s_center.x - sz.x * 0.5, s_center.y + ring_px + 6.0);
-                let tag_rect = Rect::from_min_size(tag_pos, sz);
-                painter.rect_filled(
-                    tag_rect,
-                    CornerRadius::same(4),
-                    theme::with_alpha(theme::BG_VOID, 200),
-                );
-                painter.rect_stroke(
-                    tag_rect,
-                    CornerRadius::same(4),
-                    Stroke::new(0.8, theme::with_alpha(ring_col, 110)),
-                    egui::StrokeKind::Inside,
-                );
-                painter.galley(tag_rect.min + Vec2::new(5.0, 2.0), galley, ring_col);
+                let priority = if is_selected {
+                    2
+                } else if is_hovered {
+                    1
+                } else {
+                    0
+                };
+                pending_tags.push(GateTagPlacement {
+                    anchor: s_center,
+                    ring_px,
+                    size: sz,
+                    galley,
+                    color: ring_col,
+                    priority,
+                });
             }
         }
     }
+
+    if pending_tags.is_empty() {
+        return;
+    }
+
+    // Prioritize selected/hovered gates, then deterministic top-to-bottom order
+    pending_tags.sort_by(|a, b| {
+        b.priority.cmp(&a.priority).then_with(|| {
+            a.anchor
+                .y
+                .partial_cmp(&b.anchor.y)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+
+    let tag_inputs: Vec<(Pos2, f32, Vec2)> = pending_tags
+        .iter()
+        .map(|t| (t.anchor, t.ring_px, t.size))
+        .collect();
+    let placed_rects = resolve_tag_rects(&tag_inputs, view_rect, &obstacles);
+
+    for (tag, tag_rect) in pending_tags.into_iter().zip(placed_rects) {
+        // Draw a subtle leader tick if anti-overlap had to displace this tag
+        let closest = Pos2::new(
+            tag.anchor.x.clamp(tag_rect.left(), tag_rect.right()),
+            tag.anchor.y.clamp(tag_rect.top(), tag_rect.bottom()),
+        );
+        let gap_dist = closest.distance(tag.anchor);
+        if gap_dist > tag.ring_px + 12.0 {
+            let dir = (closest - tag.anchor).normalized();
+            let rim = tag.anchor + dir * (tag.ring_px + 2.5);
+            painter.line_segment(
+                [rim, closest],
+                Stroke::new(0.85, theme::with_alpha(tag.color, 115)),
+            );
+        }
+
+        painter.rect_filled(
+            tag_rect,
+            CornerRadius::same(4),
+            theme::with_alpha(theme::BG_VOID, 224),
+        );
+        painter.rect_stroke(
+            tag_rect,
+            CornerRadius::same(4),
+            Stroke::new(0.9, theme::with_alpha(tag.color, 130)),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(tag_rect.min + Vec2::new(5.0, 2.0), tag.galley, tag.color);
+    }
 }
 
-fn draw_arrowhead(painter: &egui::Painter, tip: Pos2, tail: Pos2, color: Color32) {
-    let dir = (tip - tail).normalized();
+/// Draw a sleek directional V-chevron centered on `tip` pointing along `dir`.
+fn draw_chevron(
+    painter: &egui::Painter,
+    tip: Pos2,
+    dir: Vec2,
+    size: f32,
+    color: Color32,
+    width: f32,
+) {
     let perp = Vec2::new(-dir.y, dir.x);
-    painter.add(egui::Shape::convex_polygon(
-        vec![
-            tip,
-            tip - dir * 7.5 + perp * 3.6,
-            tip - dir * 7.5 - perp * 3.6,
-        ],
-        color,
-        Stroke::NONE,
-    ));
+    let wing_l = tip - dir * size + perp * (size * 0.72);
+    let wing_r = tip - dir * size - perp * (size * 0.72);
+    let stroke = Stroke::new(width, color);
+    painter.line_segment([wing_l, tip], stroke);
+    painter.line_segment([wing_r, tip], stroke);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use map_domain::objects::StaticObject;
+
+    #[test]
+    fn format_ring_km_handles_integers_and_halves() {
+        assert_eq!(format_ring_km(50.0), "50 km");
+        assert_eq!(format_ring_km(200.0), "200 km");
+        assert_eq!(format_ring_km(12.5), "12.5 km");
+    }
+
+    #[test]
+    fn resolve_tag_rects_separates_paired_superhighway_tags_and_avoids_rings() {
+        let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0));
+        // Two superhighway portals sitting very close on screen
+        let a = Pos2::new(500.0, 300.0);
+        let b = Pos2::new(518.0, 312.0);
+        let sz = Vec2::new(128.0, 18.0);
+        let ring_a = Rect::from_center_size(a, Vec2::splat(30.0));
+        let ring_b = Rect::from_center_size(b, Vec2::splat(30.0));
+        let rects = resolve_tag_rects(&[(a, 9.5, sz), (b, 9.5, sz)], view, &[ring_a, ring_b]);
+        assert_eq!(rects.len(), 2);
+        assert!(
+            !rects[0].intersects(rects[1]),
+            "paired gate tags must not overlap: {:?} vs {:?}",
+            rects[0],
+            rects[1]
+        );
+        for r in &rects {
+            assert!(view.contains_rect(*r), "tag {:?} escaped view", r);
+            assert!(!r.intersects(ring_a), "tag {:?} overlapped portal A", r);
+            assert!(!r.intersects(ring_b), "tag {:?} overlapped portal B", r);
+        }
+    }
+
+    #[test]
+    fn build_halos_emits_resource_and_anomaly_instances() {
+        let sector = Sector {
+            id: SectorId(1),
+            name: "Test".into(),
+            faction: None,
+            map_position: glam::Vec2::ZERO,
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+            static_objects: vec![
+                StaticObject {
+                    id: ObjectId(1),
+                    kind: StaticObjectKind::ResourceZone,
+                    position: Vec3::new(40.0, 5.0, 20.0),
+                    faction: None,
+                    name: "Helium Cloud".into(),
+                    rotation: None,
+                    details: vec![],
+                },
+                StaticObject {
+                    id: ObjectId(2),
+                    kind: StaticObjectKind::Anomaly,
+                    position: Vec3::new(-30.0, 10.0, -15.0),
+                    faction: None,
+                    name: "Spatial Anomaly".into(),
+                    rotation: None,
+                    details: vec![],
+                },
+            ],
+        };
+        let halos = build_halos(&sector, 150.0);
+        // 1 resource field on ecliptic + 1 anomaly ring at pos.y + 1 ecliptic shadow echo
+        assert_eq!(halos.len(), 3);
+        assert_eq!(halos[0].kind, 0.0);
+        assert_eq!(halos[0].pos[1], 0.0);
+        assert!(
+            halos[0].color[1] > halos[0].color[0],
+            "helium gas should tint emerald-teal"
+        );
+        assert_eq!(halos[1].kind, 1.0);
+        assert_eq!(halos[2].kind, 1.0);
+    }
 }

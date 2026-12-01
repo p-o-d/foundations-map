@@ -7,9 +7,10 @@
 //! Sub-passes:
 //!   1. Procedural deep-space skybox (multi-layer starfield + subtle faction
 //!      nebula mist + radial vignette).
-//!   2. Analytic `fwidth`-antialiased XZ tactical ecliptic grid, concentric
-//!      range rings, cardinal axes, and X4-inspired sector boundary hexagon.
-//!   3. Reversed-Z depth-tested 3D elevation drop-lines (stems) + glowing
+//!   2. Analytic `fwidth`-antialiased XZ tactical ecliptic grid, exact-km
+//!      concentric range rings, cardinal axes, and X4-inspired sector boundary hexagon.
+//!   3. Instanced 3D volumetric resource-field halos & pulsing violet anomaly rings.
+//!   4. Reversed-Z depth-tested 3D elevation drop-lines (stems) + glowing
 //!      ecliptic foot markers & selected-object holo-beacon ring.
 
 use bytemuck::{Pod, Zeroable};
@@ -20,6 +21,33 @@ use glam::{Mat4, Vec3};
 const MSAA_SAMPLES: u32 = 4;
 const MAX_STEM_VERTS: usize = 32_768; // 16k elevation stems
 const MAX_FOOT_INSTANCES: usize = 8_192;
+const MAX_HALO_INSTANCES: usize = 1_024;
+
+/// Compute three clean, human-readable concentric radar ring radii (in world km)
+/// tailored to `sector_radius` so both the GPU range rings and projected 2D
+/// distance labels share exact round km values (e.g. `50 km`, `100 km`, `200 km`).
+pub fn radar_ring_radii(sector_radius: f32) -> [f32; 3] {
+    let sec_r = sector_radius.max(30.0);
+    let target = sec_r * 1.10;
+    let mag = 10.0_f32.powf(target.log10().floor());
+    let m = target / mag;
+    let mults = if m < 1.5 {
+        [0.25, 0.5, 1.0]
+    } else if m < 2.0 {
+        [0.5, 1.0, 1.5]
+    } else if m < 3.0 {
+        [0.5, 1.0, 2.0]
+    } else if m < 4.0 {
+        [1.0, 2.0, 3.0]
+    } else if m < 5.0 {
+        [1.0, 2.0, 4.0]
+    } else if m < 7.5 {
+        [1.0, 2.5, 5.0]
+    } else {
+        [2.5, 5.0, 7.5]
+    };
+    [mults[0] * mag, mults[1] * mag, mults[2] * mag]
+}
 
 // ── Shared GPU uniform structs (16-byte aligned for WGSL) ──────────────────
 
@@ -35,6 +63,7 @@ struct FrameUniforms {
     faction_tint: [f32; 4],  // rgb = sector faction linear/srgb tint, w = is_srgb (0 or 1)
     flags: [f32; 4],         // x = show_starfield, y = show_grid, z = has_selection, w = unused
     selected_pos: [f32; 4],  // xyz = selected world pos, w = ring radius
+    ring_radii: [f32; 4],    // xyz = 3 concentric radar ring radii (km), w = unused
 }
 
 /// One vertex of a 3D line segment (elevation stems).
@@ -55,6 +84,20 @@ pub struct FootInstance {
     pub color: [f32; 4], // RGBA
 }
 
+/// One instanced 3D ecliptic landmark aura:
+/// - `kind == 0.0`: soft volumetric translucent mineral/gas resource field halo
+/// - `kind == 1.0`: pulsing violet anomaly energy rings
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct HaloInstance {
+    pub pos: [f32; 3],   // world center (x, y, z)
+    pub radius: f32,     // world km radius
+    pub color: [f32; 4], // RGB + base alpha
+    pub kind: f32,       // 0.0 = resource field, 1.0 = pulsing anomaly
+    pub phase: f32,      // per-instance phase offset
+    pub _pad: [f32; 2],
+}
+
 /// Per-frame parameters passed from `SectorView3D` into the wgpu callback.
 pub struct SceneParams {
     pub vp_rev_z: Mat4,
@@ -73,6 +116,7 @@ pub struct SceneParams {
     pub selected_pos: Option<Vec3>,
     pub stems: Vec<StemVertex>,
     pub feet: Vec<FootInstance>,
+    pub halos: Vec<HaloInstance>,
     pub viewport_px: [u32; 2],
 }
 
@@ -93,6 +137,7 @@ struct FrameUniforms {
     faction_tint: vec4<f32>,
     flags: vec4<f32>,
     selected_pos: vec4<f32>,
+    ring_radii: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> u: FrameUniforms;
 
@@ -198,18 +243,18 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
     var col = mix(vec3<f32>(0.036, 0.052, 0.095), vec3<f32>(0.018, 0.026, 0.048), smoothstep(0.0, 0.85, elev));
 
     if (u.flags.x > 0.5) {
-        // Subtle galactic band + faction-tinted nebula cloud
-        let band = exp(-abs(ray.y + 0.12 * sin(ray.x * 2.2)) * 3.8);
-        let n1 = fbm(ray * 3.2 + vec3<f32>(1.7, 0.3, -2.1));
-        let n2 = fbm(ray * 6.5 - vec3<f32>(0.9, 2.4, 1.1));
-        let nebula = smoothstep(0.42, 0.86, n1 * 0.72 + n2 * 0.28);
-        let faction_col = mix(vec3<f32>(0.18, 0.45, 0.75), u.faction_tint.rgb, 0.55);
-        col += faction_col * nebula * (0.045 + 0.055 * band);
-        col += vec3<f32>(0.08, 0.14, 0.24) * band * n2 * 0.06;
+        // Atmospheric galactic band + faction-tinted nebula clouds
+        let band = exp(-abs(ray.y + 0.14 * sin(ray.x * 2.2)) * 3.1);
+        let n1 = fbm(ray * 3.0 + vec3<f32>(1.7, 0.3, -2.1));
+        let n2 = fbm(ray * 6.2 - vec3<f32>(0.9, 2.4, 1.1));
+        let nebula = smoothstep(0.36, 0.84, n1 * 0.70 + n2 * 0.30);
+        let faction_col = mix(vec3<f32>(0.20, 0.52, 0.84), u.faction_tint.rgb, 0.58);
+        col += faction_col * nebula * (0.095 + 0.115 * band);
+        col += vec3<f32>(0.11, 0.19, 0.34) * band * n2 * 0.11;
 
         // Multi-layer procedural starfield
-        col += star_layer(ray, 95.0, 0.965) * 0.75;
-        col += star_layer(ray, 190.0, 0.975) * 0.48;
+        col += star_layer(ray, 92.0, 0.952) * 0.88;
+        col += star_layer(ray, 185.0, 0.968) * 0.58;
     }
 
     // Gentle radial vignette focusing attention on the tactical holotable
@@ -232,6 +277,7 @@ struct FrameUniforms {
     faction_tint: vec4<f32>,
     flags: vec4<f32>,
     selected_pos: vec4<f32>,
+    ring_radii: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> u: FrameUniforms;
 
@@ -293,7 +339,9 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
     let dist = length(rel);
     let sec_r = max(u.sector_center.w, 40.0);
 
-    var rgb = vec3<f32>(0.0);
+    // Porter-Duff premultiplied accumulator; un-premultiplied right before sRGB→linear output
+    // so straight ALPHA_BLENDING never double-darkens translucent grid lines.
+    var pm_rgb = vec3<f32>(0.0);
     var alpha = 0.0;
 
     if (u.flags.y > 0.5) {
@@ -315,43 +363,61 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
         let horizon_fade = 1.0 - smoothstep(u.eye.w * 2.2, u.eye.w * 5.2, cam_dist);
         let env = radial_fade * horizon_fade;
 
-        let minor_col = vec3<f32>(0.16, 0.24, 0.38);
-        let major_col = vec3<f32>(0.24, 0.38, 0.58);
+        let minor_col = vec3<f32>(0.24, 0.36, 0.56);
+        let major_col = vec3<f32>(0.34, 0.52, 0.78);
 
-        let minor_a_val = minor_a * 0.20 * env;
-        let major_a_val = max(major_a, major_b) * 0.34 * env;
-
-        rgb += minor_col * minor_a_val + major_col * major_a_val;
-        alpha = max(alpha, minor_a_val + major_a_val);
+        let minor_a_val = minor_a * 0.17 * env;
+        if (minor_a_val > 0.001) {
+            pm_rgb = minor_col * minor_a_val + pm_rgb * (1.0 - minor_a_val);
+            alpha = minor_a_val + alpha * (1.0 - minor_a_val);
+        }
+        let major_a_val = max(major_a, major_b) * 0.30 * env;
+        if (major_a_val > 0.001) {
+            pm_rgb = major_col * major_a_val + pm_rgb * (1.0 - major_a_val);
+            alpha = major_a_val + alpha * (1.0 - major_a_val);
+        }
 
         // Subtle cardinal crosshairs (+Z North highlighted in tactical cyan)
         let fw_x = max(fwidth(rel.x), 1e-4);
         let fw_z = max(fwidth(rel.y), 1e-4);
         let axis_ns = (1.0 - smoothstep(0.6 * fw_x, 1.7 * fw_x, abs(rel.x))) * env;
         let axis_ew = (1.0 - smoothstep(0.6 * fw_z, 1.7 * fw_z, abs(rel.y))) * env;
-        let north_boost = select(0.28, 0.55, rel.y > 0.0);
-        let axis_ns_col = select(vec3<f32>(0.32, 0.44, 0.64), vec3<f32>(0.22, 0.74, 0.97), rel.y > 0.0);
-        rgb = mix(rgb, axis_ns_col, axis_ns * north_boost);
-        rgb = mix(rgb, vec3<f32>(0.32, 0.44, 0.64), axis_ew * 0.26);
-        alpha = max(alpha, max(axis_ns * north_boost, axis_ew * 0.26));
+        let north_boost = select(0.24, 0.52, rel.y > 0.0);
+        let axis_ns_col = select(vec3<f32>(0.36, 0.50, 0.72), vec3<f32>(0.22, 0.74, 0.97), rel.y > 0.0);
+        let ns_a = axis_ns * north_boost;
+        if (ns_a > 0.001) {
+            pm_rgb = axis_ns_col * ns_a + pm_rgb * (1.0 - ns_a);
+            alpha = ns_a + alpha * (1.0 - ns_a);
+        }
+        let ew_a = axis_ew * 0.24;
+        if (ew_a > 0.001) {
+            let ew_col = vec3<f32>(0.36, 0.50, 0.72);
+            pm_rgb = ew_col * ew_a + pm_rgb * (1.0 - ew_a);
+            alpha = ew_a + alpha * (1.0 - ew_a);
+        }
 
-        // Concentric radar range rings (0.38R, 0.72R, 1.05R)
-        let r1 = ring_line(dist, sec_r * 0.38, 1.0);
-        let r2 = ring_line(dist, sec_r * 0.72, 1.05);
-        let r3 = ring_line(dist, sec_r * 1.05, 1.15);
-        let rings = max(r1 * 0.24, max(r2 * 0.30, r3 * 0.36)) * horizon_fade;
-        let ring_col = vec3<f32>(0.24, 0.68, 0.92);
-        rgb = mix(rgb, ring_col, rings);
-        alpha = max(alpha, rings);
+        // Concentric exact-km radar range rings (matched to 2D projected distance labels)
+        let r1 = ring_line(dist, u.ring_radii.x, 1.0);
+        let r2 = ring_line(dist, u.ring_radii.y, 1.1);
+        let r3 = ring_line(dist, u.ring_radii.z, 1.2);
+        let rings_a = max(r1 * 0.26, max(r2 * 0.34, r3 * 0.44)) * horizon_fade;
+        if (rings_a > 0.001) {
+            let ring_col = vec3<f32>(0.26, 0.74, 0.96);
+            pm_rgb = ring_col * rings_a + pm_rgb * (1.0 - rings_a);
+            alpha = rings_a + alpha * (1.0 - rings_a);
+        }
 
         // X4-inspired Sector Boundary Hexagon with subtle faction glow
         let hs = hex_sdf(rel, hex_r);
         let h_fw = max(fwidth(hs), 1e-4);
         let hex_edge = (1.0 - smoothstep(0.9 * h_fw, 2.3 * h_fw, abs(hs))) * horizon_fade;
-        let hex_glow = exp(-abs(hs) / (sec_r * 0.035)) * 0.14 * horizon_fade;
-        let hex_tint = mix(vec3<f32>(0.22, 0.74, 0.97), u.faction_tint.rgb, 0.45);
-        rgb = mix(rgb, hex_tint, clamp(hex_edge * 0.72 + hex_glow, 0.0, 1.0));
-        alpha = max(alpha, clamp(hex_edge * 0.68 + hex_glow, 0.0, 0.85));
+        let hex_glow = exp(-abs(hs) / (sec_r * 0.035)) * 0.16 * horizon_fade;
+        let hex_a = clamp(hex_edge * 0.74 + hex_glow, 0.0, 0.86);
+        if (hex_a > 0.001) {
+            let hex_tint = mix(vec3<f32>(0.22, 0.74, 0.97), u.faction_tint.rgb, 0.48);
+            pm_rgb = hex_tint * hex_a + pm_rgb * (1.0 - hex_a);
+            alpha = hex_a + alpha * (1.0 - hex_a);
+        }
     }
 
     // Selected-entity animated ecliptic holo-beacon ring
@@ -362,17 +428,130 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
         let pulse = 1.0 + 0.08 * sin(u.cam_forward.w * 3.5);
         let sr_inner = ring_line(sel_dist, base_r * 0.65, 1.5);
         let sr_outer = ring_line(sel_dist, base_r * 1.15 * pulse, 1.3);
-        let sr_glow = exp(-abs(sel_dist - base_r * 0.65) / (base_r * 0.35)) * 0.28;
-        let sel_a = clamp(sr_inner * 0.92 + sr_outer * 0.60 + sr_glow, 0.0, 0.95);
-        let sel_col = vec3<f32>(0.984, 0.749, 0.141); // theme::SELECTION amber-gold
-        rgb = mix(rgb, sel_col, sel_a);
-        alpha = max(alpha, sel_a);
+        let sr_glow = exp(-abs(sel_dist - base_r * 0.65) / (base_r * 0.35)) * 0.30;
+        let sel_a = clamp(sr_inner * 0.92 + sr_outer * 0.62 + sr_glow, 0.0, 0.95);
+        if (sel_a > 0.001) {
+            let sel_col = vec3<f32>(0.984, 0.749, 0.141); // theme::SELECTION amber-gold
+            pm_rgb = sel_col * sel_a + pm_rgb * (1.0 - sel_a);
+            alpha = sel_a + alpha * (1.0 - sel_a);
+        }
     }
 
     if (alpha < 0.004) {
         discard;
     }
-    return vec4<f32>(to_output_space(rgb, u.faction_tint.w), clamp(alpha, 0.0, 0.95));
+    let straight_rgb = pm_rgb / max(alpha, 1e-4);
+    return vec4<f32>(to_output_space(straight_rgb, u.faction_tint.w), clamp(alpha, 0.0, 0.95));
+}
+"#;
+
+const HALO_SHADER: &str = r#"
+struct FrameUniforms {
+    vp: mat4x4<f32>,
+    eye: vec4<f32>,
+    cam_right: vec4<f32>,
+    cam_up: vec4<f32>,
+    cam_forward: vec4<f32>,
+    sector_center: vec4<f32>,
+    faction_tint: vec4<f32>,
+    flags: vec4<f32>,
+    selected_pos: vec4<f32>,
+    ring_radii: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> u: FrameUniforms;
+
+struct InstIn {
+    @location(0) inst_pos: vec3<f32>,
+    @location(1) inst_radius: f32,
+    @location(2) inst_col: vec4<f32>,
+    @location(3) inst_kind: f32,
+    @location(4) inst_phase: f32,
+}
+
+struct VOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) local: vec2<f32>,
+    @location(1) col: vec4<f32>,
+    @location(2) kind: f32,
+    @location(3) phase: f32,
+}
+
+fn to_output_space(srgb: vec3<f32>, is_srgb: f32) -> vec3<f32> {
+    if (is_srgb > 0.5) {
+        return pow(max(srgb, vec3<f32>(0.0)), vec3<f32>(2.2));
+    }
+    return srgb;
+}
+
+@vertex
+fn vs(@builtin(vertex_index) vid: u32, inst: InstIn) -> VOut {
+    var quad = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 1.0, -1.0),
+        vec2<f32>( 1.0,  1.0),
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 1.0,  1.0),
+        vec2<f32>(-1.0,  1.0),
+    );
+    let q = quad[vid];
+    let world = vec3<f32>(
+        inst.inst_pos.x + q.x * inst.inst_radius,
+        inst.inst_pos.y + 0.03,
+        inst.inst_pos.z + q.y * inst.inst_radius,
+    );
+    return VOut(u.vp * vec4<f32>(world, 1.0), q, inst.inst_col, inst.inst_kind, inst.inst_phase);
+}
+
+@fragment
+fn fs(v: VOut) -> @location(0) vec4<f32> {
+    let r = length(v.local);
+    if (r > 1.0) {
+        discard;
+    }
+    let ang = atan2(v.local.y, v.local.x);
+    let time = u.cam_forward.w;
+
+    if (v.kind < 0.5) {
+        // Volumetric resource-field aura disc on the ecliptic plane
+        let wisp = 0.09 * sin(ang * 3.0 + v.phase + time * 0.18)
+                 + 0.06 * cos(ang * 5.0 - v.phase * 1.4 - time * 0.12);
+        let rw = clamp(r + wisp * smoothstep(0.15, 0.85, r), 0.0, 1.05);
+        // Soft radial mist body + bright inner nebula core + subtle wispy perimeter ring
+        let mist = pow(smoothstep(1.0, 0.08, rw), 1.45) * 0.58;
+        let core = exp(-r * r * 6.5) * 0.42;
+        let rim = smoothstep(0.95, 0.86, rw) * smoothstep(0.70, 0.84, rw) * 0.34;
+        // Subtle radial speckle modulation
+        let grain = 0.88 + 0.12 * sin(r * 18.0 - v.phase + cos(ang * 4.0) * 1.5);
+        let a = clamp((mist + core + rim) * grain, 0.0, 1.0) * v.col.a;
+        if (a < 0.006) {
+            discard;
+        }
+        let col = mix(v.col.rgb, vec3<f32>(1.0, 0.98, 0.94), core * 0.35);
+        return vec4<f32>(to_output_space(col, u.faction_tint.w), a);
+    } else {
+        // Pulsing violet anomaly rings: dual expanding ripples + steady inner energy ring
+        let t1 = fract(time * 0.36 + v.phase);
+        let t2 = fract(time * 0.36 + v.phase + 0.5);
+        let r_wave1 = 0.20 + t1 * 0.78;
+        let r_wave2 = 0.20 + t2 * 0.78;
+        let fw = max(fwidth(r), 0.008);
+
+        let w1 = (1.0 - smoothstep(fw * 0.8, fw * 2.6 + 0.025, abs(r - r_wave1))) * (1.0 - t1);
+        let w2 = (1.0 - smoothstep(fw * 0.8, fw * 2.6 + 0.025, abs(r - r_wave2))) * (1.0 - t2);
+
+        // Steady inner vortex ring with subtle angular shimmer
+        let shimmer = 0.80 + 0.20 * sin(ang * 4.0 - time * 2.6 + v.phase * 6.283);
+        let inner_ring = (1.0 - smoothstep(fw * 0.9, fw * 2.5 + 0.022, abs(r - 0.30))) * shimmer;
+        let glow = exp(-r * r * 7.0) * 0.32;
+
+        let intensity = clamp(w1 * 0.88 + w2 * 0.88 + inner_ring * 0.92 + glow, 0.0, 1.0);
+        let a = intensity * v.col.a;
+        if (a < 0.008) {
+            discard;
+        }
+        let col = mix(v.col.rgb, vec3<f32>(0.90, 0.82, 1.0), inner_ring * 0.38);
+        return vec4<f32>(to_output_space(col, u.faction_tint.w), a);
+    }
 }
 "#;
 
@@ -387,6 +566,7 @@ struct FrameUniforms {
     faction_tint: vec4<f32>,
     flags: vec4<f32>,
     selected_pos: vec4<f32>,
+    ring_radii: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> u: FrameUniforms;
 
@@ -429,6 +609,7 @@ struct FrameUniforms {
     faction_tint: vec4<f32>,
     flags: vec4<f32>,
     selected_pos: vec4<f32>,
+    ring_radii: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> u: FrameUniforms;
 
@@ -612,11 +793,13 @@ pub struct GpuScene {
 
     skybox_pipeline: wgpu::RenderPipeline,
     grid_pipeline: wgpu::RenderPipeline,
+    halo_pipeline: wgpu::RenderPipeline,
     stem_pipeline: wgpu::RenderPipeline,
     foot_pipeline: wgpu::RenderPipeline,
 
     stem_vb: wgpu::Buffer,
     foot_ib: wgpu::Buffer,
+    halo_ib: wgpu::Buffer,
 
     blit_bgl: wgpu::BindGroupLayout,
     blit_sampler: wgpu::Sampler,
@@ -752,7 +935,52 @@ impl GpuScene {
             cache: None,
         });
 
-        // 3. Elevation stem lines pipeline
+        // 3. Instanced volumetric resource field halos & pulsing anomaly rings
+        let halo_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("3d_halo_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(HALO_SHADER.into()),
+        });
+        let halo_vbl = [wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<HaloInstance>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![
+                0 => Float32x3,
+                1 => Float32,
+                2 => Float32x4,
+                3 => Float32,
+                4 => Float32
+            ],
+        }];
+        let halo_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("3d_halo_pipeline"),
+            layout: Some(&scene_layout),
+            vertex: wgpu::VertexState {
+                module: &halo_mod,
+                entry_point: Some("vs"),
+                buffers: &halo_vbl,
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &halo_mod,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(rev_z_no_write.clone()),
+            multisample: msaa_state,
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // 4. Elevation stem lines pipeline
         let stem_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("3d_stem_wgsl"),
             source: wgpu::ShaderSource::Wgsl(STEM_SHADER.into()),
@@ -845,6 +1073,13 @@ impl GpuScene {
             mapped_at_creation: false,
         });
 
+        let halo_ib = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("3d_halo_ib"),
+            size: (MAX_HALO_INSTANCES * std::mem::size_of::<HaloInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         // 5. Fullscreen blit pipeline (runs inside egui's 1× main pass)
         let blit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("3d_blit_bgl"),
@@ -914,10 +1149,12 @@ impl GpuScene {
             frame_bg,
             skybox_pipeline,
             grid_pipeline,
+            halo_pipeline,
             stem_pipeline,
             foot_pipeline,
             stem_vb,
             foot_ib,
+            halo_ib,
             blit_bgl,
             blit_sampler,
             blit_pipeline,
@@ -974,6 +1211,7 @@ impl egui_wgpu::CallbackTrait for SceneCallback {
             None => (0.0, Vec3::ZERO),
         };
         let sel_ring_r = (self.params.distance * 0.045).clamp(2.5, 40.0);
+        let [rr1, rr2, rr3] = radar_ring_radii(self.params.sector_radius);
 
         let uniforms = FrameUniforms {
             vp: self.params.vp_rev_z.to_cols_array_2d(),
@@ -1020,8 +1258,18 @@ impl egui_wgpu::CallbackTrait for SceneCallback {
                 0.0,
             ],
             selected_pos: [sel_pos.x, sel_pos.y, sel_pos.z, sel_ring_r],
+            ring_radii: [rr1, rr2, rr3, 0.0],
         };
         queue.write_buffer(&scene.frame_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        let halo_count = self.params.halos.len().min(MAX_HALO_INSTANCES);
+        if halo_count > 0 {
+            queue.write_buffer(
+                &scene.halo_ib,
+                0,
+                bytemuck::cast_slice(&self.params.halos[..halo_count]),
+            );
+        }
 
         let stem_count = self.params.stems.len().min(MAX_STEM_VERTS);
         if stem_count > 0 {
@@ -1086,7 +1334,15 @@ impl egui_wgpu::CallbackTrait for SceneCallback {
             pass.draw(0..6, 0..1);
         }
 
-        // 3. Instanced ecliptic foot markers
+        // 3. Instanced volumetric resource field halos & pulsing anomaly rings
+        if halo_count > 0 {
+            pass.set_pipeline(&scene.halo_pipeline);
+            pass.set_bind_group(0, Some(&scene.frame_bg), &[]);
+            pass.set_vertex_buffer(0, scene.halo_ib.slice(..));
+            pass.draw(0..6, 0..halo_count as u32);
+        }
+
+        // 4. Instanced ecliptic foot markers
         if foot_count > 0 {
             pass.set_pipeline(&scene.foot_pipeline);
             pass.set_bind_group(0, Some(&scene.frame_bg), &[]);
@@ -1094,7 +1350,7 @@ impl egui_wgpu::CallbackTrait for SceneCallback {
             pass.draw(0..6, 0..foot_count as u32);
         }
 
-        // 4. Elevation drop-lines (stems)
+        // 5. Elevation drop-lines (stems)
         if stem_count >= 2 {
             pass.set_pipeline(&scene.stem_pipeline);
             pass.set_bind_group(0, Some(&scene.frame_bg), &[]);
@@ -1132,6 +1388,24 @@ mod tests {
         assert_eq!(std::mem::size_of::<FrameUniforms>() % 16, 0);
         assert_eq!(std::mem::size_of::<StemVertex>(), 28);
         assert_eq!(std::mem::size_of::<FootInstance>(), 32);
+        assert_eq!(std::mem::size_of::<HaloInstance>(), 48);
+    }
+
+    #[test]
+    fn radar_ring_radii_produce_strictly_increasing_round_km() {
+        let r_med = radar_ring_radii(185.0);
+        assert_eq!(r_med, [50.0, 100.0, 200.0]);
+        for sec_r in [20.0_f32, 50.0, 100.0, 140.0, 280.0, 600.0, 1400.0] {
+            let [r1, r2, r3] = radar_ring_radii(sec_r);
+            assert!(
+                r1 > 0.0 && r1 < r2 && r2 < r3,
+                "sec_r={sec_r}: [{r1}, {r2}, {r3}]"
+            );
+            assert!(
+                r3 <= sec_r.max(30.0) * 1.18,
+                "outer ring {r3} should sit inside sector hex for sec_r={sec_r}"
+            );
+        }
     }
 
     #[test]
@@ -1179,8 +1453,27 @@ mod tests {
             radius: 2.0,
             color: [0.2, 0.7, 1.0, 0.8],
         }];
+        let sample_halos = [
+            HaloInstance {
+                pos: [25.0, 0.0, 15.0],
+                radius: 22.0,
+                color: [0.92, 0.68, 0.28, 0.30],
+                kind: 0.0,
+                phase: 0.2,
+                _pad: [0.0; 2],
+            },
+            HaloInstance {
+                pos: [-30.0, 4.0, -20.0],
+                radius: 14.0,
+                color: [0.66, 0.52, 0.97, 0.75],
+                kind: 1.0,
+                phase: 0.6,
+                _pad: [0.0; 2],
+            },
+        ];
         queue.write_buffer(&scene.stem_vb, 0, bytemuck::cast_slice(&sample_stems));
         queue.write_buffer(&scene.foot_ib, 0, bytemuck::cast_slice(&sample_feet));
+        queue.write_buffer(&scene.halo_ib, 0, bytemuck::cast_slice(&sample_halos));
 
         // Verify offscreen render pass + blit pipeline compile & submit cleanly
         let blit_target = device.create_texture(&wgpu::TextureDescriptor {
@@ -1230,6 +1523,9 @@ mod tests {
             pass.draw(0..3, 0..1);
             pass.set_pipeline(&scene.grid_pipeline);
             pass.draw(0..6, 0..1);
+            pass.set_pipeline(&scene.halo_pipeline);
+            pass.set_vertex_buffer(0, scene.halo_ib.slice(..));
+            pass.draw(0..6, 0..2);
             pass.set_pipeline(&scene.foot_pipeline);
             pass.set_vertex_buffer(0, scene.foot_ib.slice(..));
             pass.draw(0..6, 0..1);
