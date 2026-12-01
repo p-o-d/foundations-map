@@ -1,9 +1,15 @@
 //! Hand-drawn vector icon set for the 3D sector view and inspector panel.
 //!
-//! Three super-category frames + 14 inner-glyph paint functions + tactical
-//! hover/selection reticles. All drawing goes through `egui::Painter`.
+//! Three super-category frames (chamfered octagonal station plates, faceted
+//! hexagonal landmark badges, frameless ship hulls) + 14 precision inner-glyph
+//! paint functions + tactical hover/selection reticles. All drawing goes
+//! through `egui::Painter`.
 
-use egui::{Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2};
+use std::f32::consts::{FRAC_1_SQRT_2, PI};
+
+use egui::{
+    Color32, CornerRadius, FontId, Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2,
+};
 
 use crate::renderer::atlas::{IconId, SuperCategory};
 use crate::theme;
@@ -14,30 +20,182 @@ pub const STROKE_NORMAL: f32 = 1.6;
 pub const STROKE_SELECTED: f32 = 2.2;
 
 pub const SELECTION_COLOR: Color32 = theme::SELECTION;
-const STATIC_FRAME_COLOR: Color32 = Color32::from_rgb(138, 154, 182);
+const STATIC_FRAME_COLOR: Color32 = Color32::from_rgb(144, 158, 196);
+const ANOMALY_VIOLET: Color32 = Color32::from_rgb(176, 132, 252);
+const ANOMALY_CYAN: Color32 = Color32::from_rgb(76, 214, 248);
+const RESOURCE_RIM_COLOR: Color32 = Color32::from_rgb(132, 168, 198);
+const STATION_BEVEL_RATIO: f32 = 0.28;
+const GLYPH_WHITE: Color32 = Color32::from_rgb(242, 247, 255);
 
-/// Square rounded frame with dark translucent backdrop for station icons.
+/// Chamfered octagonal tactical badge with ambient glow, dark glass interior,
+/// subtle inner faction wash, crisp rim, and luminous bevel highlight ticks.
 pub fn draw_station_frame(painter: &Painter, center: Pos2, half: f32, stroke: f32, color: Color32) {
-    let rect = Rect::from_center_size(center, Vec2::splat(half * 2.0));
-    painter.rect_filled(rect, 2.5, theme::with_alpha(theme::BG_VOID, 200));
-    painter.rect_stroke(rect, 2.5, Stroke::new(stroke, color), StrokeKind::Outside);
+    let is_mini = half < 7.0;
+
+    // 1. Soft outer ambient glow so stations lift cleanly off the dark holotable.
+    let glow_pad = if is_mini { 1.0 } else { 2.2 };
+    let glow_alpha = if is_mini { 18 } else { 26 };
+    let glow_pts = chamfered_octagon(center, half + glow_pad, 0.30);
+    painter.add(Shape::convex_polygon(
+        glow_pts,
+        theme::with_alpha(color, glow_alpha),
+        Stroke::NONE,
+    ));
+
+    // 2. Deep dark glass interior fill.
+    let outer_pts = chamfered_octagon(center, half, STATION_BEVEL_RATIO);
+    painter.add(Shape::convex_polygon(
+        outer_pts.clone(),
+        theme::with_alpha(theme::BG_VOID, 225),
+        Stroke::NONE,
+    ));
+
+    // 3. Subtle inner faction tint wash + delicate inner bezel highlight.
+    let inner_pts = chamfered_octagon(center, (half - 0.45).max(1.0), STATION_BEVEL_RATIO);
+    painter.add(Shape::convex_polygon(
+        inner_pts,
+        theme::with_alpha(color, 22),
+        Stroke::NONE,
+    ));
+    if !is_mini {
+        let rim_pts =
+            chamfered_octagon(center, (half - stroke * 0.85).max(1.0), STATION_BEVEL_RATIO);
+        painter.add(Shape::Path(egui::epaint::PathShape {
+            points: rim_pts,
+            closed: true,
+            fill: Color32::TRANSPARENT,
+            stroke: egui::epaint::PathStroke::new(
+                0.75,
+                theme::with_alpha(theme::lerp_color(color, Color32::WHITE, 0.35), 42),
+            ),
+        }));
+    }
+
+    // 4. Crisp chamfered outer stroke.
+    painter.add(Shape::Path(egui::epaint::PathShape {
+        points: outer_pts.clone(),
+        closed: true,
+        fill: Color32::TRANSPARENT,
+        stroke: egui::epaint::PathStroke::new(stroke, color),
+    }));
+
+    // 5. Tiny luminous specular corner highlight ticks on the chamfered bevels.
+    if !is_mini {
+        let top_hi = theme::with_alpha(theme::lerp_color(color, Color32::WHITE, 0.72), 225);
+        let bot_hi = theme::with_alpha(theme::lerp_color(color, Color32::WHITE, 0.62), 165);
+        let tick_w = (stroke * 0.78).max(1.0);
+        // Vertices: 0=(-e,-h), 1=(e,-h), 2=(h,-e), 3=(h,e), 4=(e,h), 5=(-e,h), 6=(-h,e), 7=(-h,-e)
+        painter.line_segment([outer_pts[7], outer_pts[0]], Stroke::new(tick_w, top_hi));
+        painter.line_segment([outer_pts[1], outer_pts[2]], Stroke::new(tick_w, top_hi));
+        painter.line_segment([outer_pts[3], outer_pts[4]], Stroke::new(tick_w, bot_hi));
+        painter.line_segment([outer_pts[5], outer_pts[6]], Stroke::new(tick_w, bot_hi));
+    }
 }
 
-/// Square rounded frame with dark translucent backdrop for static icons
-/// (anomaly, resource zone). Highlights with `SELECTION_COLOR` when selected.
+/// Faceted hexagonal glass badge for static landmarks (anomaly, resource zone).
+/// Highlights with `SELECTION_COLOR` when selected.
 pub fn draw_static_frame(painter: &Painter, center: Pos2, half: f32, stroke: f32, selected: bool) {
-    let rect = Rect::from_center_size(center, Vec2::splat(half * 2.0));
     let col = if selected {
         SELECTION_COLOR
     } else {
         STATIC_FRAME_COLOR
     };
-    painter.rect_filled(rect, 2.5, theme::with_alpha(theme::BG_VOID, 195));
-    painter.rect_stroke(rect, 2.5, Stroke::new(stroke, col), StrokeKind::Outside);
+    draw_static_frame_tinted(painter, center, half, stroke, col);
 }
 
-/// Draw a sleek sci-fi tactical target reticle (4 corner brackets + soft glow)
-/// around a selected 3D icon or gate.
+/// Draw the category- and icon-appropriate tactical frame behind `icon`.
+///
+/// Stations receive the chamfered octagonal plate (desaturated for wrecks),
+/// static landmarks receive the faceted hexagonal glass badge (violet-tinted
+/// for anomalies, mineral-slate for resource zones), and ships remain
+/// frameless so their silhouettes read directly against space.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_icon_frame(
+    painter: &Painter,
+    icon: IconId,
+    center: Pos2,
+    half: f32,
+    stroke: f32,
+    color: Color32,
+    selected: bool,
+    wreck: bool,
+) {
+    match icon.super_category() {
+        SuperCategory::Station => {
+            let rim = if wreck && !selected {
+                theme::lerp_color(color, theme::WRECK_SLATE, 0.55)
+            } else {
+                color
+            };
+            draw_station_frame(painter, center, half, stroke, rim);
+        }
+        SuperCategory::Static => {
+            let rim = if selected {
+                SELECTION_COLOR
+            } else {
+                match icon {
+                    IconId::Anomaly => ANOMALY_VIOLET,
+                    IconId::ResourceZone => RESOURCE_RIM_COLOR,
+                    _ => STATIC_FRAME_COLOR,
+                }
+            };
+            draw_static_frame_tinted(painter, center, half, stroke, rim);
+        }
+        SuperCategory::Ship => {}
+    }
+}
+
+fn draw_static_frame_tinted(
+    painter: &Painter,
+    center: Pos2,
+    half: f32,
+    stroke: f32,
+    color: Color32,
+) {
+    let is_mini = half < 7.0;
+    let radius = half * 1.07;
+
+    // 1. Subtle outer ambient halo.
+    let glow_pts = point_top_hexagon(center, radius + if is_mini { 0.9 } else { 2.0 });
+    painter.add(Shape::convex_polygon(
+        glow_pts,
+        theme::with_alpha(color, if is_mini { 18 } else { 24 }),
+        Stroke::NONE,
+    ));
+
+    // 2. Deep dark glass fill + faint tinted wash.
+    let hex_pts = point_top_hexagon(center, radius);
+    painter.add(Shape::convex_polygon(
+        hex_pts.clone(),
+        theme::with_alpha(theme::BG_VOID, 224),
+        Stroke::NONE,
+    ));
+    let inner_pts = point_top_hexagon(center, (radius - 0.45).max(1.0));
+    painter.add(Shape::convex_polygon(
+        inner_pts,
+        theme::with_alpha(color, 20),
+        Stroke::NONE,
+    ));
+
+    // 3. Crisp hexagonal rim stroke.
+    painter.add(Shape::Path(egui::epaint::PathShape {
+        points: hex_pts.clone(),
+        closed: true,
+        fill: Color32::TRANSPARENT,
+        stroke: egui::epaint::PathStroke::new(stroke, color),
+    }));
+
+    // 4. Luminous crown highlight along the upper two crystal edges.
+    if !is_mini {
+        let crown_col = theme::with_alpha(theme::lerp_color(color, Color32::WHITE, 0.68), 205);
+        let crown_stroke = Stroke::new((stroke * 0.72).max(0.95), crown_col);
+        painter.line_segment([hex_pts[5], hex_pts[0]], crown_stroke);
+        painter.line_segment([hex_pts[0], hex_pts[1]], crown_stroke);
+    }
+}
+
+/// Draw a sleek sci-fi tactical target reticle (precision corner brackets +
+/// subtle diagonal ticks + warm golden glow) around a selected 3D icon or gate.
 pub fn draw_selection_reticle(
     painter: &Painter,
     center: Pos2,
@@ -45,17 +203,24 @@ pub fn draw_selection_reticle(
     color: Color32,
     pulse: f32,
 ) {
-    let pad = half + 5.5 + pulse * 1.5;
-    let arm = (half * 0.45).clamp(4.5, 8.0);
-    // Soft halo behind the icon
-    painter.circle_filled(center, pad + 3.0, theme::with_alpha(color, 26));
+    let pad = half + 5.2 + pulse * 1.4;
+    let arm = (half * 0.44).clamp(4.5, 8.2);
+
+    // Layered warm golden ambient glow + delicate inner framing ring (strictly
+    // inside the corner brackets so nothing crosses the bracket arms).
+    painter.circle_filled(center, pad + 3.2, theme::with_alpha(color, 18));
+    painter.circle_filled(center, half + 2.4, theme::with_alpha(color, 18));
     painter.circle_stroke(
         center,
-        pad + 2.0,
-        Stroke::new(1.0, theme::with_alpha(color, 70)),
+        half + 3.4 + pulse * 0.65,
+        Stroke::new(0.85, theme::with_alpha(color, 64)),
     );
 
-    let stroke = Stroke::new(2.0, color);
+    let bracket_stroke = Stroke::new(1.9, color);
+    let hi_col = theme::lerp_color(color, Color32::WHITE, 0.62);
+    let diag_stroke = Stroke::new(1.05, theme::with_alpha(hi_col, 185));
+    let diag_len = 2.6_f32;
+
     let corners = [
         (Pos2::new(center.x - pad, center.y - pad), 1.0_f32, 1.0_f32),
         (Pos2::new(center.x + pad, center.y - pad), -1.0, 1.0),
@@ -63,34 +228,81 @@ pub fn draw_selection_reticle(
         (Pos2::new(center.x - pad, center.y + pad), 1.0, -1.0),
     ];
     for (c, dx, dy) in corners {
-        painter.line_segment([c, Pos2::new(c.x + dx * arm, c.y)], stroke);
-        painter.line_segment([c, Pos2::new(c.x, c.y + dy * arm)], stroke);
+        painter.line_segment([c, Pos2::new(c.x + dx * arm, c.y)], bracket_stroke);
+        painter.line_segment([c, Pos2::new(c.x, c.y + dy * arm)], bracket_stroke);
+        // Subtle outward diagonal tick from each bracket corner.
+        let out_start = Pos2::new(c.x - dx * 0.6, c.y - dy * 0.6);
+        let out_end = Pos2::new(c.x - dx * (0.6 + diag_len), c.y - dy * (0.6 + diag_len));
+        painter.line_segment([out_start, out_end], diag_stroke);
+    }
+
+    // Four delicate cardinal precision ticks outside the framing ring.
+    let card_stroke = Stroke::new(1.0, theme::with_alpha(color, 130));
+    let t0 = pad + 1.4;
+    let t1 = pad + 3.8;
+    for (ux, uy) in [(0.0_f32, -1.0_f32), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
+        painter.line_segment(
+            [
+                Pos2::new(center.x + ux * t0, center.y + uy * t0),
+                Pos2::new(center.x + ux * t1, center.y + uy * t1),
+            ],
+            card_stroke,
+        );
     }
 }
 
-/// Subtle bright outer ring when hovering a 3D target.
+/// Subtle bright outer ring + diagonal precision ticks when hovering a 3D target.
 pub fn draw_hover_ring(painter: &Painter, center: Pos2, half: f32, color: Color32) {
-    let r = half + 4.5;
-    painter.circle_filled(center, r, theme::with_alpha(color, 24));
-    painter.circle_stroke(center, r, Stroke::new(1.3, theme::with_alpha(color, 185)));
+    let r = half + 4.3;
+    painter.circle_filled(center, r, theme::with_alpha(color, 18));
+    painter.circle_stroke(center, r, Stroke::new(1.2, theme::with_alpha(color, 178)));
+
+    let hi = theme::with_alpha(theme::lerp_color(color, Color32::WHITE, 0.52), 195);
+    let tick_stroke = Stroke::new(1.1, hi);
+    let d = FRAC_1_SQRT_2;
+    let r0 = r - 0.3;
+    let r1 = r + 2.3;
+    for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        painter.line_segment(
+            [
+                Pos2::new(center.x + sx * d * r0, center.y + sy * d * r0),
+                Pos2::new(center.x + sx * d * r1, center.y + sy * d * r1),
+            ],
+            tick_stroke,
+        );
+    }
 }
 
-/// Soft pulsing violet halo ring drawn behind Anomaly icons in 3D view so
-/// spatial anomalies remain distinct and atmospheric from any viewing angle.
+/// Soft dual-harmonic pulsing violet halo rings drawn behind Anomaly icons in
+/// 3D view so spatial anomalies remain atmospheric and unmistakable.
 pub fn draw_anomaly_pulse(painter: &Painter, center: Pos2, half: f32, time: f32, selected: bool) {
     let base_col = if selected {
         SELECTION_COLOR
     } else {
-        Color32::from_rgb(168, 132, 248)
+        ANOMALY_VIOLET
     };
-    let wave = (time * 0.65).fract();
-    let r_wave = half + 2.5 + wave * 11.0;
-    let alpha_wave = ((1.0 - wave) * 145.0).round() as u8;
-    painter.circle_filled(center, half + 3.0, theme::with_alpha(base_col, 22));
+    let secondary_col = if selected {
+        theme::lerp_color(SELECTION_COLOR, Color32::WHITE, 0.45)
+    } else {
+        ANOMALY_CYAN
+    };
+    let wave1 = (time * 0.65).fract();
+    let wave2 = (time * 0.65 + 0.5).fract();
+    let r1 = half + 2.5 + wave1 * 11.5;
+    let r2 = half + 2.0 + wave2 * 10.5;
+    let a1 = ((1.0 - wave1) * 145.0).round() as u8;
+    let a2 = ((1.0 - wave2) * 80.0).round() as u8;
+
+    painter.circle_filled(center, half + 3.2, theme::with_alpha(base_col, 22));
     painter.circle_stroke(
         center,
-        r_wave,
-        Stroke::new(1.2, theme::with_alpha(base_col, alpha_wave)),
+        r1,
+        Stroke::new(1.2, theme::with_alpha(base_col, a1)),
+    );
+    painter.circle_stroke(
+        center,
+        r2,
+        Stroke::new(0.95, theme::with_alpha(secondary_col, a2)),
     );
 }
 
@@ -147,18 +359,19 @@ pub fn draw_mini_icon(
     color: Color32,
     wreck: bool,
 ) {
+    let selected = color == SELECTION_COLOR;
+    let stroke = match icon.super_category() {
+        SuperCategory::Station => 1.2,
+        SuperCategory::Static => 1.1,
+        SuperCategory::Ship => 0.0,
+    };
+    draw_icon_frame(painter, icon, center, half, stroke, color, selected, wreck);
+
     let glyph_half = match icon.super_category() {
-        SuperCategory::Station => {
-            draw_station_frame(painter, center, half, 1.2, color);
-            half
-        }
-        SuperCategory::Static => {
-            draw_static_frame(painter, center, half, 1.1, false);
-            half
-        }
+        SuperCategory::Station | SuperCategory::Static => half,
         SuperCategory::Ship => {
-            // Ships have no outer box frame; scale slightly up so small/medium
-            // ship silhouettes stay legible in Inspector lists.
+            // Ships have no outer badge frame; scale slightly up so small/medium
+            // ship silhouettes stay crisp and legible in Inspector lists.
             half * 1.28
         }
     };
@@ -175,23 +388,24 @@ pub fn draw_glyph(
     wreck: bool,
 ) {
     let s = half / 8.0;
-    let white = Color32::WHITE;
 
-    // Wreck stations: skip the detail glyph, hatch the frame interior instead.
+    // Wreck stations: desaturated hazard-hatched chamfered octagon + hairline crack.
     if wreck && icon.super_category() == SuperCategory::Station {
-        hatched_square(painter, center, half, frame_color);
+        hatched_wreck_station(painter, center, half, frame_color);
         return;
     }
 
     match icon {
-        IconId::Factory => glyph_factory(painter, center, s, white, frame_color),
-        IconId::WharfShipyard => glyph_wharf_shipyard(painter, center, s, white, frame_color),
-        IconId::Defense => glyph_defense(painter, center, s, white, frame_color),
-        IconId::Trading => glyph_trading(painter, center, s, white, frame_color),
-        IconId::EquipDock => glyph_equip_dock(painter, center, s, white, frame_color),
-        IconId::HQ => glyph_hq(painter, center, s, white, frame_color),
-        IconId::PlayerStation => glyph_player_station(painter, center, s, white, frame_color),
-        IconId::GenericStation => glyph_generic_station(painter, center, s, white, frame_color),
+        IconId::Factory => glyph_factory(painter, center, s, GLYPH_WHITE, frame_color),
+        IconId::WharfShipyard => glyph_wharf_shipyard(painter, center, s, GLYPH_WHITE, frame_color),
+        IconId::Defense => glyph_defense(painter, center, s, GLYPH_WHITE, frame_color),
+        IconId::Trading => glyph_trading(painter, center, s, GLYPH_WHITE, frame_color),
+        IconId::EquipDock => glyph_equip_dock(painter, center, s, GLYPH_WHITE, frame_color),
+        IconId::HQ => glyph_hq(painter, center, s, GLYPH_WHITE, frame_color),
+        IconId::PlayerStation => glyph_player_station(painter, center, s, GLYPH_WHITE, frame_color),
+        IconId::GenericStation => {
+            glyph_generic_station(painter, center, s, GLYPH_WHITE, frame_color)
+        }
 
         IconId::Capital => glyph_capital(painter, center, s, frame_color, wreck),
         IconId::Medium => glyph_medium(painter, center, s, frame_color, wreck),
@@ -207,347 +421,886 @@ pub fn draw_glyph(
 // Station glyphs
 // -------------------------------------------------------------------------
 
+/// Crisp hexagonal industrial manifold with 6 radial precision spokes and a
+/// glowing central core dot.
 fn glyph_factory(p: &Painter, c: Pos2, s: f32, white: Color32, accent: Color32) {
-    path_filled(
-        p,
-        c,
-        s,
-        white,
-        &[
-            (0.0, -5.9),
-            (4.8, -3.2),
-            (4.8, 3.2),
-            (0.0, 5.9),
-            (-4.8, 3.2),
-            (-4.8, -3.2),
-        ],
-    );
-    rect_fill(p, c, s, white, -1.4, -6.2, 2.8, 3.0);
-    rect_fill(p, c, s, white, -1.4, 3.2, 2.8, 3.0);
-    p.circle_filled(c, 1.9 * s, accent);
+    let hex_pts = point_top_hexagon(c, 5.4 * s);
+    let hi = theme::lerp_color(accent, Color32::WHITE, 0.58);
+
+    // Subtle recessed manifold interior fill.
+    p.add(Shape::convex_polygon(
+        hex_pts.clone(),
+        theme::with_alpha(white, 20),
+        Stroke::NONE,
+    ));
+
+    // Six crisp radial precision spokes from hub out to every hex vertex.
+    let spoke_stroke = Stroke::new((0.92 * s).max(0.85), theme::with_alpha(white, 215));
+    for &v in &hex_pts {
+        p.line_segment([c, v], spoke_stroke);
+    }
+
+    // Crisp hexagonal manifold rim (lean enough to showcase the 6 spokes clearly).
+    p.add(Shape::Path(egui::epaint::PathShape {
+        points: hex_pts,
+        closed: true,
+        fill: Color32::TRANSPARENT,
+        stroke: egui::epaint::PathStroke::new((1.05 * s).max(0.95), white),
+    }));
+
+    // Compact top & bottom industrial coupler lugs.
+    rect_fill(p, c, s, white, -0.95, -6.0, 1.9, 1.15);
+    rect_fill(p, c, s, white, -0.95, 4.85, 1.9, 1.15);
+
+    // Glowing central core dot framed by a sleek dark collar.
+    p.circle_filled(c, 2.2 * s, theme::with_alpha(theme::BG_VOID, 238));
+    p.circle_filled(c, 1.95 * s, theme::with_alpha(accent, 95));
+    p.circle_filled(c, 1.48 * s, accent);
+    p.circle_filled(c, 0.65 * s, hi);
 }
 
+/// Inner double-bracket drydock gantry frame + precision ship-keel silhouette
+/// in luminous cyan/accent + white gantry pillars.
 fn glyph_wharf_shipyard(p: &Painter, c: Pos2, s: f32, white: Color32, accent: Color32) {
-    rect_fill(p, c, s, white, -5.9, -5.8, 2.7, 11.6);
-    rect_fill(p, c, s, white, 3.2, -5.8, 2.7, 11.6);
-    rect_fill(p, c, s, white, -5.9, -5.8, 11.8, 2.7);
-    path_filled(
+    let keel_col = if accent == SELECTION_COLOR {
+        SELECTION_COLOR
+    } else {
+        theme::lerp_color(accent, theme::PLAYER_CYAN, 0.38)
+    };
+    let keel_hi = theme::lerp_color(keel_col, Color32::WHITE, 0.65);
+
+    // Left & right white vertical drydock gantry pillars.
+    rect_fill(p, c, s, white, -5.4, -4.9, 1.65, 9.8);
+    rect_fill(p, c, s, white, 3.75, -4.9, 1.65, 9.8);
+    // Double-bracket inward gantry arms (top & bottom claws) + subtle top crane beam.
+    rect_fill(p, c, s, white, -5.4, -4.9, 3.3, 1.35);
+    rect_fill(p, c, s, white, 2.1, -4.9, 3.3, 1.35);
+    rect_fill(p, c, s, white, -5.4, 3.55, 3.1, 1.35);
+    rect_fill(p, c, s, white, 2.3, 3.55, 3.1, 1.35);
+    rect_fill(
         p,
         c,
         s,
-        accent,
-        &[(0.0, -2.6), (2.4, 2.6), (0.0, 5.2), (-2.4, 2.6)],
+        theme::with_alpha(white, 170),
+        -2.2,
+        -4.75,
+        4.4,
+        0.95,
+    );
+    // Mid-bay precision gantry clamps pointing toward the keel.
+    rect_fill(
+        p,
+        c,
+        s,
+        theme::with_alpha(white, 210),
+        -3.75,
+        -0.55,
+        1.15,
+        1.1,
+    );
+    rect_fill(
+        p,
+        c,
+        s,
+        theme::with_alpha(white, 210),
+        2.6,
+        -0.55,
+        1.15,
+        1.1,
+    );
+
+    // Precision ship-keel silhouette centered in the drydock bay.
+    let keel_pts = scale_pts(
+        c,
+        s,
+        &[
+            (0.0, -3.1),
+            (2.25, 1.75),
+            (1.1, 2.55),
+            (0.0, 4.1),
+            (-1.1, 2.55),
+            (-2.25, 1.75),
+        ],
+    );
+    fill_polygon(p, &keel_pts, keel_col);
+    p.line_segment(
+        [Pos2::new(c.x, c.y - 2.2 * s), Pos2::new(c.x, c.y + 3.0 * s)],
+        Stroke::new((0.85 * s).max(0.8), keel_hi),
     );
 }
 
+/// Interlocked dual-diamond commerce emblem framed by a sleek orbital exchange ring.
 fn glyph_trading(p: &Painter, c: Pos2, s: f32, white: Color32, accent: Color32) {
-    rect_fill(p, c, s, white, -5.7, -4.9, 4.0, 4.0);
-    rect_fill(p, c, s, white, 1.7, -4.9, 4.0, 4.0);
-    rect_fill(p, c, s, white, -2.0, 1.1, 4.0, 4.0);
-    path_filled(
+    let hi = theme::lerp_color(accent, Color32::WHITE, 0.42);
+    let ring_col = theme::with_alpha(hi, 145);
+
+    // Subtle orbital exchange arcs framing top and bottom.
+    let arc_w = (0.85 * s).max(0.85);
+    stroke_arc(
         p,
         c,
-        s,
-        accent,
-        &[
-            (-3.7, -0.9),
-            (0.0, 1.1),
-            (3.7, -0.9),
-            (3.7, 1.2),
-            (0.0, 3.2),
-            (-3.7, 1.2),
-        ],
+        5.05 * s,
+        -2.55,
+        -0.58,
+        14,
+        Stroke::new(arc_w, ring_col),
     );
+    stroke_arc(p, c, 5.05 * s, 0.58, 2.55, 14, Stroke::new(arc_w, ring_col));
+
+    // Left commerce diamond (crisp white).
+    let left_d = scale_pts(
+        c,
+        s,
+        &[(-1.6, -3.55), (1.55, 0.0), (-1.6, 3.55), (-4.75, 0.0)],
+    );
+    p.add(Shape::convex_polygon(
+        left_d.clone(),
+        theme::with_alpha(white, 34),
+        Stroke::NONE,
+    ));
+    p.add(Shape::Path(egui::epaint::PathShape {
+        points: left_d,
+        closed: true,
+        fill: Color32::TRANSPARENT,
+        stroke: egui::epaint::PathStroke::new((1.2 * s).max(1.0), white),
+    }));
+
+    // Right commerce diamond (luminous accent).
+    let right_d = scale_pts(
+        c,
+        s,
+        &[(1.6, -3.55), (4.75, 0.0), (1.6, 3.55), (-1.55, 0.0)],
+    );
+    p.add(Shape::convex_polygon(
+        right_d.clone(),
+        theme::with_alpha(accent, 48),
+        Stroke::NONE,
+    ));
+    p.add(Shape::Path(egui::epaint::PathShape {
+        points: right_d,
+        closed: true,
+        fill: Color32::TRANSPARENT,
+        stroke: egui::epaint::PathStroke::new((1.2 * s).max(1.0), hi),
+    }));
+
+    // Crisp interlocked central lozenge + luminous exchange core pip.
+    let center_d = scale_pts(c, s, &[(0.0, -1.8), (1.45, 0.0), (0.0, 1.8), (-1.45, 0.0)]);
+    p.add(Shape::convex_polygon(center_d, white, Stroke::NONE));
+    p.circle_filled(c, 0.72 * s, accent);
 }
 
+/// Symmetric repair/refit caliper bay + luminous dock core.
 fn glyph_equip_dock(p: &Painter, c: Pos2, s: f32, white: Color32, accent: Color32) {
-    path_filled(
+    let hi = theme::lerp_color(accent, Color32::WHITE, 0.58);
+
+    // Left caliper C-jaw (3 clean convex segments).
+    rect_fill(p, c, s, white, -5.35, -4.6, 1.75, 9.2);
+    path_convex(
         p,
         c,
         s,
         white,
-        &[
-            (-5.9, -5.5),
-            (-2.3, -5.5),
-            (-2.3, -2.7),
-            (-4.0, -2.7),
-            (-4.0, 2.7),
-            (-2.3, 2.7),
-            (-2.3, 5.5),
-            (-5.9, 5.5),
-        ],
+        &[(-5.35, -4.6), (-1.45, -4.6), (-2.15, -2.95), (-5.35, -2.95)],
     );
-    path_filled(
+    path_convex(
         p,
         c,
         s,
         white,
-        &[
-            (5.9, -5.5),
-            (2.3, -5.5),
-            (2.3, -2.7),
-            (4.0, -2.7),
-            (4.0, 2.7),
-            (2.3, 2.7),
-            (2.3, 5.5),
-            (5.9, 5.5),
-        ],
+        &[(-5.35, 2.95), (-2.15, 2.95), (-1.45, 4.6), (-5.35, 4.6)],
     );
-    rect_fill(p, c, s, accent, -1.7, -1.7, 3.4, 3.4);
+
+    // Right caliper C-jaw (mirror).
+    rect_fill(p, c, s, white, 3.6, -4.6, 1.75, 9.2);
+    path_convex(
+        p,
+        c,
+        s,
+        white,
+        &[(1.45, -4.6), (5.35, -4.6), (5.35, -2.95), (2.15, -2.95)],
+    );
+    path_convex(
+        p,
+        c,
+        s,
+        white,
+        &[(2.15, 2.95), (5.35, 2.95), (5.35, 4.6), (1.45, 4.6)],
+    );
+
+    // Precision horizontal alignment guide ticks into the dock bay.
+    let guide_stroke = Stroke::new((0.85 * s).max(0.8), theme::with_alpha(hi, 185));
+    p.line_segment(
+        [Pos2::new(c.x - 3.6 * s, c.y), Pos2::new(c.x - 2.2 * s, c.y)],
+        guide_stroke,
+    );
+    p.line_segment(
+        [Pos2::new(c.x + 2.2 * s, c.y), Pos2::new(c.x + 3.6 * s, c.y)],
+        guide_stroke,
+    );
+
+    // Luminous central dock core (ambient glow + chamfered octagon core + bright center).
+    p.circle_filled(c, 2.35 * s, theme::with_alpha(accent, 68));
+    let core_oct = chamfered_octagon(c, 1.75 * s, 0.30);
+    p.add(Shape::convex_polygon(core_oct, accent, Stroke::NONE));
+    rect_fill(p, c, s, hi, -0.62, -0.62, 1.24, 1.24);
 }
 
+/// Subtle outer crown diamond accent + radiant command starburst core.
 fn glyph_hq(p: &Painter, c: Pos2, s: f32, white: Color32, accent: Color32) {
-    path_filled(
+    let hi = theme::lerp_color(accent, Color32::WHITE, 0.52);
+
+    // Subtle outer crown diamond accent framing the starburst.
+    let crown_d = scale_pts(c, s, &[(0.0, -5.9), (5.9, 0.0), (0.0, 5.9), (-5.9, 0.0)]);
+    p.add(Shape::Path(egui::epaint::PathShape {
+        points: crown_d,
+        closed: true,
+        fill: Color32::TRANSPARENT,
+        stroke: egui::epaint::PathStroke::new((0.95 * s).max(0.85), theme::with_alpha(hi, 175)),
+    }));
+
+    // Secondary diagonal command rays.
+    let diag_ray = (2.95_f32 * FRAC_1_SQRT_2) * s;
+    let diag_stroke = Stroke::new((0.9 * s).max(0.85), theme::with_alpha(white, 175));
+    p.line_segment(
+        [
+            Pos2::new(c.x - diag_ray, c.y - diag_ray),
+            Pos2::new(c.x + diag_ray, c.y + diag_ray),
+        ],
+        diag_stroke,
+    );
+    p.line_segment(
+        [
+            Pos2::new(c.x + diag_ray, c.y - diag_ray),
+            Pos2::new(c.x - diag_ray, c.y + diag_ray),
+        ],
+        diag_stroke,
+    );
+
+    // Primary razor-sharp 4-point command starburst (2 clean convex diamonds).
+    path_convex(
         p,
         c,
         s,
         white,
-        &[
-            (0.0, -6.2),
-            (3.1, -3.4),
-            (2.0, -1.2),
-            (5.7, 1.2),
-            (3.8, 5.5),
-            (0.0, 3.6),
-            (-3.8, 5.5),
-            (-5.7, 1.2),
-            (-2.0, -1.2),
-            (-3.1, -3.4),
-        ],
+        &[(0.0, -5.55), (1.35, 0.0), (0.0, 5.55), (-1.35, 0.0)],
     );
-    p.circle_filled(c, 1.8 * s, accent);
+    path_convex(
+        p,
+        c,
+        s,
+        white,
+        &[(-5.55, 0.0), (0.0, -1.35), (5.55, 0.0), (0.0, 1.35)],
+    );
+
+    // Radiant command core with dark separation collar.
+    p.circle_filled(c, 2.25 * s, theme::with_alpha(theme::BG_VOID, 235));
+    p.circle_filled(c, 1.65 * s, accent);
+    p.circle_filled(c, 0.72 * s, Color32::WHITE);
 }
 
+/// Luminous cyan/accent double-diamond core + precision 4-wing station struts.
 fn glyph_player_station(p: &Painter, c: Pos2, s: f32, white: Color32, accent: Color32) {
-    rect_fill(p, c, s, accent, -5.8, -1.4, 3.1, 2.8);
-    rect_fill(p, c, s, accent, 2.7, -1.4, 3.1, 2.8);
-    rect_fill(p, c, s, accent, -1.4, -5.8, 2.8, 3.1);
-    rect_fill(p, c, s, accent, -1.4, 2.7, 2.8, 3.1);
-    path_filled(
+    let wing_col = if accent == SELECTION_COLOR {
+        SELECTION_COLOR
+    } else {
+        theme::lerp_color(accent, theme::PLAYER_CYAN, 0.45)
+    };
+    let wing_hi = theme::lerp_color(wing_col, Color32::WHITE, 0.55);
+
+    // Subtle structural ring linking the 4 wing struts.
+    p.circle_stroke(
+        c,
+        3.65 * s,
+        Stroke::new((0.75 * s).max(0.75), theme::with_alpha(wing_col, 105)),
+    );
+
+    // 4 precision tapered station struts along N / S / E / W.
+    path_convex(
+        p,
+        c,
+        s,
+        wing_col,
+        &[(-1.15, -5.65), (1.15, -5.65), (0.8, -2.7), (-0.8, -2.7)],
+    );
+    path_convex(
+        p,
+        c,
+        s,
+        wing_col,
+        &[(-0.8, 2.7), (0.8, 2.7), (1.15, 5.65), (-1.15, 5.65)],
+    );
+    path_convex(
+        p,
+        c,
+        s,
+        wing_col,
+        &[(-5.65, -1.15), (-2.7, -0.8), (-2.7, 0.8), (-5.65, 1.15)],
+    );
+    path_convex(
+        p,
+        c,
+        s,
+        wing_col,
+        &[(2.7, -0.8), (5.65, -1.15), (5.65, 1.15), (2.7, 0.8)],
+    );
+
+    // Crisp luminous outer diamond -> dark cutout -> glowing inner diamond.
+    path_convex(
         p,
         c,
         s,
         white,
-        &[(0.0, -2.8), (2.1, 0.0), (0.0, 2.8), (-2.1, 0.0)],
+        &[(0.0, -3.45), (3.45, 0.0), (0.0, 3.45), (-3.45, 0.0)],
     );
+    path_convex(
+        p,
+        c,
+        s,
+        theme::with_alpha(theme::BG_VOID, 238),
+        &[(0.0, -2.2), (2.2, 0.0), (0.0, 2.2), (-2.2, 0.0)],
+    );
+    path_convex(
+        p,
+        c,
+        s,
+        wing_col,
+        &[(0.0, -1.45), (1.45, 0.0), (0.0, 1.45), (-1.45, 0.0)],
+    );
+    p.circle_filled(c, 0.58 * s, wing_hi);
 }
 
+/// Clean modern modular cross-hub with central core ring.
 fn glyph_generic_station(p: &Painter, c: Pos2, s: f32, white: Color32, accent: Color32) {
-    rect_fill(p, c, s, white, -3.5, -3.5, 7.0, 7.0);
-    rect_fill(p, c, s, white, -5.8, -1.9, 2.8, 3.8);
-    rect_fill(p, c, s, white, 3.0, -1.9, 2.8, 3.8);
-    rect_fill(p, c, s, white, -1.9, -5.8, 3.8, 2.8);
-    p.circle_filled(c, 1.4 * s, accent);
+    let hi = theme::lerp_color(accent, Color32::WHITE, 0.5);
+
+    // Four symmetric modular docking arms radiating from the central hub.
+    rect_fill(p, c, s, white, -1.05, -5.45, 2.1, 3.0);
+    rect_fill(p, c, s, white, -1.05, 2.45, 2.1, 3.0);
+    rect_fill(p, c, s, white, -5.45, -1.05, 3.0, 2.1);
+    rect_fill(p, c, s, white, 2.45, -1.05, 3.0, 2.1);
+
+    // Central circular hub ring with recessed dark interior + glowing core dot.
+    p.circle_filled(c, 2.75 * s, theme::with_alpha(theme::BG_VOID, 235));
+    p.circle_stroke(c, 2.55 * s, Stroke::new((1.2 * s).max(1.0), white));
+    p.circle_filled(c, 1.3 * s, accent);
+    p.circle_filled(c, 0.55 * s, hi);
 }
 
+/// Sharp tactical chevron shield plate with precision central turret reticle.
 fn glyph_defense(p: &Painter, c: Pos2, s: f32, white: Color32, accent: Color32) {
-    path_filled(
+    let hi = theme::lerp_color(accent, Color32::WHITE, 0.55);
+
+    // Armored shield contour.
+    let shield_pts = scale_pts(
+        c,
+        s,
+        &[
+            (0.0, -5.55),
+            (4.75, -3.5),
+            (4.3, 1.05),
+            (0.0, 5.65),
+            (-4.3, 1.05),
+            (-4.75, -3.5),
+        ],
+    );
+    p.add(Shape::convex_polygon(
+        shield_pts.clone(),
+        theme::with_alpha(accent, 34),
+        Stroke::NONE,
+    ));
+
+    // Upper armored chevron brow (two clean convex halves).
+    path_convex(
         p,
         c,
         s,
         white,
-        &[
-            (0.0, -6.1),
-            (3.2, -1.6),
-            (1.5, 0.2),
-            (-1.5, 0.2),
-            (-3.2, -1.6),
-        ],
+        &[(0.0, -5.55), (4.75, -3.5), (4.5, -1.85), (0.0, -3.55)],
     );
-    path_filled(
+    path_convex(
         p,
         c,
         s,
         white,
-        &[(5.9, 4.7), (0.8, 4.7), (-0.1, 2.4), (1.6, 0.8), (4.8, 1.6)],
+        &[(0.0, -5.55), (0.0, -3.55), (-4.5, -1.85), (-4.75, -3.5)],
     );
-    path_filled(
-        p,
-        c,
-        s,
-        white,
-        &[
-            (-5.9, 4.7),
-            (-0.8, 4.7),
-            (0.1, 2.4),
-            (-1.6, 0.8),
-            (-4.8, 1.6),
-        ],
-    );
-    path_filled(
-        p,
-        c,
-        s,
-        accent,
-        &[
-            (0.0, -2.3),
-            (2.4, -0.2),
-            (1.5, 3.2),
-            (0.0, 4.4),
-            (-1.5, 3.2),
-            (-2.4, -0.2),
-        ],
-    );
+
+    // Crisp outer shield rim.
+    p.add(Shape::Path(egui::epaint::PathShape {
+        points: shield_pts,
+        closed: true,
+        fill: Color32::TRANSPARENT,
+        stroke: egui::epaint::PathStroke::new((1.22 * s).max(1.0), white),
+    }));
+
+    // Precision central turret reticle inside the shield (dark backing disc for
+    // crisp laser-optic contrast against the shield wash).
+    let tc = Pos2::new(c.x, c.y + 0.55 * s);
+    let r_ret = 1.95 * s;
+    let tick_out = 3.1 * s;
+    let ret_col = theme::lerp_color(accent, Color32::WHITE, 0.35);
+    let ret_stroke = Stroke::new((0.95 * s).max(0.85), ret_col);
+    p.circle_filled(tc, r_ret + 0.35 * s, theme::with_alpha(theme::BG_VOID, 210));
+    p.circle_stroke(tc, r_ret, ret_stroke);
+    for (ux, uy) in [(0.0_f32, -1.0_f32), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
+        p.line_segment(
+            [
+                Pos2::new(
+                    tc.x + ux * (r_ret - 0.25 * s),
+                    tc.y + uy * (r_ret - 0.25 * s),
+                ),
+                Pos2::new(tc.x + ux * tick_out, tc.y + uy * tick_out),
+            ],
+            ret_stroke,
+        );
+    }
+    p.circle_filled(tc, 0.88 * s, hi);
 }
 
 // -------------------------------------------------------------------------
-// Ship glyphs — concave hulls in faction colour with subtle crisp rim.
+// Ship glyphs — razor-sharp sci-fi tactical silhouettes
 // -------------------------------------------------------------------------
 
+const CAPITAL_HULL: &[(f32, f32)] = &[
+    (0.0, -8.0),
+    (1.75, -5.0),
+    (3.35, -3.55),
+    (6.45, 2.2),
+    (6.85, 4.45),
+    (5.6, 6.45),
+    (2.9, 6.45),
+    (2.2, 4.45),
+    (0.0, 5.45),
+    (-2.2, 4.45),
+    (-2.9, 6.45),
+    (-5.6, 6.45),
+    (-6.85, 4.45),
+    (-6.45, 2.2),
+    (-3.35, -3.55),
+    (-1.75, -5.0),
+];
+
+const MEDIUM_HULL: &[(f32, f32)] = &[
+    (0.0, -7.4),
+    (1.75, -3.25),
+    (6.25, 1.4),
+    (5.45, 2.45),
+    (2.5, 1.45),
+    (2.95, 5.95),
+    (1.35, 5.2),
+    (0.0, 3.0),
+    (-1.35, 5.2),
+    (-2.95, 5.95),
+    (-2.5, 1.45),
+    (-5.45, 2.45),
+    (-6.25, 1.4),
+    (-1.75, -3.25),
+];
+
+const SMALL_HULL: &[(f32, f32)] = &[
+    (0.0, -6.55),
+    (5.15, 3.8),
+    (1.85, 2.15),
+    (0.0, 3.65),
+    (-1.85, 2.15),
+    (-5.15, 3.8),
+];
+
+const TRANSPORT_HULL: &[(f32, f32)] = &[
+    (-2.25, -6.55),
+    (2.25, -6.55),
+    (2.95, -5.0),
+    (2.25, -3.65),
+    (5.85, -3.65),
+    (6.4, -2.75),
+    (6.4, 4.2),
+    (5.55, 5.2),
+    (2.3, 5.2),
+    (2.3, 6.4),
+    (-2.3, 6.4),
+    (-2.3, 5.2),
+    (-5.55, 5.2),
+    (-6.4, 4.2),
+    (-6.4, -2.75),
+    (-5.85, -3.65),
+    (-2.25, -3.65),
+    (-2.95, -5.0),
+];
+
+/// Commanding wide delta dreadnought/destroyer hull with twin rear engine pods,
+/// ambient outer glow, dark contour rim, and bright spine ridge + bridge highlight.
 fn glyph_capital(p: &Painter, c: Pos2, s: f32, col: Color32, wreck: bool) {
-    ship_hull(
+    ship_hull(p, c, s, col, wreck, CAPITAL_HULL, 26);
+    if wreck {
+        return;
+    }
+
+    let spine_col = theme::lerp_color(col, Color32::WHITE, 0.55);
+    let bridge_col = theme::lerp_color(col, Color32::WHITE, 0.78);
+
+    // Bright luminous central spine ridge.
+    path_convex(
         p,
         c,
         s,
-        col,
-        wreck,
+        spine_col,
         &[
-            (0.0, -7.8),
-            (5.6, -2.2),
-            (6.7, 4.8),
-            (3.4, 5.8),
-            (0.0, 7.5),
-            (-3.4, 5.8),
-            (-6.7, 4.8),
-            (-5.6, -2.2),
+            (0.0, -6.3),
+            (1.15, -1.5),
+            (1.25, 2.3),
+            (0.0, 4.15),
+            (-1.25, 2.3),
+            (-1.15, -1.5),
         ],
     );
+
+    // Elevated tactical bridge bar across superstructure.
+    path_convex(
+        p,
+        c,
+        s,
+        bridge_col,
+        &[(-2.55, 0.2), (2.55, 0.2), (1.95, 1.55), (-1.95, 1.55)],
+    );
+
+    // Subtle twin engine pod exhaust glints.
+    let pod_glint = theme::with_alpha(bridge_col, 195);
+    rect_fill(p, c, s, pod_glint, -4.75, 4.95, 1.45, 0.85);
+    rect_fill(p, c, s, pod_glint, 3.3, 4.95, 1.45, 0.85);
 }
 
+/// Sleek swept-wing corvette/frigate chevron with twin tail fins and a crisp
+/// luminous nose/cockpit highlight.
 fn glyph_medium(p: &Painter, c: Pos2, s: f32, col: Color32, wreck: bool) {
-    ship_hull(
+    ship_hull(p, c, s, col, wreck, MEDIUM_HULL, 22);
+    if wreck {
+        return;
+    }
+
+    let cockpit_col = theme::lerp_color(col, Color32::WHITE, 0.60);
+    let wing_hi = theme::with_alpha(theme::lerp_color(col, Color32::WHITE, 0.52), 155);
+
+    // Crisp luminous nose/cockpit canopy diamond.
+    path_convex(
         p,
         c,
         s,
-        col,
-        wreck,
-        &[
-            (0.0, -7.4),
-            (1.2, -4.1),
-            (4.7, -1.6),
-            (2.2, 0.4),
-            (1.2, 6.5),
-            (0.0, 5.5),
-            (-1.2, 6.5),
-            (-2.2, 0.4),
-            (-4.7, -1.6),
-            (-1.2, -4.1),
-        ],
+        cockpit_col,
+        &[(0.0, -5.6), (1.05, -2.05), (0.0, 0.55), (-1.05, -2.05)],
     );
+
+    // Subtle specular leading-edge wing glints.
+    if s >= 0.9 {
+        let glint_stroke = Stroke::new((0.72 * s).max(0.75), wing_hi);
+        p.line_segment(
+            [
+                Pos2::new(c.x + 1.75 * s, c.y - 2.95 * s),
+                Pos2::new(c.x + 4.8 * s, c.y + 0.65 * s),
+            ],
+            glint_stroke,
+        );
+        p.line_segment(
+            [
+                Pos2::new(c.x - 1.75 * s, c.y - 2.95 * s),
+                Pos2::new(c.x - 4.8 * s, c.y + 0.65 * s),
+            ],
+            glint_stroke,
+        );
+    }
 }
 
+/// Crisp, airy, razor-sharp interceptor dart with subtle bright nose glint.
 fn glyph_small(p: &Painter, c: Pos2, s: f32, col: Color32, wreck: bool) {
-    ship_hull(
+    ship_hull(p, c, s, col, wreck, SMALL_HULL, 18);
+    if wreck {
+        return;
+    }
+
+    let nose_col = theme::lerp_color(col, Color32::WHITE, 0.66);
+    path_convex(
         p,
         c,
         s,
-        col,
-        wreck,
-        &[
-            (0.0, -5.6),
-            (2.6, -3.8),
-            (1.3, -1.5),
-            (3.7, 0.7),
-            (1.2, 1.0),
-            (0.0, 4.8),
-            (-1.2, 1.0),
-            (-3.7, 0.7),
-            (-1.3, -1.5),
-            (-2.6, -3.8),
-        ],
+        nose_col,
+        &[(0.0, -5.0), (0.92, -0.75), (0.0, 0.65), (-0.92, -0.75)],
     );
 }
 
+/// Armored bulk-freighter silhouette with unmistakable twin rectangular cargo-bay
+/// pods flanking a central spine + bright bridge bar.
 fn glyph_transport(p: &Painter, c: Pos2, s: f32, col: Color32, wreck: bool) {
-    ship_hull(
-        p,
-        c,
-        s,
-        col,
-        wreck,
-        &[
-            (0.0, -7.4),
-            (2.2, -5.8),
-            (2.8, -4.0),
-            (5.8, -4.0),
-            (6.5, -2.8),
-            (6.5, 4.6),
-            (4.7, 6.4),
-            (-4.7, 6.4),
-            (-6.5, 4.6),
-            (-6.5, -2.8),
-            (-5.8, -4.0),
-            (-2.8, -4.0),
-            (-2.2, -5.8),
+    ship_hull(p, c, s, col, wreck, TRANSPORT_HULL, 22);
+    if wreck {
+        return;
+    }
+
+    let seam_col = theme::with_alpha(theme::BG_VOID, 180);
+    let rib_col = theme::with_alpha(theme::BG_VOID, 125);
+    let bridge_col = theme::lerp_color(col, Color32::WHITE, 0.68);
+    let spine_col = theme::lerp_color(col, Color32::WHITE, 0.36);
+
+    // Dark recessed structural channels separating the central spine from the twin cargo pods.
+    let chan_stroke = Stroke::new((0.88 * s).max(0.85), seam_col);
+    p.line_segment(
+        [
+            Pos2::new(c.x - 2.3 * s, c.y - 3.3 * s),
+            Pos2::new(c.x - 2.3 * s, c.y + 4.9 * s),
         ],
+        chan_stroke,
     );
+    p.line_segment(
+        [
+            Pos2::new(c.x + 2.3 * s, c.y - 3.3 * s),
+            Pos2::new(c.x + 2.3 * s, c.y + 4.9 * s),
+        ],
+        chan_stroke,
+    );
+
+    // Modular cargo-bay container dividers across left & right pods.
+    if s >= 0.9 {
+        let rib_stroke = Stroke::new((0.72 * s).max(0.7), rib_col);
+        for y in [-0.7_f32, 2.0_f32] {
+            p.line_segment(
+                [
+                    Pos2::new(c.x - 6.0 * s, c.y + y * s),
+                    Pos2::new(c.x - 2.65 * s, c.y + y * s),
+                ],
+                rib_stroke,
+            );
+            p.line_segment(
+                [
+                    Pos2::new(c.x + 2.65 * s, c.y + y * s),
+                    Pos2::new(c.x + 6.0 * s, c.y + y * s),
+                ],
+                rib_stroke,
+            );
+        }
+    }
+
+    // Central luminous spine bar + bright armored bow bridge bar.
+    rect_fill(p, c, s, spine_col, -0.72, -3.0, 1.44, 7.6);
+    rect_fill(p, c, s, bridge_col, -2.0, -5.7, 4.0, 1.25);
 }
 
 // -------------------------------------------------------------------------
-// Static glyphs — slate/white, highlighted when selected.
+// Static landmark glyphs
 // -------------------------------------------------------------------------
 
+/// Concentric luminous violet-cyan warp-vortex arcs + razor-sharp 4-point
+/// central starburst.
 fn glyph_anomaly(p: &Painter, c: Pos2, s: f32, accent: Color32) {
-    let ring_col = if accent == SELECTION_COLOR {
+    let selected = accent == SELECTION_COLOR;
+    let outer_col = if selected {
         SELECTION_COLOR
     } else {
-        Color32::from_rgb(168, 132, 248) // soft violet anomaly ring
+        ANOMALY_VIOLET
     };
-    p.circle_stroke(c, 4.7 * s, Stroke::new(1.8 * s, ring_col));
-    path_filled(
+    let inner_col = if selected {
+        theme::lerp_color(SELECTION_COLOR, Color32::WHITE, 0.55)
+    } else {
+        ANOMALY_CYAN
+    };
+
+    // Soft central warp aura.
+    p.circle_filled(c, 3.0 * s, theme::with_alpha(outer_col, 48));
+
+    // Outer opposing violet warp-vortex arcs.
+    let outer_w = (1.12 * s).max(0.95);
+    stroke_arc(
+        p,
+        c,
+        5.15 * s,
+        -0.55,
+        1.75,
+        14,
+        Stroke::new(outer_w, outer_col),
+    );
+    stroke_arc(
+        p,
+        c,
+        5.15 * s,
+        PI - 0.55,
+        PI + 1.75,
+        14,
+        Stroke::new(outer_w, outer_col),
+    );
+
+    // Inner opposing cyan counter-vortex arcs.
+    let inner_w = (0.95 * s).max(0.85);
+    stroke_arc(
+        p,
+        c,
+        3.25 * s,
+        0.50,
+        2.75,
+        12,
+        Stroke::new(inner_w, inner_col),
+    );
+    stroke_arc(
+        p,
+        c,
+        3.25 * s,
+        PI + 0.50,
+        PI + 2.75,
+        12,
+        Stroke::new(inner_w, inner_col),
+    );
+
+    // Razor-sharp 4-point central starburst (two convex elongated diamonds).
+    path_convex(
         p,
         c,
         s,
-        Color32::WHITE,
-        &[
-            (-1.1, -5.8),
-            (3.2, -0.8),
-            (1.1, -0.8),
-            (2.2, 5.8),
-            (-3.2, 0.5),
-            (-1.0, 0.5),
-        ],
+        GLYPH_WHITE,
+        &[(0.0, -4.85), (0.92, 0.0), (0.0, 4.85), (-0.92, 0.0)],
     );
+    path_convex(
+        p,
+        c,
+        s,
+        GLYPH_WHITE,
+        &[(-4.85, 0.0), (0.0, -0.92), (4.85, 0.0), (0.0, 0.92)],
+    );
+    p.circle_filled(c, 0.9 * s, inner_col);
+    p.circle_filled(c, 0.42 * s, Color32::WHITE);
 }
 
+/// Faceted multi-tone crystalline mineral/asteroid cluster with explicit
+/// light-top / mid / dark-facet shading.
 fn glyph_resource_zone(p: &Painter, c: Pos2, s: f32, accent: Color32) {
-    let rock_col = if accent == SELECTION_COLOR {
+    let selected = accent == SELECTION_COLOR;
+    let light = if selected {
+        theme::lerp_color(SELECTION_COLOR, Color32::WHITE, 0.58)
+    } else {
+        Color32::from_rgb(228, 243, 255)
+    };
+    let mid_hi = if selected {
+        theme::lerp_color(SELECTION_COLOR, Color32::WHITE, 0.22)
+    } else {
+        Color32::from_rgb(162, 204, 236)
+    };
+    let mid = if selected {
         SELECTION_COLOR
     } else {
-        STATIC_FRAME_COLOR
+        Color32::from_rgb(112, 156, 196)
     };
-    path_filled(
+    let dark = if selected {
+        theme::lerp_color(SELECTION_COLOR, theme::BG_VOID, 0.42)
+    } else {
+        Color32::from_rgb(72, 108, 148)
+    };
+
+    // 1. Small lower-left accent crystal chip (2 facets).
+    path_convex(
         p,
         c,
         s,
-        rock_col,
-        &[
-            (-5.7, -2.9),
-            (-3.1, -5.8),
-            (-0.7, -3.7),
-            (-1.4, -0.9),
-            (-4.7, 0.2),
+        mid_hi,
+        &[(-5.3, 1.55), (-3.15, 0.55), (-3.55, 2.75), (-4.75, 3.8)],
+    );
+    path_convex(
+        p,
+        c,
+        s,
+        dark,
+        &[(-3.15, 0.55), (-2.3, 4.15), (-4.75, 3.8), (-3.55, 2.75)],
+    );
+
+    // 2. Secondary right crystalline prism (3 facets: light-top / mid / dark).
+    path_convex(
+        p,
+        c,
+        s,
+        light,
+        &[(4.15, -3.25), (3.25, 0.55), (1.35, -0.55)],
+    );
+    path_convex(p, c, s, mid, &[(4.15, -3.25), (5.25, 1.35), (3.25, 0.55)]);
+    path_convex(
+        p,
+        c,
+        s,
+        dark,
+        &[(1.35, -0.55), (3.25, 0.55), (5.25, 1.35), (2.15, 4.3)],
+    );
+
+    // 3. Primary central-left tall crystal spire (4 explicit light/mid/dark facets).
+    path_convex(
+        p,
+        c,
+        s,
+        light,
+        &[(-0.95, -5.65), (-0.75, -0.7), (-4.15, -1.55)],
+    );
+    path_convex(
+        p,
+        c,
+        s,
+        mid_hi,
+        &[(-0.95, -5.65), (1.95, -1.95), (-0.75, -0.7)],
+    );
+    path_convex(
+        p,
+        c,
+        s,
+        mid,
+        &[(-4.15, -1.55), (-0.75, -0.7), (-0.45, 4.85), (-3.35, 3.55)],
+    );
+    path_convex(
+        p,
+        c,
+        s,
+        dark,
+        &[(-0.75, -0.7), (1.95, -1.95), (2.05, 2.85), (-0.45, 4.85)],
+    );
+
+    // Specular ridge glint along the primary crystal spine.
+    p.line_segment(
+        [
+            Pos2::new(c.x - 0.95 * s, c.y - 5.55 * s),
+            Pos2::new(c.x - 0.75 * s, c.y - 0.7 * s),
         ],
-    );
-    path_filled(
-        p,
-        c,
-        s,
-        Color32::WHITE,
-        &[(2.2, -5.5), (5.8, -2.9), (4.5, 0.5), (1.2, -0.7)],
-    );
-    path_filled(
-        p,
-        c,
-        s,
-        rock_col,
-        &[(-1.9, 1.4), (1.5, 0.8), (4.8, 3.4), (2.7, 5.8), (-1.1, 5.4)],
+        Stroke::new((0.75 * s).max(0.75), theme::with_alpha(Color32::WHITE, 215)),
     );
 }
 
 // -------------------------------------------------------------------------
-// Drawing helpers
+// Geometry & drawing helpers
 // -------------------------------------------------------------------------
+
+/// Regular-bevel chamfered octagon vertices clockwise from top-left bevel.
+fn chamfered_octagon(center: Pos2, half: f32, bevel_ratio: f32) -> Vec<Pos2> {
+    let e = half * (1.0 - bevel_ratio);
+    vec![
+        Pos2::new(center.x - e, center.y - half),
+        Pos2::new(center.x + e, center.y - half),
+        Pos2::new(center.x + half, center.y - e),
+        Pos2::new(center.x + half, center.y + e),
+        Pos2::new(center.x + e, center.y + half),
+        Pos2::new(center.x - e, center.y + half),
+        Pos2::new(center.x - half, center.y + e),
+        Pos2::new(center.x - half, center.y - e),
+    ]
+}
+
+/// Point-top regular hexagon vertices clockwise from top apex.
+fn point_top_hexagon(center: Pos2, radius: f32) -> Vec<Pos2> {
+    let dx = radius * 0.866_025_4; // sqrt(3) / 2
+    let dy = radius * 0.5;
+    vec![
+        Pos2::new(center.x, center.y - radius),
+        Pos2::new(center.x + dx, center.y - dy),
+        Pos2::new(center.x + dx, center.y + dy),
+        Pos2::new(center.x, center.y + radius),
+        Pos2::new(center.x - dx, center.y + dy),
+        Pos2::new(center.x - dx, center.y - dy),
+    ]
+}
+
+fn scale_pts(c: Pos2, s: f32, pts: &[(f32, f32)]) -> Vec<Pos2> {
+    pts.iter()
+        .map(|(x, y)| Pos2::new(c.x + x * s, c.y + y * s))
+        .collect()
+}
 
 #[allow(clippy::too_many_arguments)]
 fn rect_fill(p: &Painter, c: Pos2, s: f32, col: Color32, x: f32, y: f32, w: f32, h: f32) {
@@ -556,6 +1309,140 @@ fn rect_fill(p: &Painter, c: Pos2, s: f32, col: Color32, x: f32, y: f32, w: f32,
         0.0,
         col,
     );
+}
+
+fn path_convex(p: &Painter, c: Pos2, s: f32, col: Color32, pts: &[(f32, f32)]) {
+    p.add(Shape::convex_polygon(
+        scale_pts(c, s, pts),
+        col,
+        Stroke::NONE,
+    ));
+}
+
+fn stroke_arc(
+    p: &Painter,
+    center: Pos2,
+    radius: f32,
+    start_rad: f32,
+    end_rad: f32,
+    segments: usize,
+    stroke: Stroke,
+) {
+    let n = segments.max(2);
+    let mut pts = Vec::with_capacity(n + 1);
+    for i in 0..=n {
+        let t = i as f32 / n as f32;
+        let a = start_rad + (end_rad - start_rad) * t;
+        pts.push(Pos2::new(
+            center.x + radius * a.cos(),
+            center.y + radius * a.sin(),
+        ));
+    }
+    p.add(Shape::line(pts, stroke));
+}
+
+fn cross2(a: Pos2, b: Pos2, c: Pos2) -> f32 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+/// Ear-clipping triangulation for arbitrary simple (convex or concave) polygons.
+/// Guarantees accurate fills without `PathShape` convex-fan spillover glitches.
+fn triangulate_polygon(points: &[Pos2]) -> Vec<[u32; 3]> {
+    let n = points.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    if n == 3 {
+        return vec![[0, 1, 2]];
+    }
+
+    // Determine winding via shoelace signed area (positive = clockwise in screen Y-down).
+    let mut area2 = 0.0_f32;
+    for i in 0..n {
+        let a = points[i];
+        let b = points[(i + 1) % n];
+        area2 += a.x * b.y - b.x * a.y;
+    }
+
+    let mut indices: Vec<usize> = if area2 >= 0.0 {
+        (0..n).collect()
+    } else {
+        (0..n).rev().collect()
+    };
+
+    let mut triangles = Vec::with_capacity(n - 2);
+    let eps = 1e-5_f32;
+
+    while indices.len() > 3 {
+        let len = indices.len();
+        let mut ear_found = false;
+
+        for i in 0..len {
+            let prev = indices[(i + len - 1) % len];
+            let curr = indices[i];
+            let next = indices[(i + 1) % len];
+            let a = points[prev];
+            let b = points[curr];
+            let c = points[next];
+
+            if cross2(a, b, c) <= eps {
+                continue;
+            }
+
+            let mut contains_other = false;
+            for &idx in &indices {
+                if idx == prev || idx == curr || idx == next {
+                    continue;
+                }
+                let q = points[idx];
+                if cross2(a, b, q) >= -eps && cross2(b, c, q) >= -eps && cross2(c, a, q) >= -eps {
+                    contains_other = true;
+                    break;
+                }
+            }
+
+            if !contains_other {
+                triangles.push([prev as u32, curr as u32, next as u32]);
+                indices.remove(i);
+                ear_found = true;
+                break;
+            }
+        }
+
+        if !ear_found {
+            // Fallback fan for nearly-collinear degenerate inputs; never loops forever.
+            for i in 1..(indices.len() - 1) {
+                triangles.push([indices[0] as u32, indices[i] as u32, indices[i + 1] as u32]);
+            }
+            return triangles;
+        }
+    }
+
+    if indices.len() == 3 {
+        triangles.push([indices[0] as u32, indices[1] as u32, indices[2] as u32]);
+    }
+    triangles
+}
+
+/// Fill an arbitrary simple (possibly concave) polygon with exact geometry.
+fn fill_polygon(p: &Painter, points: &[Pos2], col: Color32) {
+    let tris = triangulate_polygon(points);
+    if tris.is_empty() {
+        return;
+    }
+    let mut mesh = Mesh::default();
+    mesh.vertices
+        .extend(points.iter().map(|&pos| egui::epaint::Vertex {
+            pos,
+            uv: egui::epaint::WHITE_UV,
+            color: col,
+        }));
+    for [i0, i1, i2] in tris {
+        mesh.indices.push(i0);
+        mesh.indices.push(i1);
+        mesh.indices.push(i2);
+    }
+    p.add(Shape::mesh(mesh));
 }
 
 fn hatch_segments(points: &[Pos2], spacing: f32) -> Vec<[Pos2; 2]> {
@@ -592,73 +1479,142 @@ fn hatch_segments(points: &[Pos2], spacing: f32) -> Vec<[Pos2; 2]> {
     out
 }
 
-fn path_hatched(p: &Painter, c: Pos2, s: f32, col: Color32, pts: &[(f32, f32)]) {
-    let points = pts
-        .iter()
-        .map(|(x, y)| Pos2::new(c.x + x * s, c.y + y * s))
-        .collect::<Vec<_>>();
-    let stroke = Stroke::new((0.9 * s).max(1.0), col);
-    for seg in hatch_segments(&points, 2.4 * s) {
-        p.line_segment(seg, stroke);
+/// Desaturated hazard-hatched chamfered octagon interior + subtle hairline
+/// cracked slash for derelict / destroyed stations.
+fn hatched_wreck_station(p: &Painter, c: Pos2, half: f32, frame_color: Color32) {
+    let inner_oct = chamfered_octagon(c, half * 0.87, STATION_BEVEL_RATIO);
+    let wreck_col = if frame_color == SELECTION_COLOR {
+        theme::lerp_color(SELECTION_COLOR, theme::WRECK_SLATE, 0.26)
+    } else {
+        theme::lerp_color(frame_color, theme::WRECK_SLATE, 0.68)
+    };
+
+    // Dim the station interior tint wash so derelict stations feel cold & dormant.
+    p.add(Shape::convex_polygon(
+        inner_oct.clone(),
+        theme::with_alpha(theme::BG_VOID, 130),
+        Stroke::NONE,
+    ));
+
+    // Diagonal hazard hatching strictly clipped to the chamfered octagon interior.
+    let hatch_stroke = Stroke::new(
+        (0.105 * half).clamp(0.85, 1.5),
+        theme::with_alpha(wreck_col, 172),
+    );
+    for seg in hatch_segments(&inner_oct, (0.31 * half).max(1.6)) {
+        p.line_segment(seg, hatch_stroke);
     }
-    p.add(egui::Shape::Path(egui::epaint::PathShape {
+
+    // Subtle hairline jagged fracture slash across the derelict badge.
+    let crack_pts = [
+        Pos2::new(c.x - 0.56 * half, c.y - 0.44 * half),
+        Pos2::new(c.x - 0.14 * half, c.y - 0.04 * half),
+        Pos2::new(c.x + 0.09 * half, c.y - 0.16 * half),
+        Pos2::new(c.x + 0.54 * half, c.y + 0.46 * half),
+    ];
+    let shadow_pts: Vec<Pos2> = crack_pts
+        .iter()
+        .map(|pt| Pos2::new(pt.x + 0.65, pt.y + 0.65))
+        .collect();
+    p.add(Shape::line(
+        shadow_pts,
+        Stroke::new(
+            (0.12 * half).clamp(0.9, 1.5),
+            theme::with_alpha(theme::BG_VOID, 225),
+        ),
+    ));
+    p.add(Shape::line(
+        crack_pts.to_vec(),
+        Stroke::new(
+            (0.085 * half).clamp(0.75, 1.15),
+            theme::with_alpha(theme::lerp_color(wreck_col, Color32::WHITE, 0.42), 215),
+        ),
+    ));
+}
+
+/// Desaturated slate-tinted diagonal hatched hull + crisp hollow wireframe
+/// outline for ship wrecks.
+fn path_hatched_ship(p: &Painter, c: Pos2, s: f32, col: Color32, pts: &[(f32, f32)]) {
+    let points = scale_pts(c, s, pts);
+    let wreck_col = if col == SELECTION_COLOR {
+        theme::lerp_color(SELECTION_COLOR, theme::WRECK_SLATE, 0.28)
+    } else {
+        theme::lerp_color(col, theme::WRECK_SLATE, 0.70)
+    };
+
+    // Subtle dark hollow glass fill so the wireframe wreck separates over bright grids.
+    fill_polygon(p, &points, theme::with_alpha(theme::BG_VOID, 150));
+
+    let hatch_stroke = Stroke::new(
+        (0.78 * s).clamp(0.8, 1.3),
+        theme::with_alpha(wreck_col, 165),
+    );
+    for seg in hatch_segments(&points, (2.25 * s).max(1.6)) {
+        p.line_segment(seg, hatch_stroke);
+    }
+
+    p.add(Shape::Path(egui::epaint::PathShape {
         points,
         closed: true,
         fill: Color32::TRANSPARENT,
-        stroke: egui::epaint::PathStroke::new((0.8 * s).max(1.0), col),
+        stroke: egui::epaint::PathStroke::new((0.92 * s).clamp(0.95, 1.65), wreck_col),
     }));
 }
 
-fn hatched_square(p: &Painter, c: Pos2, half: f32, col: Color32) {
-    let pts = [
-        Pos2::new(c.x - half, c.y - half),
-        Pos2::new(c.x + half, c.y - half),
-        Pos2::new(c.x + half, c.y + half),
-        Pos2::new(c.x - half, c.y + half),
-    ];
-    let stroke = Stroke::new((0.11 * half).max(1.0), col);
-    for seg in hatch_segments(&pts, 0.30 * half) {
-        p.line_segment(seg, stroke);
-    }
-}
-
-fn ship_hull(p: &Painter, c: Pos2, s: f32, col: Color32, wreck: bool, pts: &[(f32, f32)]) {
+fn ship_hull(
+    p: &Painter,
+    c: Pos2,
+    s: f32,
+    col: Color32,
+    wreck: bool,
+    pts: &[(f32, f32)],
+    glow_alpha: u8,
+) {
     if wreck {
-        path_hatched(p, c, s, col, pts);
-    } else {
-        // Dark crisp rim under solid ship silhouette so overlapping ships read cleanly
-        let points = pts
-            .iter()
-            .map(|(x, y)| Pos2::new(c.x + x * s, c.y + y * s))
-            .collect::<Vec<_>>();
-        p.add(egui::Shape::Path(egui::epaint::PathShape {
-            points,
-            closed: true,
-            fill: col,
-            stroke: egui::epaint::PathStroke::new(
-                (0.75 * s).clamp(0.7, 1.3),
-                theme::with_alpha(theme::BG_VOID, 210),
-            ),
-        }));
+        path_hatched_ship(p, c, s, col, pts);
+        return;
     }
-}
 
-fn path_filled(p: &Painter, c: Pos2, s: f32, col: Color32, pts: &[(f32, f32)]) {
-    let points = pts
-        .iter()
-        .map(|(x, y)| Pos2::new(c.x + x * s, c.y + y * s))
-        .collect::<Vec<_>>();
-    p.add(egui::Shape::Path(egui::epaint::PathShape {
+    let points = scale_pts(c, s, pts);
+
+    // 1. Subtle soft ambient outer glow behind active ships.
+    let glow_scale = if s < 0.9 { 1.12 } else { 1.18 };
+    let glow_pts = scale_pts(c, s * glow_scale, pts);
+    let ga = if s < 0.9 {
+        glow_alpha.saturating_sub(6)
+    } else {
+        glow_alpha
+    };
+    fill_polygon(p, &glow_pts, theme::with_alpha(col, ga));
+
+    // 2. Solid exact ear-clipped ship silhouette fill.
+    fill_polygon(p, &points, col);
+
+    // 3. Dark crisp contour rim so overlapping fleet icons separate cleanly.
+    p.add(Shape::Path(egui::epaint::PathShape {
         points,
         closed: true,
-        fill: col,
-        stroke: egui::epaint::PathStroke::NONE,
+        fill: Color32::TRANSPARENT,
+        stroke: egui::epaint::PathStroke::new(
+            (0.78 * s).clamp(0.75, 1.35),
+            theme::with_alpha(theme::BG_VOID, 225),
+        ),
     }));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn polygon_area(pts: &[Pos2]) -> f32 {
+        let mut sum = 0.0_f32;
+        for i in 0..pts.len() {
+            let a = pts[i];
+            let b = pts[(i + 1) % pts.len()];
+            sum += a.x * b.y - b.x * a.y;
+        }
+        (sum * 0.5).abs()
+    }
 
     #[test]
     fn hatch_segments_stay_inside_polygon_and_are_nonempty() {
@@ -709,10 +1665,206 @@ mod tests {
     }
 
     #[test]
+    fn chamfered_octagon_hatch_stays_inside_bevels() {
+        let half = 10.5_f32;
+        let oct = chamfered_octagon(Pos2::ZERO, half, STATION_BEVEL_RATIO);
+        let segs = hatch_segments(&oct, 0.31 * half);
+        assert!(
+            !segs.is_empty(),
+            "expected hatch segments for chamfered octagon"
+        );
+        let diag_limit = half * (2.0 - STATION_BEVEL_RATIO);
+        let eps = 1e-3;
+        for [a, b] in &segs {
+            for pt in [a, b] {
+                assert!(
+                    pt.x.abs() <= half + eps && pt.y.abs() <= half + eps,
+                    "hatch point {:?} outside octagon bounds",
+                    pt
+                );
+                assert!(
+                    pt.x.abs() + pt.y.abs() <= diag_limit + eps,
+                    "hatch point {:?} exceeds chamfer diagonal limit {}",
+                    pt,
+                    diag_limit
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn concave_ship_hulls_triangulate_with_exact_area() {
+        for (name, hull) in [
+            ("capital", CAPITAL_HULL),
+            ("medium", MEDIUM_HULL),
+            ("small", SMALL_HULL),
+            ("transport", TRANSPORT_HULL),
+        ] {
+            let pts = scale_pts(Pos2::new(100.0, 200.0), 1.5, hull);
+            let tris = triangulate_polygon(&pts);
+            assert_eq!(
+                tris.len(),
+                pts.len() - 2,
+                "{name} hull produced unexpected triangle count"
+            );
+            let tri_area: f32 = tris
+                .iter()
+                .map(|&[i0, i1, i2]| {
+                    let a = pts[i0 as usize];
+                    let b = pts[i1 as usize];
+                    let c = pts[i2 as usize];
+                    (cross2(a, b, c) * 0.5).abs()
+                })
+                .sum();
+            let exact = polygon_area(&pts);
+            assert!(
+                (tri_area - exact).abs() < 1e-2,
+                "{name} hull triangle area {tri_area} != polygon area {exact}"
+            );
+        }
+    }
+
+    #[test]
     fn selected_size_larger_than_normal() {
         const {
             assert!(HALF_SELECTED > HALF_NORMAL);
             assert!(STROKE_SELECTED > STROKE_NORMAL);
         }
+    }
+
+    #[test]
+    fn all_icons_tessellate_cleanly_across_states() {
+        let all_icons = [
+            IconId::Factory,
+            IconId::WharfShipyard,
+            IconId::Defense,
+            IconId::Trading,
+            IconId::EquipDock,
+            IconId::HQ,
+            IconId::PlayerStation,
+            IconId::GenericStation,
+            IconId::Capital,
+            IconId::Medium,
+            IconId::Small,
+            IconId::Transport,
+            IconId::Anomaly,
+            IconId::ResourceZone,
+        ];
+        let faction_colors = [
+            Color32::from_rgb(56, 189, 248),  // Argon / Cyan
+            Color32::from_rgb(52, 211, 153),  // Teladi / Emerald
+            Color32::from_rgb(248, 113, 113), // Split / Crimson
+            Color32::from_rgb(168, 132, 248), // Paranid / Violet
+            Color32::from_rgb(245, 158, 11),  // Terran / Amber
+            Color32::from_rgb(96, 165, 250),  // Antigone / Blue
+            Color32::from_rgb(34, 211, 238),  // Player / Cyan
+            Color32::from_rgb(148, 163, 184), // Neutral / Slate
+            Color32::from_rgb(56, 189, 248),  // Capital
+            Color32::from_rgb(52, 211, 153),  // Medium
+            Color32::from_rgb(248, 113, 113), // Small
+            Color32::from_rgb(245, 158, 11),  // Transport
+            Color32::from_rgb(176, 132, 252), // Anomaly
+            Color32::from_rgb(132, 168, 198), // ResourceZone
+        ];
+
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 260.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(raw_input, |ui| {
+            let painter = ui.layer_painter(egui::LayerId::background());
+            // Row 0: Normal 3D (draw_station_frame / draw_static_frame + draw_glyph)
+            // Row 1: Selected 3D (reticle + frame + glyph + docked badge)
+            // Row 2: Wreck / Hovered 3D
+            // Row 3: Mini icons (Inspector scale half = 5.5)
+            for (i, &ic) in all_icons.iter().enumerate() {
+                let x = 36.0 + (i as f32) * 50.0;
+                let col = faction_colors[i];
+
+                // Row 0: Normal
+                let c0 = Pos2::new(x, 38.0);
+                if ic == IconId::Anomaly {
+                    draw_anomaly_pulse(&painter, c0, HALF_NORMAL, 0.35, false);
+                }
+                match ic.super_category() {
+                    SuperCategory::Station => {
+                        draw_station_frame(&painter, c0, HALF_NORMAL, STROKE_NORMAL, col);
+                    }
+                    SuperCategory::Static => {
+                        draw_static_frame(&painter, c0, HALF_NORMAL, STROKE_NORMAL, false);
+                    }
+                    SuperCategory::Ship => {}
+                }
+                draw_glyph(&painter, ic, c0, HALF_NORMAL, col, false);
+
+                // Row 1: Selected
+                let c1 = Pos2::new(x, 102.0);
+                if ic == IconId::Anomaly {
+                    draw_anomaly_pulse(&painter, c1, HALF_SELECTED, 0.35, true);
+                }
+                draw_selection_reticle(&painter, c1, HALF_SELECTED, SELECTION_COLOR, 0.5);
+                match ic.super_category() {
+                    SuperCategory::Station => {
+                        draw_station_frame(
+                            &painter,
+                            c1,
+                            HALF_SELECTED,
+                            STROKE_SELECTED,
+                            SELECTION_COLOR,
+                        );
+                    }
+                    SuperCategory::Static => {
+                        draw_static_frame(&painter, c1, HALF_SELECTED, STROKE_SELECTED, true);
+                    }
+                    SuperCategory::Ship => {}
+                }
+                draw_glyph(&painter, ic, c1, HALF_SELECTED, SELECTION_COLOR, false);
+                if i == 1 || i == 8 {
+                    draw_docked_badge(&painter, c1, HALF_SELECTED, 12, SELECTION_COLOR, true);
+                }
+
+                // Row 2: Wreck (for stations/ships) or Hovered (for statics)
+                let c2 = Pos2::new(x, 168.0);
+                let is_wreck = ic.super_category() != SuperCategory::Static;
+                if !is_wreck {
+                    draw_hover_ring(&painter, c2, HALF_NORMAL + 1.5, col);
+                }
+                draw_icon_frame(
+                    &painter,
+                    ic,
+                    c2,
+                    HALF_NORMAL,
+                    STROKE_NORMAL,
+                    col,
+                    false,
+                    is_wreck,
+                );
+                draw_glyph(&painter, ic, c2, HALF_NORMAL, col, is_wreck);
+
+                // Row 3: Inspector mini icons (half = 5.5)
+                let c3 = Pos2::new(x, 224.0);
+                draw_mini_icon(&painter, ic, c3, 5.5, col, false);
+            }
+        });
+
+        let prims = ctx.tessellate(output.shapes, 2.0);
+        let mut total_tris = 0usize;
+
+        for p in &prims {
+            if let egui::epaint::Primitive::Mesh(mesh) = &p.primitive {
+                total_tris += mesh.indices.len() / 3;
+                for v in &mesh.vertices {
+                    assert!(v.pos.x.is_finite() && v.pos.y.is_finite());
+                    assert!(v.color.r() <= v.color.a(), "invalid premul r");
+                    assert!(v.color.g() <= v.color.a(), "invalid premul g");
+                    assert!(v.color.b() <= v.color.a(), "invalid premul b");
+                }
+            }
+        }
+        assert!(
+            total_tris > 400,
+            "expected rich tessellated geometry, got {total_tris} triangles"
+        );
     }
 }
