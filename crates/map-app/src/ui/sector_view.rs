@@ -13,7 +13,7 @@ use crate::renderer::atlas::{
 };
 use crate::renderer::camera::{OrbitCamera, content_bounds};
 use crate::renderer::gpu::{
-    FootInstance, HaloInstance, SceneCallback, SceneParams, StemVertex, radar_ring_radii,
+    FootInstance, HaloInstance, SceneCallback, SceneParams, StemInstance, radar_ring_radii,
 };
 use crate::renderer::icons;
 use crate::settings::AppSettings;
@@ -392,7 +392,33 @@ impl SectorView3D {
                 selected_entity.and_then(|eid| world.and_then(|w| w.positions.get(&eid).copied()))
             });
 
-        // ── 4. Build GPU Stems, Ecliptic Foot Anchors, & Landmark Halos ───
+        // ── 4. Hover Hit Testing (strictly excluding HUD & compass chrome)
+        // Computed before GPU stem upload so hovered stems illuminate smoothly on the same frame.
+        let hovered = canvas_resp
+            .hover_pos()
+            .filter(|pos| !in_prev_chrome(*pos))
+            .and_then(|pos| {
+                sector.and_then(|sec| {
+                    pick_target(
+                        pos,
+                        view_rect,
+                        vp,
+                        cam_eye,
+                        cam_forward,
+                        sec,
+                        world,
+                        selected_obj,
+                        selected_entity,
+                        settings,
+                    )
+                })
+            });
+
+        if hovered.is_some() && !canvas_resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        // ── 5. Build GPU Volumetric Stems, Foot Anchors, & Landmark Halos ─
         let (stems, feet) = if let Some(sec) = sector {
             build_stems_and_feet(
                 sec,
@@ -400,7 +426,10 @@ impl SectorView3D {
                 universe,
                 selected_obj,
                 selected_entity,
+                hovered,
+                cam_eye,
                 camera.distance,
+                view_rect.height(),
                 settings,
             )
         } else {
@@ -442,31 +471,6 @@ impl SectorView3D {
             },
         );
         ui.painter().add(cb);
-
-        // ── 5. Hover Hit Testing (strictly excluding HUD & compass chrome)
-        let hovered = canvas_resp
-            .hover_pos()
-            .filter(|pos| !in_prev_chrome(*pos))
-            .and_then(|pos| {
-                sector.and_then(|sec| {
-                    pick_target(
-                        pos,
-                        view_rect,
-                        vp,
-                        cam_eye,
-                        cam_forward,
-                        sec,
-                        world,
-                        selected_obj,
-                        selected_entity,
-                        settings,
-                    )
-                })
-            });
-
-        if hovered.is_some() && !canvas_resp.dragged() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
 
         // ── 6. Clipped 2D-Over-3D Tactical Overlays ───────────────────────
         let view_painter = ui.painter_at(view_rect);
@@ -526,6 +530,25 @@ impl SectorView3D {
                 settings,
                 pulse,
                 time,
+            );
+        }
+
+        // Stem-midpoint altitude callout pills for selected & hovered objects (when |Y| >= 1.0 km)
+        if settings.show_3d_stems
+            && let Some(sec) = sector
+        {
+            draw_stem_altitude_callouts(
+                &view_painter,
+                view_rect,
+                vp,
+                sec,
+                world,
+                selected_obj,
+                selected_entity,
+                hovered,
+                settings,
+                compass_rect,
+                hud_guard_rect,
             );
         }
 
@@ -970,88 +993,152 @@ fn hud_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     )
 }
 
-/// Build GPU elevation drop-lines (stems from `(x,y,z)` to `(x,0,z)`) and
-/// ecliptic foot discs so vertical 3D placement is immediately clear.
+/// Build GPU volumetric camera-facing elevation ribbon beams and upgraded
+/// ecliptic foot anchors so vertical `+Y` / `-Y` placement and object tier
+/// are immediately readable at any zoom level.
+#[allow(clippy::too_many_arguments)]
 fn build_stems_and_feet(
     sector: &Sector,
     world: Option<&World>,
     universe: &Universe,
     selected_obj: Option<ObjectId>,
     selected_entity: Option<EntityId>,
+    hovered: Option<ClickedTarget>,
+    cam_eye: Vec3,
     cam_distance: f32,
+    view_height_px: f32,
     settings: &AppSettings,
-) -> (Vec<StemVertex>, Vec<FootInstance>) {
+) -> (Vec<StemInstance>, Vec<FootInstance>) {
     let mut stems = Vec::new();
     let mut feet = Vec::new();
     if !settings.show_3d_stems {
         return (stems, feet);
     }
 
-    let foot_r_major = (cam_distance * 0.0085).clamp(0.45, 7.0);
-    let foot_r_minor = (cam_distance * 0.0055).clamp(0.3, 4.5);
+    let fov_factor = 2.0 * 30.0_f32.to_radians().tan();
+    let safe_vh = view_height_px.max(300.0);
+    let foot_r_major = (cam_distance * 0.0095).clamp(0.55, 8.0);
+    let foot_r_minor = (cam_distance * 0.0062).clamp(0.35, 5.2);
 
-    let push_stem = |stems: &mut Vec<StemVertex>,
-                     feet: &mut Vec<FootInstance>,
-                     pos: Vec3,
-                     col: Color32,
-                     alpha_top: f32,
-                     alpha_bot: f32,
-                     foot_r: f32,
-                     force: bool| {
-        if !force && pos.y.abs() < 0.35 {
+    #[allow(clippy::too_many_arguments)]
+    let mut push_stem_and_foot = |pos: Vec3,
+                                  col: Color32,
+                                  stem_style: f32,
+                                  is_major_foot: bool,
+                                  is_sel: bool,
+                                  is_hov: bool,
+                                  mut alpha_top: f32,
+                                  mut alpha_bot: f32,
+                                  mut foot_r: f32,
+                                  mut half_w_px: f32| {
+        if !is_sel && !is_hov && pos.y.abs() < 0.35 {
             return;
         }
+        let col = if is_hov && !is_sel {
+            alpha_top = alpha_top.max(0.86);
+            alpha_bot = alpha_bot.max(0.42);
+            half_w_px += 0.55;
+            foot_r *= 1.18;
+            theme::lerp_color(col, Color32::WHITE, 0.25)
+        } else {
+            col
+        };
         let rgb = [
             col.r() as f32 / 255.0,
             col.g() as f32 / 255.0,
             col.b() as f32 / 255.0,
         ];
         if pos.y.abs() >= 0.15 {
-            stems.push(StemVertex {
-                pos: [pos.x, pos.y, pos.z],
-                color: [rgb[0], rgb[1], rgb[2], alpha_top],
-            });
-            stems.push(StemVertex {
-                pos: [pos.x, 0.0, pos.z],
-                color: [rgb[0], rgb[1], rgb[2], alpha_bot],
+            let stem_mid = Vec3::new(pos.x, pos.y * 0.5, pos.z);
+            let dist_to_mid = (stem_mid - cam_eye).length().max(4.0);
+            let persp_scale = (cam_distance / dist_to_mid).clamp(0.70, 1.35).powf(0.35);
+            let world_per_px = dist_to_mid * fov_factor / safe_vh;
+            let width = (half_w_px * world_per_px * persp_scale).max(0.04);
+
+            stems.push(StemInstance {
+                top_pos: [pos.x, pos.y, pos.z],
+                width,
+                bot_pos: [pos.x, 0.0, pos.z],
+                style: stem_style,
+                color: [rgb[0], rgb[1], rgb[2], 1.0],
+                alpha_top,
+                alpha_bot,
+                elevation_km: pos.y,
+                _pad: 0.0,
             });
         }
+
+        let foot_style = if pos.y < 0.0 {
+            if is_sel {
+                -3.0
+            } else if is_major_foot {
+                -2.0
+            } else {
+                -1.0
+            }
+        } else if is_sel {
+            2.0
+        } else if is_major_foot {
+            1.0
+        } else {
+            0.0
+        };
+
         feet.push(FootInstance {
             pos: [pos.x, 0.0, pos.z],
             radius: foot_r,
-            color: [rgb[0], rgb[1], rgb[2], alpha_top.max(0.45)],
+            color: [rgb[0], rgb[1], rgb[2], alpha_top.max(0.52)],
+            style: foot_style,
+            _pad: [0.0; 3],
         });
     };
 
-    // Static objects (gates, highways, anomalies, resource zones)
+    // Static objects (gates, highways, anomalies, resource zones, static stations)
     for obj in &sector.static_objects {
         let is_gate = matches!(obj.kind, StaticObjectKind::Gate | StaticObjectKind::Highway);
         if is_gate && !settings.show_3d_gates {
             continue;
         }
         let is_sel = selected_obj == Some(obj.id);
+        let is_hov = hovered == Some(ClickedTarget::Static(obj.id));
+        let is_static_station = matches!(obj.kind, StaticObjectKind::Station);
+        let is_anomaly = matches!(obj.kind, StaticObjectKind::Anomaly);
+
         let col = if is_sel {
             theme::SELECTION
         } else if matches!(obj.kind, StaticObjectKind::Highway) {
             theme::GATE_GREEN
         } else if matches!(obj.kind, StaticObjectKind::Gate) {
             theme::GATE_BLUE
+        } else if is_anomaly {
+            Color32::from_rgb(168, 132, 248)
+        } else if let Some(fid) = obj.faction {
+            crate::colors::faction_color(universe, fid)
         } else {
             theme::TEXT_MUTED
         };
-        push_stem(
-            &mut stems,
-            &mut feet,
+
+        let (style, is_major, a_top, a_bot, fr, half_w_px) = if is_sel {
+            (3.0, true, 0.96, 0.62, foot_r_major * 1.45, 3.0)
+        } else if is_gate || is_static_station {
+            (2.0, true, 0.78, 0.36, foot_r_major, 2.1)
+        } else if is_anomaly {
+            (1.0, false, 0.64, 0.24, foot_r_minor * 1.18, 1.55)
+        } else {
+            (0.0, false, 0.44, 0.16, foot_r_minor * 0.88, 1.15)
+        };
+
+        push_stem_and_foot(
             obj.position,
             col,
-            if is_sel { 0.92 } else { 0.55 },
-            if is_sel { 0.50 } else { 0.18 },
-            if is_sel {
-                foot_r_major * 1.4
-            } else {
-                foot_r_major
-            },
+            style,
+            is_major,
             is_sel,
+            is_hov,
+            a_top,
+            a_bot,
+            fr,
+            half_w_px,
         );
     }
 
@@ -1079,8 +1166,11 @@ fn build_stems_and_feet(
                 continue;
             }
             let is_sel = selected_entity == Some(eid);
+            let is_hov = hovered == Some(ClickedTarget::Entity(eid));
             let col = if is_sel {
                 theme::SELECTION
+            } else if is_wreck {
+                theme::WRECK_SLATE
             } else {
                 world
                     .factions
@@ -1089,23 +1179,245 @@ fn build_stems_and_feet(
                     .map(|f| crate::colors::faction_color(universe, f))
                     .unwrap_or(theme::TEXT_MUTED)
             };
-            let (a_top, a_bot, fr) = if is_sel {
-                (0.95, 0.55, foot_r_major * 1.5)
+
+            let (style, is_major, a_top, a_bot, fr, half_w_px) = if is_sel {
+                (3.0, true, 0.96, 0.62, foot_r_major * 1.45, 3.0)
             } else if is_station {
-                (0.55, 0.20, foot_r_major)
-            } else if matches!(
-                kind,
-                LiveObjectKind::ShipExtraLarge | LiveObjectKind::ShipLarge
-            ) {
-                (0.42, 0.14, foot_r_minor * 1.1)
+                (2.0, true, 0.78, 0.36, foot_r_major, 2.1)
+            } else if !is_wreck
+                && matches!(
+                    kind,
+                    LiveObjectKind::ShipExtraLarge | LiveObjectKind::ShipLarge
+                )
+            {
+                (1.0, false, 0.64, 0.24, foot_r_minor * 1.18, 1.55)
             } else {
-                (0.24, 0.08, foot_r_minor * 0.8)
+                (0.0, false, 0.44, 0.16, foot_r_minor * 0.88, 1.15)
             };
-            push_stem(&mut stems, &mut feet, pos, col, a_top, a_bot, fr, is_sel);
+
+            push_stem_and_foot(
+                pos, col, style, is_major, is_sel, is_hov, a_top, a_bot, fr, half_w_px,
+            );
         }
     }
 
+    // Layer minor stems beneath major stations/gates and render selected target cleanly on top.
+    stems.sort_by(|a, b| {
+        a.style
+            .partial_cmp(&b.style)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    feet.sort_by(|a, b| {
+        a.style
+            .abs()
+            .partial_cmp(&b.style.abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
     (stems, feet)
+}
+
+/// Format a crisp altitude callout string for an elevated stem (`|y| >= 1.0 km`).
+fn format_altitude_callout(y_km: f32) -> String {
+    if y_km >= 0.0 {
+        format!("▲ +{y_km:.1} km")
+    } else {
+        format!("▼ {y_km:.1} km")
+    }
+}
+
+/// Resolve the 3D world position for a selected or hovered target if it is
+/// currently visible under `settings`.
+fn resolve_visible_target_pos(
+    target: ClickedTarget,
+    sector: &Sector,
+    world: Option<&World>,
+    settings: &AppSettings,
+) -> Option<Vec3> {
+    match target {
+        ClickedTarget::Static(oid) => {
+            let obj = sector.static_objects.iter().find(|o| o.id == oid)?;
+            let is_gate = matches!(obj.kind, StaticObjectKind::Gate | StaticObjectKind::Highway);
+            if is_gate && !settings.show_3d_gates {
+                return None;
+            }
+            Some(obj.position)
+        }
+        ClickedTarget::Entity(eid) => {
+            let w = world?;
+            if w.parent_of(eid).is_some() {
+                return None;
+            }
+            let kind = w.kinds.get(&eid)?;
+            let is_wreck = w.wreck_entities.contains(&eid);
+            if is_wreck && !settings.show_3d_wrecks {
+                return None;
+            }
+            let is_station = matches!(kind, LiveObjectKind::Station);
+            if is_station && !settings.show_3d_stations {
+                return None;
+            }
+            if !is_station && !settings.show_3d_ships {
+                return None;
+            }
+            w.positions.get(&eid).copied()
+        }
+    }
+}
+
+/// Project sleek micro altitude callout pills (`▲ +26.0 km` / `▼ -14.2 km`)
+/// beside the stem midpoints of the selected and hovered objects when
+/// `|pos.y| >= 1.0 km`.
+#[allow(clippy::too_many_arguments)]
+fn draw_stem_altitude_callouts(
+    painter: &egui::Painter,
+    view_rect: Rect,
+    vp: Mat4,
+    sector: &Sector,
+    world: Option<&World>,
+    selected_obj: Option<ObjectId>,
+    selected_entity: Option<EntityId>,
+    hovered: Option<ClickedTarget>,
+    settings: &AppSettings,
+    compass_rect: Rect,
+    hud_guard_rect: Rect,
+) {
+    let selected_target = selected_obj
+        .map(ClickedTarget::Static)
+        .or_else(|| selected_entity.map(ClickedTarget::Entity));
+
+    let mut targets: Vec<(ClickedTarget, bool)> = Vec::with_capacity(2);
+    if let Some(sel) = selected_target {
+        targets.push((sel, true));
+    }
+    if let Some(hov) = hovered
+        && Some(hov) != selected_target
+    {
+        targets.push((hov, false));
+    }
+    if targets.is_empty() {
+        return;
+    }
+
+    let safe_rect = view_rect.shrink(8.0);
+    let mut occupied: Vec<Rect> = vec![compass_rect.expand(6.0), hud_guard_rect.expand(6.0)];
+    let font = FontId::monospace(9.5);
+    let bg_col = theme::with_alpha(theme::BG_VOID, 232);
+
+    for (target, is_selected) in targets {
+        let Some(pos) = resolve_visible_target_pos(target, sector, world, settings) else {
+            continue;
+        };
+        if pos.y.abs() < 1.0 {
+            continue;
+        }
+        let mid_world = Vec3::new(pos.x, pos.y * 0.5, pos.z);
+        let Some(s_mid) = project_point(vp, view_rect, mid_world, 1.05) else {
+            continue;
+        };
+
+        // Measure projected stem height so near-top-down views offset slightly wider past the icon
+        let stem_px = project_point(vp, view_rect, pos, 1.4)
+            .zip(project_point(
+                vp,
+                view_rect,
+                Vec3::new(pos.x, 0.0, pos.z),
+                1.4,
+            ))
+            .map(|(t, b)| t.distance(b))
+            .unwrap_or(20.0);
+        let offset_x = if stem_px < 10.0 { 16.0 } else { 11.0 };
+
+        let is_above = pos.y >= 0.0;
+        let (text_col, border_col) = if is_above {
+            if is_selected {
+                (theme::SELECTION, theme::with_alpha(theme::SELECTION, 185))
+            } else {
+                (theme::ACCENT, theme::with_alpha(theme::ACCENT, 175))
+            }
+        } else {
+            // Cool indigo-cyan palette for objects below the ecliptic plane
+            let cool = if is_selected {
+                Color32::from_rgb(154, 184, 255)
+            } else {
+                Color32::from_rgb(132, 168, 252)
+            };
+            (
+                cool,
+                theme::with_alpha(cool, if is_selected { 205 } else { 165 }),
+            )
+        };
+
+        let label = format_altitude_callout(pos.y);
+        let galley = painter.layout_no_wrap(label, font.clone(), text_col);
+        let sz = galley.rect.size() + Vec2::new(10.0, 4.0);
+
+        let right_cand =
+            Rect::from_min_size(Pos2::new(s_mid.x + offset_x, s_mid.y - sz.y * 0.5), sz);
+        let left_cand = Rect::from_min_size(
+            Pos2::new(s_mid.x - offset_x - sz.x, s_mid.y - sz.y * 0.5),
+            sz,
+        );
+
+        let fits = |r: Rect| {
+            safe_rect.contains_rect(r) && !occupied.iter().any(|o| o.expand(3.0).intersects(r))
+        };
+
+        let (pill_rect, on_right) = if fits(right_cand) {
+            (right_cand, true)
+        } else if fits(left_cand) {
+            (left_cand, false)
+        } else {
+            // Clamp preferred side inside safe_rect
+            let use_right = s_mid.x + offset_x + sz.x <= safe_rect.right();
+            let base = if use_right { right_cand } else { left_cand };
+            let max_x = (safe_rect.right() - sz.x).max(safe_rect.left());
+            let max_y = (safe_rect.bottom() - sz.y).max(safe_rect.top());
+            let clamped = Rect::from_min_size(
+                Pos2::new(
+                    base.left().clamp(safe_rect.left(), max_x),
+                    base.top().clamp(safe_rect.top(), max_y),
+                ),
+                sz,
+            );
+            if occupied.iter().any(|o| o.intersects(clamped)) {
+                continue;
+            }
+            (clamped, use_right)
+        };
+
+        // Crisp hairline connector tick between the volumetric stem and the callout pill
+        let (tick_a, tick_b) = if on_right {
+            (
+                Pos2::new(s_mid.x + 3.0, pill_rect.center().y),
+                Pos2::new(pill_rect.left(), pill_rect.center().y),
+            )
+        } else {
+            (
+                Pos2::new(s_mid.x - 3.0, pill_rect.center().y),
+                Pos2::new(pill_rect.right(), pill_rect.center().y),
+            )
+        };
+        if (tick_b.x - tick_a.x).abs() >= 2.0 {
+            painter.line_segment([tick_a, tick_b], Stroke::new(1.0, border_col));
+        }
+
+        // Subtle drop shadow + obsidian pill surface + luminous hairline border
+        painter.rect_filled(
+            pill_rect.translate(Vec2::new(0.0, 1.5)),
+            CornerRadius::same(4),
+            Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+        );
+        painter.rect_filled(pill_rect, CornerRadius::same(4), bg_col);
+        painter.rect_stroke(
+            pill_rect,
+            CornerRadius::same(4),
+            Stroke::new(if is_selected { 1.1 } else { 0.9 }, border_col),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(pill_rect.min + Vec2::new(5.0, 2.0), galley, text_col);
+        occupied.push(pill_rect);
+    }
 }
 
 struct ProjectedIcon {
@@ -2195,6 +2507,97 @@ mod tests {
         assert_eq!(format_ring_km(50.0), "50 km");
         assert_eq!(format_ring_km(200.0), "200 km");
         assert_eq!(format_ring_km(12.5), "12.5 km");
+    }
+
+    #[test]
+    fn format_altitude_callout_formats_above_and_below_signs() {
+        assert_eq!(format_altitude_callout(26.0), "▲ +26.0 km");
+        assert_eq!(format_altitude_callout(-14.2), "▼ -14.2 km");
+    }
+
+    #[test]
+    fn build_stems_and_feet_distinguishes_above_below_and_tiers() {
+        let sector = Sector {
+            id: SectorId(1),
+            name: "Argon Prime".into(),
+            faction: None,
+            map_position: glam::Vec2::ZERO,
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+            static_objects: vec![
+                StaticObject {
+                    id: ObjectId(1),
+                    kind: StaticObjectKind::Gate,
+                    position: Vec3::new(80.0, 22.0, 0.0),
+                    faction: None,
+                    name: "North Gate".into(),
+                    rotation: None,
+                    details: vec![],
+                },
+                StaticObject {
+                    id: ObjectId(2),
+                    kind: StaticObjectKind::Highway,
+                    position: Vec3::new(-40.0, -14.5, 10.0),
+                    faction: None,
+                    name: "South Superhighway".into(),
+                    rotation: None,
+                    details: vec![],
+                },
+                StaticObject {
+                    id: ObjectId(3),
+                    kind: StaticObjectKind::Anomaly,
+                    position: Vec3::new(15.0, 12.0, -20.0),
+                    faction: None,
+                    name: "Anomaly".into(),
+                    rotation: None,
+                    details: vec![],
+                },
+                StaticObject {
+                    id: ObjectId(4),
+                    kind: StaticObjectKind::ResourceZone,
+                    position: Vec3::new(-10.0, -6.0, -15.0),
+                    faction: None,
+                    name: "Ore Belt".into(),
+                    rotation: None,
+                    details: vec![],
+                },
+            ],
+        };
+        let universe = Universe::default();
+        let settings = AppSettings::default();
+        let (stems, feet) = build_stems_and_feet(
+            &sector,
+            None,
+            &universe,
+            Some(ObjectId(1)),
+            None,
+            None,
+            Vec3::new(0.0, 120.0, -200.0),
+            240.0,
+            800.0,
+            &settings,
+        );
+        assert_eq!(stems.len(), 4);
+        assert_eq!(feet.len(), 4);
+        // Sorted by style tier ascending: 0.0 (resource) -> 1.0 (anomaly) -> 2.0 (highway) -> 3.0 (selected gate)
+        assert_eq!(stems[0].style, 0.0);
+        assert!(stems[0].elevation_km < 0.0);
+        assert_eq!(stems[1].style, 1.0);
+        assert!(stems[1].elevation_km > 0.0);
+        assert_eq!(stems[2].style, 2.0);
+        assert!(stems[2].elevation_km < 0.0);
+        assert_eq!(stems[3].style, 3.0);
+        assert!(stems[3].elevation_km > 0.0);
+        // Width increases with tier hierarchy
+        assert!(stems[3].width > stems[2].width);
+        assert!(stems[2].width > stems[1].width);
+        assert!(stems[1].width > stems[0].width);
+        // Foot styles distinguish above (+) vs below (-) and major vs minor
+        assert!(feet.iter().any(|f| f.style == 2.0)); // selected above gate
+        assert!(feet.iter().any(|f| f.style == -2.0)); // below highway (major)
+        assert!(feet.iter().any(|f| f.style == 0.0)); // above anomaly (minor)
+        assert!(feet.iter().any(|f| f.style == -1.0)); // below resource zone (minor)
     }
 
     #[test]

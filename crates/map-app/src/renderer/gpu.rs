@@ -10,8 +10,10 @@
 //!   2. Analytic `fwidth`-antialiased XZ tactical ecliptic grid, exact-km
 //!      concentric range rings, cardinal axes, and X4-inspired sector boundary hexagon.
 //!   3. Instanced 3D volumetric resource-field halos & pulsing violet anomaly rings.
-//!   4. Reversed-Z depth-tested 3D elevation drop-lines (stems) + glowing
-//!      ecliptic foot markers & selected-object holo-beacon ring.
+//!   4. Reversed-Z depth-tested instanced ecliptic foot anchors (above-plane
+//!      crosshair/dot rings vs below-plane hollow tactical diamonds) +
+//!      volumetric camera-facing elevation ribbon beams (solid + ticks above,
+//!      precision-dashed below, animated scan-pulse on selection).
 
 use bytemuck::{Pod, Zeroable};
 use eframe::egui_wgpu;
@@ -19,7 +21,7 @@ use eframe::egui_wgpu::wgpu;
 use glam::{Mat4, Vec3};
 
 const MSAA_SAMPLES: u32 = 4;
-const MAX_STEM_VERTS: usize = 32_768; // 16k elevation stems
+const MAX_STEM_INSTANCES: usize = 16_384;
 const MAX_FOOT_INSTANCES: usize = 8_192;
 const MAX_HALO_INSTANCES: usize = 1_024;
 
@@ -66,22 +68,50 @@ struct FrameUniforms {
     ring_radii: [f32; 4],    // xyz = 3 concentric radar ring radii (km), w = unused
 }
 
-/// One vertex of a 3D line segment (elevation stems).
+/// One instanced camera-facing volumetric elevation ribbon beam connecting an
+/// elevated object at `top_pos` to its ecliptic anchor at `bot_pos` (`Y = 0`).
+///
+/// `style` encodes the visual hierarchy:
+/// - `0.0`: minor (small/medium ships, wrecks, minor statics) — soft-glow hairline
+/// - `1.0`: capital ships & anomalies — sleek medium-thin luminous beam
+/// - `2.0`: stations & gates — structured luminous beam with elevation ruler ticks
+/// - `3.0`: selected target — wider golden-amber incandescent beam with scan-pulse
+///
+/// `elevation_km` carries the signed Y coordinate:
+/// - `> 0.0`: above ecliptic — solid tapered beam (+ ruler ticks on major/selected)
+/// - `< 0.0`: below ecliptic — crisp precision-dashed holographic beam with cool undertone
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub struct StemVertex {
-    pub pos: [f32; 3],
+pub struct StemInstance {
+    pub top_pos: [f32; 3],
+    pub width: f32,
+    pub bot_pos: [f32; 3],
+    pub style: f32,
     pub color: [f32; 4],
+    pub alpha_top: f32,
+    pub alpha_bot: f32,
+    pub elevation_km: f32,
+    pub _pad: f32,
 }
 
-/// One instanced ecliptic foot marker placed on the Y=0 plane directly beneath
-/// an elevated object.
+/// One instanced ecliptic foot anchor placed on the Y=0 plane directly beneath
+/// (or above) an elevated object.
+///
+/// `style` encodes the anchor geometry:
+/// - `0.0`: Above (`+Y`) minor (ships/wrecks) — glowing solid dot + soft thin halo ring
+/// - `1.0`: Above (`+Y`) major (stations/gates) — luminous ring + solid dot + 4 cardinal ticks
+/// - `2.0`: Above (`+Y`) selected — brighter incandescent major anchor + cardinal ticks
+/// - `-1.0`: Below (`-Y`) minor — crisp hollow 45° tactical diamond + 4-segment dashed ring
+/// - `-2.0`: Below (`-Y`) major — brighter hollow tactical diamond + crisp 4-segment dashed ring
+/// - `-3.0`: Below (`-Y`) selected — luminous amber-gold hollow tactical diamond + segmented ring
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct FootInstance {
     pub pos: [f32; 3],   // (x, 0.0, z)
     pub radius: f32,     // world km radius
     pub color: [f32; 4], // RGBA
+    pub style: f32,
+    pub _pad: [f32; 3],
 }
 
 /// One instanced 3D ecliptic landmark aura:
@@ -114,7 +144,7 @@ pub struct SceneParams {
     pub show_starfield: bool,
     pub show_grid: bool,
     pub selected_pos: Option<Vec3>,
-    pub stems: Vec<StemVertex>,
+    pub stems: Vec<StemInstance>,
     pub feet: Vec<FootInstance>,
     pub halos: Vec<HaloInstance>,
     pub viewport_px: [u32; 2],
@@ -570,14 +600,22 @@ struct FrameUniforms {
 }
 @group(0) @binding(0) var<uniform> u: FrameUniforms;
 
-struct VIn {
-    @location(0) pos: vec3<f32>,
-    @location(1) col: vec4<f32>,
+struct InstIn {
+    @location(0) top_pos: vec3<f32>,
+    @location(1) width: f32,
+    @location(2) bot_pos: vec3<f32>,
+    @location(3) style: f32,
+    @location(4) col: vec4<f32>,
+    @location(5) alpha_top: f32,
+    @location(6) alpha_bot: f32,
+    @location(7) elevation_km: f32,
 }
 
 struct VOut {
     @builtin(position) clip: vec4<f32>,
-    @location(0) col: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) col: vec4<f32>,
+    @location(2) params: vec4<f32>,
 }
 
 fn to_output_space(srgb: vec3<f32>, is_srgb: f32) -> vec3<f32> {
@@ -588,13 +626,137 @@ fn to_output_space(srgb: vec3<f32>, is_srgb: f32) -> vec3<f32> {
 }
 
 @vertex
-fn vs(v: VIn) -> VOut {
-    return VOut(u.vp * vec4<f32>(v.pos, 1.0), v.col);
+fn vs(@builtin(vertex_index) vid: u32, inst: InstIn) -> VOut {
+    var quad = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, 0.0),
+        vec2<f32>( 1.0, 0.0),
+        vec2<f32>( 1.0, 1.0),
+        vec2<f32>(-1.0, 0.0),
+        vec2<f32>( 1.0, 1.0),
+        vec2<f32>(-1.0, 1.0),
+    );
+    let q = quad[vid];
+    let center_pos = mix(inst.bot_pos, inst.top_pos, q.y);
+    let to_eye = u.eye.xyz - center_pos;
+    let to_eye_len2 = dot(to_eye, to_eye);
+    let view_dir = select(
+        vec3<f32>(0.0, 0.0, 1.0),
+        to_eye * inverseSqrt(max(to_eye_len2, 1e-6)),
+        to_eye_len2 > 1e-6,
+    );
+    let raw_side = cross(vec3<f32>(0.0, 1.0, 0.0), view_dir);
+    let side_len2 = dot(raw_side, raw_side);
+    let fallback_right = normalize(u.cam_right.xyz);
+    let side = select(
+        fallback_right,
+        raw_side * inverseSqrt(max(side_len2, 1e-6)),
+        side_len2 > 1e-4,
+    );
+    let world = center_pos + side * (q.x * inst.width);
+    return VOut(
+        u.vp * vec4<f32>(world, 1.0),
+        q,
+        inst.col,
+        vec4<f32>(inst.style, inst.alpha_top, inst.alpha_bot, inst.elevation_km),
+    );
 }
 
 @fragment
 fn fs(v: VOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(to_output_space(v.col.rgb, u.faction_tint.w), v.col.a);
+    let elev_signed = v.params.w;
+    let elev_abs = max(abs(elev_signed), 0.001);
+    let t = v.uv.y;
+    let world_h = t * elev_abs;
+    let fw_h = max(fwidth(world_h), 0.06);
+
+    let u_raw = v.uv.x;
+    let style = v.params.x;
+    let alpha_top = v.params.y;
+    let alpha_bot = v.params.z;
+    let is_below = elev_signed < 0.0;
+    let is_sel = style > 2.5;
+    let is_major = style > 1.5;
+    let time = u.cam_forward.w;
+
+    // Above-ecliptic beams taper smoothly toward the ecliptic plane; below-ecliptic dashes stay crisp.
+    let taper = select(mix(0.70, 1.04, t), 0.94, is_below);
+    let u_t = u_raw / taper;
+
+    // Anti-aliased Gaussian luminous core + soft outer holographic aura + white-hot filament
+    let core = exp(-u_t * u_t * 9.0);
+    let aura = exp(-u_t * u_t * 2.2) * 0.42;
+    let filament = exp(-u_t * u_t * 28.0);
+    let edge_fade = 1.0 - smoothstep(0.82, 1.0, abs(u_raw));
+
+    // Precision world-space altitude tick-marks on above-ecliptic stations, gates & selected targets
+    let tick_step = select(select(10.0, 20.0, elev_abs > 90.0), 50.0, elev_abs > 220.0);
+    let tick_phase = abs(fract(world_h / tick_step + 0.5) - 0.5) * tick_step;
+    let tick_v = 1.0 - smoothstep(fw_h * 0.55, fw_h * 1.65 + 0.22, tick_phase);
+    let tick_u = 1.0 - smoothstep(0.66, 0.94, abs(u_raw));
+    let in_tick_span = step(tick_step * 0.35, world_h) * step(world_h, elev_abs - tick_step * 0.25);
+    let tick_strength = select(
+        0.0,
+        select(0.58, 0.80, is_sel),
+        !is_below && is_major && elev_abs >= 6.0,
+    );
+    let tick = tick_v * tick_u * in_tick_span * tick_strength;
+
+    // Crisp evenly spaced world-space holographic dashes for objects BELOW the ecliptic plane
+    let base_period = max(u.eye.w * 0.036, 1.8);
+    let dash_period = min(base_period, max(elev_abs * 0.42, 0.55));
+    let dash_cell = fract(world_h / dash_period + 0.22);
+    let fw_d = clamp(fw_h / dash_period, 0.015, 0.20);
+    let dash_on = smoothstep(0.14 - fw_d, 0.14 + fw_d, dash_cell)
+                * (1.0 - smoothstep(0.74 - fw_d, 0.74 + fw_d, dash_cell));
+    let dash_mask = select(1.0, dash_on, is_below);
+
+    // Animated upward travelling scan-pulse for the selected target
+    let scan_t = fract(time * 0.72);
+    let scan_d = abs(t - scan_t);
+    let scan_pulse = select(0.0, exp(-scan_d * scan_d * 52.0), is_sel);
+    let scan_shimmer = select(0.0, 0.10 * (0.5 + 0.5 * sin(t * 15.0 - time * 5.0)), is_sel);
+
+    // Subtle luminous base flare where above-ecliptic beams seat into their ecliptic foot anchor
+    let base_flare = select(exp(-t * 14.0) * 0.20, 0.0, is_below);
+
+    let beam_profile = (core * (1.0 + scan_pulse * 0.65)
+        + aura * (1.0 + scan_pulse * 0.85 + scan_shimmer)) * edge_fade;
+    let total_shape = clamp(beam_profile + tick * (1.0 - core * 0.45), 0.0, 1.0);
+    let v_alpha = mix(alpha_bot, alpha_top, pow(t, 0.80)) + base_flare * alpha_bot;
+    let top_soft = smoothstep(1.0, 0.94, t);
+    let alpha = clamp(
+        total_shape * v_alpha * dash_mask * top_soft
+            + scan_pulse * core * edge_fade * dash_mask * 0.28,
+        0.0,
+        0.98,
+    );
+    if (alpha < 0.008) {
+        discard;
+    }
+
+    // Subtle cool violet-cyan undertone on below-ecliptic dashes for 1ms +/- plane recognition
+    let below_cool = vec3<f32>(0.44, 0.56, 0.98);
+    let core_rgb = select(
+        v.col.rgb,
+        mix(v.col.rgb, below_cool, select(0.28, 0.14, is_sel)),
+        is_below,
+    );
+    let aura_rgb = select(
+        v.col.rgb,
+        mix(v.col.rgb, below_cool, select(0.55, 0.30, is_sel)),
+        is_below,
+    );
+    let hot_white = select(vec3<f32>(0.94, 0.98, 1.0), vec3<f32>(1.0, 0.97, 0.85), is_sel);
+    var rgb = mix(aura_rgb, core_rgb, clamp(core * 1.15, 0.0, 1.0));
+    let fil_mix = clamp(
+        filament * select(0.42, 0.66, is_sel) + scan_pulse * core * 0.45,
+        0.0,
+        0.88,
+    );
+    rgb = mix(rgb, hot_white, fil_mix);
+    rgb = mix(rgb, hot_white, tick * 0.45);
+
+    return vec4<f32>(to_output_space(rgb, u.faction_tint.w), alpha);
 }
 "#;
 
@@ -617,12 +779,14 @@ struct InstIn {
     @location(0) inst_pos: vec3<f32>,
     @location(1) inst_radius: f32,
     @location(2) inst_col: vec4<f32>,
+    @location(3) inst_style: f32,
 }
 
 struct VOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) local: vec2<f32>,
     @location(1) col: vec4<f32>,
+    @location(2) style: f32,
 }
 
 fn to_output_space(srgb: vec3<f32>, is_srgb: f32) -> vec3<f32> {
@@ -648,23 +812,92 @@ fn vs(@builtin(vertex_index) vid: u32, inst: InstIn) -> VOut {
         inst.inst_pos.y + 0.02,
         inst.inst_pos.z + q.y * inst.inst_radius,
     );
-    return VOut(u.vp * vec4<f32>(world, 1.0), q, inst.inst_col);
+    return VOut(u.vp * vec4<f32>(world, 1.0), q, inst.inst_col, inst.inst_style);
 }
 
 @fragment
 fn fs(v: VOut) -> @location(0) vec4<f32> {
-    let r = length(v.local);
+    let p = v.local;
+    let ap = abs(p);
+    let r = length(p);
+    let d_l1 = ap.x + ap.y;
+
+    // Screen-space derivatives computed in uniform control flow
+    let fw_r = max(fwidth(r), 0.018);
+    let fw_l1 = max(fwidth(d_l1), 0.022);
+    let fw_x = max(fwidth(ap.x), 0.018);
+    let fw_y = max(fwidth(ap.y), 0.018);
+
     if (r > 1.0) {
         discard;
     }
-    // Crisp glowing center dot + outer ring
-    let dot_a = smoothstep(0.45, 0.15, r);
-    let ring_a = smoothstep(0.98, 0.80, r) * smoothstep(0.55, 0.72, r);
-    let a = clamp(dot_a * 0.9 + ring_a * 0.75, 0.0, 1.0) * v.col.a;
-    if (a < 0.02) {
+
+    var intensity = 0.0;
+    var rgb = v.col.rgb;
+
+    if (v.style < -0.5) {
+        // BELOW ecliptic (-Y): crisp hollow 45-degree tactical diamond + 4-segment dashed ring (no center dot)
+        let is_major = v.style < -1.5;
+        let is_sel = v.style < -2.5;
+        let diam_d = abs(d_l1 - 0.56);
+        let diam_line = 1.0 - smoothstep(0.068, 0.068 + fw_l1 * 1.4, diam_d);
+        let diam_glow = exp(-diam_d * diam_d * 34.0) * 0.30;
+
+        let ang = atan2(p.y, p.x);
+        let seg_mask = smoothstep(0.06, 0.26, -cos(ang * 4.0));
+        let dash_ring_d = abs(r - 0.85);
+        let dash_ring = (1.0 - smoothstep(0.052, 0.052 + fw_r * 1.4, dash_ring_d)) * seg_mask;
+
+        let ring_w = select(0.55, 0.84, is_major);
+        intensity = clamp(diam_line * 0.96 + diam_glow + dash_ring * ring_w, 0.0, 1.0);
+
+        let below_tint = vec3<f32>(0.46, 0.58, 0.98);
+        let base_rgb = mix(v.col.rgb, below_tint, select(0.32, 0.14, is_sel));
+        let hot_col = select(vec3<f32>(0.88, 0.94, 1.0), vec3<f32>(1.0, 0.96, 0.84), is_sel);
+        rgb = mix(base_rgb, hot_col, diam_line * select(0.28, 0.44, is_sel));
+    } else if (v.style >= 0.5) {
+        // ABOVE ecliptic (+Y) Major (Station / Gate / Selected):
+        // luminous outer ring + crisp glowing solid center dot + 4 cardinal micro-crosshair ticks
+        let is_sel = v.style > 1.5;
+        let ring_d = abs(r - 0.64);
+        let outer_ring = 1.0 - smoothstep(0.055, 0.055 + fw_r * 1.4, ring_d);
+        let ring_glow = exp(-ring_d * ring_d * 42.0) * 0.34;
+
+        let center_dot = 1.0 - smoothstep(0.21, 0.21 + fw_r * 1.3, r);
+        let center_hot = exp(-r * r * 34.0);
+
+        let tick_x = (1.0 - smoothstep(0.044, 0.044 + fw_y * 1.3, ap.y))
+            * smoothstep(0.67, 0.73, ap.x)
+            * (1.0 - smoothstep(0.92, 0.98, ap.x));
+        let tick_z = (1.0 - smoothstep(0.044, 0.044 + fw_x * 1.3, ap.x))
+            * smoothstep(0.67, 0.73, ap.y)
+            * (1.0 - smoothstep(0.92, 0.98, ap.y));
+        let ticks = max(tick_x, tick_z);
+
+        intensity = clamp(
+            center_dot * 0.96 + outer_ring * 0.86 + ring_glow + ticks * 0.90,
+            0.0,
+            1.0,
+        );
+        let hot_col = select(vec3<f32>(0.94, 0.98, 1.0), vec3<f32>(1.0, 0.97, 0.84), is_sel);
+        rgb = mix(v.col.rgb, hot_col, clamp(center_hot * 0.58 + ticks * 0.22, 0.0, 0.78));
+    } else {
+        // ABOVE ecliptic (+Y) Minor (Ship / Wreck): clean glowing solid dot + soft thin halo ring
+        let center_dot = 1.0 - smoothstep(0.25, 0.25 + fw_r * 1.4, r);
+        let center_hot = exp(-r * r * 24.0);
+        let ring_d = abs(r - 0.72);
+        let halo_ring = (1.0 - smoothstep(0.048, 0.048 + fw_r * 1.5, ring_d)) * 0.60;
+        let soft_glow = exp(-r * r * 4.6) * 0.24;
+
+        intensity = clamp(center_dot * 0.92 + halo_ring + soft_glow, 0.0, 1.0);
+        rgb = mix(v.col.rgb, vec3<f32>(0.92, 0.97, 1.0), center_hot * 0.42);
+    }
+
+    let a = intensity * v.col.a;
+    if (a < 0.015) {
         discard;
     }
-    return vec4<f32>(to_output_space(v.col.rgb, u.faction_tint.w), a);
+    return vec4<f32>(to_output_space(rgb, u.faction_tint.w), a);
 }
 "#;
 
@@ -797,7 +1030,7 @@ pub struct GpuScene {
     stem_pipeline: wgpu::RenderPipeline,
     foot_pipeline: wgpu::RenderPipeline,
 
-    stem_vb: wgpu::Buffer,
+    stem_ib: wgpu::Buffer,
     foot_ib: wgpu::Buffer,
     halo_ib: wgpu::Buffer,
 
@@ -980,15 +1213,24 @@ impl GpuScene {
             cache: None,
         });
 
-        // 4. Elevation stem lines pipeline
+        // 4. Instanced volumetric elevation ribbon beams pipeline
         let stem_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("3d_stem_wgsl"),
             source: wgpu::ShaderSource::Wgsl(STEM_SHADER.into()),
         });
         let stem_vbl = [wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<StemVertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4],
+            array_stride: std::mem::size_of::<StemInstance>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![
+                0 => Float32x3,
+                1 => Float32,
+                2 => Float32x3,
+                3 => Float32,
+                4 => Float32x4,
+                5 => Float32,
+                6 => Float32,
+                7 => Float32
+            ],
         }];
         let stem_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("3d_stem_pipeline"),
@@ -1010,7 +1252,7 @@ impl GpuScene {
                 compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::LineList,
+                topology: wgpu::PrimitiveTopology::TriangleList,
                 cull_mode: None,
                 ..Default::default()
             },
@@ -1020,7 +1262,7 @@ impl GpuScene {
             cache: None,
         });
 
-        // 4. Instanced ecliptic foot markers pipeline
+        // 5. Instanced ecliptic foot anchors pipeline
         let foot_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("3d_foot_wgsl"),
             source: wgpu::ShaderSource::Wgsl(FOOT_SHADER.into()),
@@ -1028,7 +1270,12 @@ impl GpuScene {
         let foot_vbl = [wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<FootInstance>() as u64,
             step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x4],
+            attributes: &wgpu::vertex_attr_array![
+                0 => Float32x3,
+                1 => Float32,
+                2 => Float32x4,
+                3 => Float32
+            ],
         }];
         let foot_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("3d_foot_pipeline"),
@@ -1059,9 +1306,9 @@ impl GpuScene {
             cache: None,
         });
 
-        let stem_vb = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("3d_stem_vb"),
-            size: (MAX_STEM_VERTS * std::mem::size_of::<StemVertex>()) as u64,
+        let stem_ib = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("3d_stem_ib"),
+            size: (MAX_STEM_INSTANCES * std::mem::size_of::<StemInstance>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1152,7 +1399,7 @@ impl GpuScene {
             halo_pipeline,
             stem_pipeline,
             foot_pipeline,
-            stem_vb,
+            stem_ib,
             foot_ib,
             halo_ib,
             blit_bgl,
@@ -1271,10 +1518,10 @@ impl egui_wgpu::CallbackTrait for SceneCallback {
             );
         }
 
-        let stem_count = self.params.stems.len().min(MAX_STEM_VERTS);
+        let stem_count = self.params.stems.len().min(MAX_STEM_INSTANCES);
         if stem_count > 0 {
             queue.write_buffer(
-                &scene.stem_vb,
+                &scene.stem_ib,
                 0,
                 bytemuck::cast_slice(&self.params.stems[..stem_count]),
             );
@@ -1350,12 +1597,12 @@ impl egui_wgpu::CallbackTrait for SceneCallback {
             pass.draw(0..6, 0..foot_count as u32);
         }
 
-        // 5. Elevation drop-lines (stems)
-        if stem_count >= 2 {
+        // 5. Instanced volumetric elevation beams (stems)
+        if stem_count > 0 {
             pass.set_pipeline(&scene.stem_pipeline);
             pass.set_bind_group(0, Some(&scene.frame_bg), &[]);
-            pass.set_vertex_buffer(0, scene.stem_vb.slice(..));
-            pass.draw(0..stem_count as u32, 0..1);
+            pass.set_vertex_buffer(0, scene.stem_ib.slice(..));
+            pass.draw(0..6, 0..stem_count as u32);
         }
 
         vec![]
@@ -1386,8 +1633,10 @@ mod tests {
     #[test]
     fn frame_uniforms_alignment_is_16_byte_multiple() {
         assert_eq!(std::mem::size_of::<FrameUniforms>() % 16, 0);
-        assert_eq!(std::mem::size_of::<StemVertex>(), 28);
-        assert_eq!(std::mem::size_of::<FootInstance>(), 32);
+        assert_eq!(std::mem::size_of::<StemInstance>(), 64);
+        assert_eq!(std::mem::size_of::<StemInstance>() % 16, 0);
+        assert_eq!(std::mem::size_of::<FootInstance>(), 48);
+        assert_eq!(std::mem::size_of::<FootInstance>() % 16, 0);
         assert_eq!(std::mem::size_of::<HaloInstance>(), 48);
     }
 
@@ -1437,22 +1686,108 @@ mod tests {
         let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut scene = GpuScene::new(&device, wgpu::TextureFormat::Bgra8UnormSrgb);
         scene.ensure_targets(&device, 640, 480);
-        // Upload sample stem + foot data and exercise all 4 offscreen pipelines
+        // Upload valid frame uniforms + sample instanced stems, feet & halos
+        let eye = Vec3::new(0.0, 90.0, -140.0);
+        let view = Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
+        let proj = Mat4::perspective_infinite_reverse_rh(60f32.to_radians(), 640.0 / 480.0, 0.5);
+        let uniforms = FrameUniforms {
+            vp: (proj * view).to_cols_array_2d(),
+            eye: [eye.x, eye.y, eye.z, eye.length()],
+            cam_right: [1.0, 0.0, 0.0, 640.0 / 480.0],
+            cam_up: [0.0, 0.84, 0.54, 30f32.to_radians().tan()],
+            cam_forward: [0.0, -0.54, 0.84, 1.25],
+            sector_center: [0.0, 0.0, 0.0, 120.0],
+            faction_tint: [0.22, 0.74, 0.97, 1.0],
+            flags: [1.0, 1.0, 1.0, 0.0],
+            selected_pos: [0.0, 32.0, 0.0, 6.0],
+            ring_radii: [50.0, 100.0, 150.0, 0.0],
+        };
+        queue.write_buffer(&scene.frame_buf, 0, bytemuck::bytes_of(&uniforms));
+
         let sample_stems = [
-            StemVertex {
-                pos: [0.0, 20.0, 0.0],
-                color: [0.2, 0.7, 1.0, 0.8],
+            // Above-ecliptic station beam with altitude ruler ticks
+            StemInstance {
+                top_pos: [24.0, 26.0, 10.0],
+                width: 0.65,
+                bot_pos: [24.0, 0.0, 10.0],
+                style: 2.0,
+                color: [0.22, 0.74, 0.97, 1.0],
+                alpha_top: 0.80,
+                alpha_bot: 0.36,
+                elevation_km: 26.0,
+                _pad: 0.0,
             },
-            StemVertex {
-                pos: [0.0, 0.0, 0.0],
-                color: [0.2, 0.7, 1.0, 0.2],
+            // Below-ecliptic precision-dashed beam with cool violet-cyan undertone
+            StemInstance {
+                top_pos: [-22.0, -18.0, 8.0],
+                width: 0.50,
+                bot_pos: [-22.0, 0.0, 8.0],
+                style: 1.0,
+                color: [0.95, 0.45, 0.35, 1.0],
+                alpha_top: 0.68,
+                alpha_bot: 0.26,
+                elevation_km: -18.0,
+                _pad: 0.0,
+            },
+            // Selected golden-amber beam with animated upward scan-pulse
+            StemInstance {
+                top_pos: [0.0, 32.0, 0.0],
+                width: 0.95,
+                bot_pos: [0.0, 0.0, 0.0],
+                style: 3.0,
+                color: [0.984, 0.749, 0.141, 1.0],
+                alpha_top: 0.96,
+                alpha_bot: 0.62,
+                elevation_km: 32.0,
+                _pad: 0.0,
+            },
+            // Minor ship delicate hairline beam
+            StemInstance {
+                top_pos: [12.0, 9.0, -14.0],
+                width: 0.35,
+                bot_pos: [12.0, 0.0, -14.0],
+                style: 0.0,
+                color: [0.35, 0.85, 0.62, 1.0],
+                alpha_top: 0.44,
+                alpha_bot: 0.16,
+                elevation_km: 9.0,
+                _pad: 0.0,
             },
         ];
-        let sample_feet = [FootInstance {
-            pos: [0.0, 0.0, 0.0],
-            radius: 2.0,
-            color: [0.2, 0.7, 1.0, 0.8],
-        }];
+        let sample_feet = [
+            // Above major (+Y) with crosshair ticks
+            FootInstance {
+                pos: [24.0, 0.0, 10.0],
+                radius: 2.2,
+                color: [0.22, 0.74, 0.97, 0.85],
+                style: 1.0,
+                _pad: [0.0; 3],
+            },
+            // Below (-Y) hollow 45-degree tactical diamond + segmented ring
+            FootInstance {
+                pos: [-22.0, 0.0, 8.0],
+                radius: 1.9,
+                color: [0.95, 0.45, 0.35, 0.80],
+                style: -2.0,
+                _pad: [0.0; 3],
+            },
+            // Above selected (+Y)
+            FootInstance {
+                pos: [0.0, 0.0, 0.0],
+                radius: 3.0,
+                color: [0.984, 0.749, 0.141, 0.96],
+                style: 2.0,
+                _pad: [0.0; 3],
+            },
+            // Above minor (+Y)
+            FootInstance {
+                pos: [12.0, 0.0, -14.0],
+                radius: 1.3,
+                color: [0.35, 0.85, 0.62, 0.62],
+                style: 0.0,
+                _pad: [0.0; 3],
+            },
+        ];
         let sample_halos = [
             HaloInstance {
                 pos: [25.0, 0.0, 15.0],
@@ -1471,7 +1806,7 @@ mod tests {
                 _pad: [0.0; 2],
             },
         ];
-        queue.write_buffer(&scene.stem_vb, 0, bytemuck::cast_slice(&sample_stems));
+        queue.write_buffer(&scene.stem_ib, 0, bytemuck::cast_slice(&sample_stems));
         queue.write_buffer(&scene.foot_ib, 0, bytemuck::cast_slice(&sample_feet));
         queue.write_buffer(&scene.halo_ib, 0, bytemuck::cast_slice(&sample_halos));
 
@@ -1528,10 +1863,10 @@ mod tests {
             pass.draw(0..6, 0..2);
             pass.set_pipeline(&scene.foot_pipeline);
             pass.set_vertex_buffer(0, scene.foot_ib.slice(..));
-            pass.draw(0..6, 0..1);
+            pass.draw(0..6, 0..sample_feet.len() as u32);
             pass.set_pipeline(&scene.stem_pipeline);
-            pass.set_vertex_buffer(0, scene.stem_vb.slice(..));
-            pass.draw(0..2, 0..1);
+            pass.set_vertex_buffer(0, scene.stem_ib.slice(..));
+            pass.draw(0..6, 0..sample_stems.len() as u32);
         }
         {
             let targets = scene.targets.as_ref().unwrap();
