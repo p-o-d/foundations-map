@@ -3,7 +3,7 @@
 //! Three super-category frames + 14 inner-glyph paint functions + tactical
 //! hover/selection reticles. All drawing goes through `egui::Painter`.
 
-use egui::{Color32, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2};
+use egui::{Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2};
 
 use crate::renderer::atlas::{IconId, SuperCategory};
 use crate::theme;
@@ -75,6 +75,69 @@ pub fn draw_hover_ring(painter: &Painter, center: Pos2, half: f32, color: Color3
     painter.circle_stroke(center, r, Stroke::new(1.3, theme::with_alpha(color, 185)));
 }
 
+/// Soft pulsing violet halo ring drawn behind Anomaly icons in 3D view so
+/// spatial anomalies remain distinct and atmospheric from any viewing angle.
+pub fn draw_anomaly_pulse(painter: &Painter, center: Pos2, half: f32, time: f32, selected: bool) {
+    let base_col = if selected {
+        SELECTION_COLOR
+    } else {
+        Color32::from_rgb(168, 132, 248)
+    };
+    let wave = (time * 0.65).fract();
+    let r_wave = half + 2.5 + wave * 11.0;
+    let alpha_wave = ((1.0 - wave) * 145.0).round() as u8;
+    painter.circle_filled(center, half + 3.0, theme::with_alpha(base_col, 22));
+    painter.circle_stroke(
+        center,
+        r_wave,
+        Stroke::new(1.2, theme::with_alpha(base_col, alpha_wave)),
+    );
+}
+
+/// Clean tiny top-right corner pill showing the number of docked ships on a
+/// station or capital ship in 3D view.
+pub fn draw_docked_badge(
+    painter: &Painter,
+    center: Pos2,
+    half: f32,
+    count: usize,
+    accent: Color32,
+    selected: bool,
+) {
+    if count == 0 {
+        return;
+    }
+    let text = if count > 99 {
+        "99+".to_string()
+    } else {
+        count.to_string()
+    };
+    let font = FontId::monospace(8.5);
+    let fg = if selected {
+        SELECTION_COLOR
+    } else {
+        theme::TEXT_PRIMARY
+    };
+    let border = if selected {
+        SELECTION_COLOR
+    } else {
+        theme::with_alpha(theme::lerp_color(accent, theme::ACCENT, 0.45), 210)
+    };
+    let galley = painter.layout_no_wrap(text, font, fg);
+    let pill_w = (galley.rect.width() + 6.0).max(13.5);
+    let pill_h = 12.0;
+    let anchor = Pos2::new(center.x + half + 1.0, center.y - half - 1.0);
+    let rect = Rect::from_center_size(anchor, Vec2::new(pill_w, pill_h));
+    let cr = CornerRadius::same(6);
+    painter.rect_filled(rect, cr, theme::with_alpha(theme::BG_VOID, 236));
+    painter.rect_stroke(rect, cr, Stroke::new(1.0, border), StrokeKind::Inside);
+    let text_pos = Pos2::new(
+        rect.center().x - galley.rect.width() * 0.5,
+        rect.center().y - galley.rect.height() * 0.5,
+    );
+    painter.galley(text_pos, galley, fg);
+}
+
 /// Draw a compact inline vector icon inside the side inspector panel.
 pub fn draw_mini_icon(
     painter: &Painter,
@@ -84,16 +147,22 @@ pub fn draw_mini_icon(
     color: Color32,
     wreck: bool,
 ) {
-    match icon.super_category() {
+    let glyph_half = match icon.super_category() {
         SuperCategory::Station => {
             draw_station_frame(painter, center, half, 1.2, color);
+            half
         }
         SuperCategory::Static => {
             draw_static_frame(painter, center, half, 1.1, false);
+            half
         }
-        SuperCategory::Ship => {}
-    }
-    draw_glyph(painter, icon, center, half, color, wreck);
+        SuperCategory::Ship => {
+            // Ships have no outer box frame; scale slightly up so small/medium
+            // ship silhouettes stay legible in Inspector lists.
+            half * 1.28
+        }
+    };
+    draw_glyph(painter, icon, center, glyph_half, color, wreck);
 }
 
 /// Paint the inner glyph for `icon` at `center`.
@@ -480,6 +549,7 @@ fn glyph_resource_zone(p: &Painter, c: Pos2, s: f32, accent: Color32) {
 // Drawing helpers
 // -------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn rect_fill(p: &Painter, c: Pos2, s: f32, col: Color32, x: f32, y: f32, w: f32, h: f32) {
     p.rect_filled(
         Rect::from_min_size(Pos2::new(c.x + x * s, c.y + y * s), Vec2::new(w * s, h * s)),
@@ -640,7 +710,9 @@ mod tests {
 
     #[test]
     fn selected_size_larger_than_normal() {
-        assert!(HALF_SELECTED > HALF_NORMAL);
-        assert!(STROKE_SELECTED > STROKE_NORMAL);
+        const {
+            assert!(HALF_SELECTED > HALF_NORMAL);
+            assert!(STROKE_SELECTED > STROKE_NORMAL);
+        }
     }
 }

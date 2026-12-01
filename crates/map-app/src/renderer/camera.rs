@@ -139,6 +139,33 @@ impl OrbitCamera {
         self.goal_target = self.target;
     }
 
+    /// Smoothly pan `goal_target` along the horizontal XZ ecliptic plane using
+    /// keyboard WASD / arrow input (`right_input`, `forward_input` in `[-1, 1]`).
+    /// Scales speed with camera distance and lets `tick(dt)` damp the motion.
+    pub fn pan_keyboard(&mut self, right_input: f32, forward_input: f32, dt: f32, fast: bool) {
+        let len = (right_input * right_input + forward_input * forward_input).sqrt();
+        if len < 1e-4 || dt <= 0.0 {
+            return;
+        }
+        let rx = right_input / len.max(1.0);
+        let fz = forward_input / len.max(1.0);
+
+        let (right, _, forward) = self.basis();
+        let mut horiz_fwd = Vec3::new(forward.x, 0.0, forward.z);
+        if horiz_fwd.length_squared() < 1e-5 {
+            // Near top-down pitch: derive horizontal forward from camera yaw
+            horiz_fwd = Vec3::new(-self.yaw.sin(), 0.0, -self.yaw.cos());
+        } else {
+            horiz_fwd = horiz_fwd.normalize();
+        }
+        let horiz_right = Vec3::new(right.x, 0.0, right.z).normalize_or_zero();
+
+        let speed_mul = if fast { 2.3 } else { 1.0 };
+        let speed = (self.distance * 0.85).max(12.0) * speed_mul;
+        let shift = (horiz_right * rx + horiz_fwd * fz) * (speed * dt.clamp(0.0, 0.1));
+        self.goal_target += shift;
+    }
+
     /// Immediate framing (used on initial sector entry & deterministic tests).
     pub fn fit_all(&mut self, positions: &[Vec3]) {
         if positions.is_empty() {
@@ -417,5 +444,22 @@ mod tests {
         let mut cam = OrbitCamera::default();
         cam.fit_all(&[Vec3::new(120.0, 0.0, 140.0), Vec3::new(100.0, 0.0, 160.0)]);
         assert!((cam.target - Vec3::new(110.0, 0.0, 150.0)).length() < 1e-3);
+    }
+
+    #[test]
+    fn pan_keyboard_moves_smoothly_north_and_east_on_ecliptic() {
+        let mut cam = OrbitCamera::default();
+        let before = cam.target;
+        cam.pan_keyboard(1.0, 1.0, 0.05, false);
+        assert!(cam.is_animating(), "keyboard pan should drive smooth goal");
+        for _ in 0..60 {
+            cam.tick(1.0 / 60.0);
+        }
+        assert!(cam.target.x > before.x, "D/Right pans east (+X)");
+        assert!(cam.target.z > before.z, "W/Up pans north (+Z)");
+        assert!(
+            (cam.target.y - before.y).abs() < 1e-4,
+            "keyboard pan stays on horizontal ecliptic plane"
+        );
     }
 }
