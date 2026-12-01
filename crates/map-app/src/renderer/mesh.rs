@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use bytemuck::{Pod, Zeroable};
 
 #[repr(C)]

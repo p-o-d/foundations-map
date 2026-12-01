@@ -1,43 +1,102 @@
-//! Hand-drawn icon set for the 3D sector view.
+//! Hand-drawn vector icon set for the 3D sector view and inspector panel.
 //!
-//! Three super-category frames + 14 inner-glyph paint functions. All drawing
-//! goes through `egui::Painter` — no font or texture dependency.
+//! Three super-category frames + 14 inner-glyph paint functions + tactical
+//! hover/selection reticles. All drawing goes through `egui::Painter`.
 
 use egui::{Color32, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2};
 
 use crate::renderer::atlas::{IconId, SuperCategory};
+use crate::theme;
 
-pub const HALF_NORMAL: f32 = 11.0; // 22 px total
-pub const HALF_SELECTED: f32 = 15.0; // 30 px total
+pub const HALF_NORMAL: f32 = 10.5;
+pub const HALF_SELECTED: f32 = 14.0;
 pub const STROKE_NORMAL: f32 = 1.6;
 pub const STROKE_SELECTED: f32 = 2.2;
 
-pub const SELECTION_COLOR: Color32 = Color32::from_rgb(255, 217, 25);
-const STATIC_FRAME_COLOR: Color32 = Color32::from_rgb(140, 140, 140);
+pub const SELECTION_COLOR: Color32 = theme::SELECTION;
+const STATIC_FRAME_COLOR: Color32 = Color32::from_rgb(138, 154, 182);
 
-/// Square outline frame for station icons (faction-coloured stroke).
+/// Square rounded frame with dark translucent backdrop for station icons.
 pub fn draw_station_frame(painter: &Painter, center: Pos2, half: f32, stroke: f32, color: Color32) {
     let rect = Rect::from_center_size(center, Vec2::splat(half * 2.0));
-    painter.rect_stroke(rect, 0.0, Stroke::new(stroke, color), StrokeKind::Outside);
+    painter.rect_filled(rect, 2.5, theme::with_alpha(theme::BG_VOID, 200));
+    painter.rect_stroke(rect, 2.5, Stroke::new(stroke, color), StrokeKind::Outside);
 }
 
-/// Square outline frame for static icons (anomaly, resource zone) — always grey.
-pub fn draw_static_frame(painter: &Painter, center: Pos2, half: f32, stroke: f32) {
+/// Square rounded frame with dark translucent backdrop for static icons
+/// (anomaly, resource zone). Highlights with `SELECTION_COLOR` when selected.
+pub fn draw_static_frame(painter: &Painter, center: Pos2, half: f32, stroke: f32, selected: bool) {
     let rect = Rect::from_center_size(center, Vec2::splat(half * 2.0));
-    painter.rect_stroke(
-        rect,
-        0.0,
-        Stroke::new(stroke, STATIC_FRAME_COLOR),
-        StrokeKind::Outside,
-    );
+    let col = if selected {
+        SELECTION_COLOR
+    } else {
+        STATIC_FRAME_COLOR
+    };
+    painter.rect_filled(rect, 2.5, theme::with_alpha(theme::BG_VOID, 195));
+    painter.rect_stroke(rect, 2.5, Stroke::new(stroke, col), StrokeKind::Outside);
 }
 
-/// Paint the inner glyph for `icon` at `center`. `half` is the icon half-size
-/// in screen pixels (HALF_NORMAL or HALF_SELECTED). `frame_color` is the
-/// faction tint (or selection yellow) — used for accent details inside each
-/// glyph and for the ship hull fill. `wreck` switches ship hulls from a solid
-/// fill to a 45° hatched ("zebra") fill, and replaces a station's detail glyph
-/// with a hatched square inside its frame; it has no effect on static icons.
+/// Draw a sleek sci-fi tactical target reticle (4 corner brackets + soft glow)
+/// around a selected 3D icon or gate.
+pub fn draw_selection_reticle(
+    painter: &Painter,
+    center: Pos2,
+    half: f32,
+    color: Color32,
+    pulse: f32,
+) {
+    let pad = half + 5.5 + pulse * 1.5;
+    let arm = (half * 0.45).clamp(4.5, 8.0);
+    // Soft halo behind the icon
+    painter.circle_filled(center, pad + 3.0, theme::with_alpha(color, 26));
+    painter.circle_stroke(
+        center,
+        pad + 2.0,
+        Stroke::new(1.0, theme::with_alpha(color, 70)),
+    );
+
+    let stroke = Stroke::new(2.0, color);
+    let corners = [
+        (Pos2::new(center.x - pad, center.y - pad), 1.0_f32, 1.0_f32),
+        (Pos2::new(center.x + pad, center.y - pad), -1.0, 1.0),
+        (Pos2::new(center.x + pad, center.y + pad), -1.0, -1.0),
+        (Pos2::new(center.x - pad, center.y + pad), 1.0, -1.0),
+    ];
+    for (c, dx, dy) in corners {
+        painter.line_segment([c, Pos2::new(c.x + dx * arm, c.y)], stroke);
+        painter.line_segment([c, Pos2::new(c.x, c.y + dy * arm)], stroke);
+    }
+}
+
+/// Subtle bright outer ring when hovering a 3D target.
+pub fn draw_hover_ring(painter: &Painter, center: Pos2, half: f32, color: Color32) {
+    let r = half + 4.5;
+    painter.circle_filled(center, r, theme::with_alpha(color, 24));
+    painter.circle_stroke(center, r, Stroke::new(1.3, theme::with_alpha(color, 185)));
+}
+
+/// Draw a compact inline vector icon inside the side inspector panel.
+pub fn draw_mini_icon(
+    painter: &Painter,
+    icon: IconId,
+    center: Pos2,
+    half: f32,
+    color: Color32,
+    wreck: bool,
+) {
+    match icon.super_category() {
+        SuperCategory::Station => {
+            draw_station_frame(painter, center, half, 1.2, color);
+        }
+        SuperCategory::Static => {
+            draw_static_frame(painter, center, half, 1.1, false);
+        }
+        SuperCategory::Ship => {}
+    }
+    draw_glyph(painter, icon, center, half, color, wreck);
+}
+
+/// Paint the inner glyph for `icon` at `center`.
 pub fn draw_glyph(
     painter: &Painter,
     icon: IconId,
@@ -70,8 +129,8 @@ pub fn draw_glyph(
         IconId::Small => glyph_small(painter, center, s, frame_color, wreck),
         IconId::Transport => glyph_transport(painter, center, s, frame_color, wreck),
 
-        IconId::Anomaly => glyph_anomaly(painter, center, s),
-        IconId::ResourceZone => glyph_resource_zone(painter, center, s),
+        IconId::Anomaly => glyph_anomaly(painter, center, s, frame_color),
+        IconId::ResourceZone => glyph_resource_zone(painter, center, s, frame_color),
     }
 }
 
@@ -263,7 +322,7 @@ fn glyph_defense(p: &Painter, c: Pos2, s: f32, white: Color32, accent: Color32) 
 }
 
 // -------------------------------------------------------------------------
-// Ship glyphs — concave hulls in faction colour, no frame.
+// Ship glyphs — concave hulls in faction colour with subtle crisp rim.
 // -------------------------------------------------------------------------
 
 fn glyph_capital(p: &Painter, c: Pos2, s: f32, col: Color32, wreck: bool) {
@@ -356,11 +415,16 @@ fn glyph_transport(p: &Painter, c: Pos2, s: f32, col: Color32, wreck: bool) {
 }
 
 // -------------------------------------------------------------------------
-// Static glyphs — fixed grey + white, no faction tint.
+// Static glyphs — slate/white, highlighted when selected.
 // -------------------------------------------------------------------------
 
-fn glyph_anomaly(p: &Painter, c: Pos2, s: f32) {
-    p.circle_stroke(c, 4.7 * s, Stroke::new(2.0 * s, STATIC_FRAME_COLOR));
+fn glyph_anomaly(p: &Painter, c: Pos2, s: f32, accent: Color32) {
+    let ring_col = if accent == SELECTION_COLOR {
+        SELECTION_COLOR
+    } else {
+        Color32::from_rgb(168, 132, 248) // soft violet anomaly ring
+    };
+    p.circle_stroke(c, 4.7 * s, Stroke::new(1.8 * s, ring_col));
     path_filled(
         p,
         c,
@@ -377,12 +441,17 @@ fn glyph_anomaly(p: &Painter, c: Pos2, s: f32) {
     );
 }
 
-fn glyph_resource_zone(p: &Painter, c: Pos2, s: f32) {
+fn glyph_resource_zone(p: &Painter, c: Pos2, s: f32, accent: Color32) {
+    let rock_col = if accent == SELECTION_COLOR {
+        SELECTION_COLOR
+    } else {
+        STATIC_FRAME_COLOR
+    };
     path_filled(
         p,
         c,
         s,
-        STATIC_FRAME_COLOR,
+        rock_col,
         &[
             (-5.7, -2.9),
             (-3.1, -5.8),
@@ -402,7 +471,7 @@ fn glyph_resource_zone(p: &Painter, c: Pos2, s: f32) {
         p,
         c,
         s,
-        STATIC_FRAME_COLOR,
+        rock_col,
         &[(-1.9, 1.4), (1.5, 0.8), (4.8, 3.4), (2.7, 5.8), (-1.1, 5.4)],
     );
 }
@@ -419,12 +488,6 @@ fn rect_fill(p: &Painter, c: Pos2, s: f32, col: Color32, x: f32, y: f32, w: f32,
     );
 }
 
-/// Clip a family of 45° lines (slope +1) to a closed polygon, returning the
-/// in-polygon segments. Lines belong to the family `x - y = k`; consecutive `k`
-/// values are `spacing` pixels apart (perpendicular distance). For each line we
-/// collect its intersections with every polygon edge, sort them along the line
-/// direction `(1,1)`, and pair them up (even-odd rule) into interior segments —
-/// works for concave hulls too.
 fn hatch_segments(points: &[Pos2], spacing: f32) -> Vec<[Pos2; 2]> {
     let mut out = Vec::new();
     if points.len() < 3 || spacing <= 0.0 {
@@ -433,22 +496,19 @@ fn hatch_segments(points: &[Pos2], spacing: f32) -> Vec<[Pos2; 2]> {
     let ks: Vec<f32> = points.iter().map(|p| p.x - p.y).collect();
     let kmin = ks.iter().cloned().fold(f32::INFINITY, f32::min);
     let kmax = ks.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    // Perpendicular spacing `spacing` ⇒ step in k of spacing * √2.
     let dk = spacing * std::f32::consts::SQRT_2;
     let mut k = kmin + dk;
     while k < kmax {
-        // Find intersections of line {x - y = k} with each edge.
         let mut hits: Vec<(f32, Pos2)> = Vec::new();
         for i in 0..points.len() {
             let a = points[i];
             let b = points[(i + 1) % points.len()];
             let fa = (a.x - a.y) - k;
             let fb = (b.x - b.y) - k;
-            // Edge crosses the line when fa and fb straddle zero.
             if (fa <= 0.0 && fb > 0.0) || (fa > 0.0 && fb <= 0.0) {
                 let u = fa / (fa - fb);
                 let p = Pos2::new(a.x + u * (b.x - a.x), a.y + u * (b.y - a.y));
-                hits.push((p.x + p.y, p)); // sort key = position along (1,1)
+                hits.push((p.x + p.y, p));
             }
         }
         hits.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -462,8 +522,6 @@ fn hatch_segments(points: &[Pos2], spacing: f32) -> Vec<[Pos2; 2]> {
     out
 }
 
-/// Closed concave polygon outline + 45° hatch ("zebra") fill — used for wreck
-/// ships so a dead hull reads differently from a live one at a glance.
 fn path_hatched(p: &Painter, c: Pos2, s: f32, col: Color32, pts: &[(f32, f32)]) {
     let points = pts
         .iter()
@@ -473,7 +531,6 @@ fn path_hatched(p: &Painter, c: Pos2, s: f32, col: Color32, pts: &[(f32, f32)]) 
     for seg in hatch_segments(&points, 2.4 * s) {
         p.line_segment(seg, stroke);
     }
-    // Hull outline so the silhouette stays legible over the stripes.
     p.add(egui::Shape::Path(egui::epaint::PathShape {
         points,
         closed: true,
@@ -482,9 +539,6 @@ fn path_hatched(p: &Painter, c: Pos2, s: f32, col: Color32, pts: &[(f32, f32)]) 
     }));
 }
 
-/// 45° hatch ("zebra") fill of the axis-aligned square of half-size `half`
-/// centred at `c` — the wreck marker for stations (drawn inside the frame
-/// already painted by the caller, so no extra outline here).
 fn hatched_square(p: &Painter, c: Pos2, half: f32, col: Color32) {
     let pts = [
         Pos2::new(c.x - half, c.y - half),
@@ -498,16 +552,27 @@ fn hatched_square(p: &Painter, c: Pos2, half: f32, col: Color32) {
     }
 }
 
-/// Fill a ship hull: solid faction colour when alive, hatched when a wreck.
 fn ship_hull(p: &Painter, c: Pos2, s: f32, col: Color32, wreck: bool, pts: &[(f32, f32)]) {
     if wreck {
         path_hatched(p, c, s, col, pts);
     } else {
-        path_filled(p, c, s, col, pts);
+        // Dark crisp rim under solid ship silhouette so overlapping ships read cleanly
+        let points = pts
+            .iter()
+            .map(|(x, y)| Pos2::new(c.x + x * s, c.y + y * s))
+            .collect::<Vec<_>>();
+        p.add(egui::Shape::Path(egui::epaint::PathShape {
+            points,
+            closed: true,
+            fill: col,
+            stroke: egui::epaint::PathStroke::new(
+                (0.75 * s).clamp(0.7, 1.3),
+                theme::with_alpha(theme::BG_VOID, 210),
+            ),
+        }));
     }
 }
 
-/// Closed concave polygon fill. Design-grid coords; `s` scales to screen px.
 fn path_filled(p: &Painter, c: Pos2, s: f32, col: Color32, pts: &[(f32, f32)]) {
     let points = pts
         .iter()
@@ -527,8 +592,6 @@ mod tests {
 
     #[test]
     fn hatch_segments_stay_inside_polygon_and_are_nonempty() {
-        // A 10x10 axis-aligned square. 45° hatch lines must produce segments
-        // whose endpoints all lie within the square (with a tiny epsilon).
         let sq = [
             Pos2::new(0.0, 0.0),
             Pos2::new(10.0, 0.0),
@@ -551,8 +614,6 @@ mod tests {
 
     #[test]
     fn hatched_square_segments_cover_frame_interior() {
-        // The station wreck marker hatches the frame square (half-size 11).
-        // Segments must be non-empty and lie within the square.
         let half = 11.0;
         let pts = [
             Pos2::new(-half, -half),

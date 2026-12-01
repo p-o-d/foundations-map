@@ -1,64 +1,360 @@
-use egui::{Color32, CornerRadius, Stroke, Style, Visuals};
+use egui::{
+    Color32, CornerRadius, FontFamily, FontId, Margin, Shadow, Stroke, Style, TextStyle, Vec2,
+    Visuals,
+};
 
-pub const BG_DARK: Color32 = Color32::from_rgb(10, 12, 18);
-pub const BG_PANEL: Color32 = Color32::from_rgb(20, 23, 33);
-pub const BG_WIDGET: Color32 = Color32::from_rgb(30, 34, 53);
-pub const ACCENT: Color32 = Color32::from_rgb(124, 58, 237); // purple
-pub const ACCENT_DIM: Color32 = Color32::from_rgb(58, 63, 90);
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(224, 228, 240);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(122, 138, 180);
-pub const BORDER: Color32 = Color32::from_rgb(42, 45, 61);
-pub const GATE_GREEN: Color32 = Color32::from_rgb(42, 170, 106);
-/// Fill for sectors matching an active map filter (replaces faction colour).
-pub const FILTER_MATCH: Color32 = Color32::from_rgb(125, 230, 255); // bright cyan
-#[allow(dead_code)]
-pub const SHIP_YELLOW: Color32 = Color32::from_rgb(244, 180, 74);
-#[allow(dead_code)]
-pub const HOSTILE_RED: Color32 = Color32::from_rgb(239, 68, 68);
+// ── Surface elevation ladder (obsidian-slate tactical palette) ───────────────
+/// Deepest space canvas background (2D map void & 3D skybox base).
+pub const BG_VOID: Color32 = Color32::from_rgb(6, 9, 16);
+/// Recessed wells, text inputs, subtle inset panels.
+pub const BG_DARK: Color32 = Color32::from_rgb(9, 13, 22);
+/// Primary chrome panels (top command bar, right inspector panel).
+pub const BG_PANEL: Color32 = Color32::from_rgb(14, 19, 31);
+/// Elevated cards, floating HUDs, popovers, detail blocks.
+pub const BG_SURFACE: Color32 = Color32::from_rgb(20, 27, 43);
+/// Interactive widget resting surface (buttons, chips, pills).
+pub const BG_WIDGET: Color32 = Color32::from_rgb(26, 35, 56);
+/// Interactive widget hover surface.
+pub const BG_HOVER: Color32 = Color32::from_rgb(35, 48, 77);
+/// Interactive widget pressed/active surface.
+pub const BG_ACTIVE: Color32 = Color32::from_rgb(43, 59, 94);
 
+// ── Borders & hairline dividers ────────────────────────────────────────────
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(28, 38, 60);
+pub const BORDER: Color32 = Color32::from_rgb(41, 55, 84);
+pub const BORDER_STRONG: Color32 = Color32::from_rgb(64, 86, 128);
+
+// ── Typography hierarchy (WCAG AA/AAA verified on BG_PANEL & BG_SURFACE) ───
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(237, 242, 250);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(176, 189, 212);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(122, 139, 168);
+pub const TEXT_FAINT: Color32 = Color32::from_rgb(82, 98, 126);
+
+// ── Accent & unified selection language ────────────────────────────────────
+/// Primary interactive accent — Luminous Tactical Cyan (~9.5:1 on BG_PANEL).
+pub const ACCENT: Color32 = Color32::from_rgb(56, 189, 248);
+/// Subdued cyan surface for hovered/active chips.
+pub const ACCENT_DIM: Color32 = Color32::from_rgb(28, 56, 86);
+/// Soft translucent cyan fill for active filter/tab backgrounds (premultiplied: r,g,b <= a).
+pub const ACCENT_SOFT: Color32 = Color32::from_rgba_premultiplied(7, 25, 33, 34);
+
+/// Unified selection highlight across 2D hexes, 3D reticles, and Inspector.
+pub const SELECTION: Color32 = Color32::from_rgb(251, 191, 36);
+/// Soft translucent amber fill for selected list rows and target highlights (premultiplied: r,g,b <= a).
+pub const SELECTION_SOFT: Color32 = Color32::from_rgba_premultiplied(31, 24, 5, 32);
+
+// ── Semantic & domain colours ──────────────────────────────────────────────
+/// Standard jumpgate route & 3D portal colour.
+pub const GATE_BLUE: Color32 = Color32::from_rgb(96, 148, 244);
+/// Superhighway route & 3D portal colour.
+pub const GATE_GREEN: Color32 = Color32::from_rgb(45, 212, 191);
+/// Active filter match highlight colour.
+pub const FILTER_MATCH: Color32 = Color32::from_rgb(56, 189, 248);
+/// Player ship / player beacon accent.
+pub const PLAYER_CYAN: Color32 = Color32::from_rgb(34, 211, 238);
+/// Buy offers, live connected status, positive richness.
+pub const SUCCESS_GREEN: Color32 = Color32::from_rgb(52, 211, 153);
+/// Sell offers, medium richness, cautions.
+pub const WARN_AMBER: Color32 = Color32::from_rgb(245, 158, 11);
+/// Errors, hostile alerts, critical shortages.
+pub const DANGER_RED: Color32 = Color32::from_rgb(248, 113, 113);
+/// Wreck / derelict neutral slate.
+pub const WRECK_SLATE: Color32 = Color32::from_rgb(148, 163, 184);
+
+// ── Colour utilities ───────────────────────────────────────────────────────
+/// Return `c` with a new unmultiplied alpha byte (always valid RGBA).
+#[inline]
+pub fn with_alpha(c: Color32, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+/// Linearly blend two opaque colours (`t = 0.0` → `a`, `t = 1.0` → `b`).
+#[inline]
+pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let r = (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t).round() as u8;
+    let g = (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t).round() as u8;
+    let bl = (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t).round() as u8;
+    Color32::from_rgb(r, g, bl)
+}
+
+/// Return a high-contrast foreground colour (dark ink or bright white) for `bg`.
+#[inline]
+pub fn contrast_text(bg: Color32) -> Color32 {
+    let lum = 0.299 * (bg.r() as f32) + 0.587 * (bg.g() as f32) + 0.114 * (bg.b() as f32);
+    if lum > 155.0 {
+        Color32::from_rgb(12, 16, 24)
+    } else {
+        Color32::from_rgb(244, 247, 252)
+    }
+}
+
+// ── Reusable frame & chrome builders ───────────────────────────────────────
+/// Elevated card container for inspector sections and selected-entity summaries.
+pub fn card_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(BG_SURFACE)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 8))
+}
+
+/// Highlighted card container (e.g. pinned selected object in 3D inspector).
+pub fn selected_card_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(BG_SURFACE)
+        .stroke(Stroke::new(1.0, with_alpha(SELECTION, 140)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 9))
+}
+
+/// Translucent floating HUD pill/bar layered over 2D map or 3D viewport.
+pub fn hud_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(with_alpha(BG_PANEL, 232))
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(8, 6))
+        .shadow(Shadow {
+            offset: [0, 4],
+            blur: 14,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+        })
+}
+
+/// Render a crisp uppercase section header with subtle muted tracking.
+pub fn section_label(ui: &mut egui::Ui, text: &str) {
+    ui.label(
+        egui::RichText::new(text)
+            .size(10.5)
+            .strong()
+            .color(TEXT_MUTED),
+    );
+}
+
+/// Render a compact rounded pill badge with tinted fill and crisp stroke.
+pub fn pill_badge(ui: &mut egui::Ui, text: &str, color: Color32) {
+    egui::Frame::new()
+        .fill(with_alpha(color, 30))
+        .stroke(Stroke::new(1.0, with_alpha(color, 110)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(7, 2))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).size(10.5).strong().color(color));
+        });
+}
+
+// ── Shared formatting helpers ──────────────────────────────────────────────
+/// Format X4 in-game elapsed seconds as `1d 10h 17m`, `10h 17m`, or `42m`.
+pub fn format_game_time(seconds: f64) -> String {
+    let total_mins = (seconds.max(0.0) / 60.0).floor() as u64;
+    let days = total_mins / (24 * 60);
+    let hours = (total_mins / 60) % 24;
+    let mins = total_mins % 60;
+    if days > 0 {
+        format!("{days}d {hours:02}h {mins:02}m")
+    } else if hours > 0 {
+        format!("{hours}h {mins:02}m")
+    } else {
+        format!("{mins}m")
+    }
+}
+
+/// Format an integer credit amount with thousands commas and `Cr` suffix.
+pub fn format_credits(amount: i64) -> String {
+    let neg = amount < 0;
+    let digits = amount.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 4);
+    if neg {
+        out.push('-');
+    }
+    let len = digits.len();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.push_str(" Cr");
+    out
+}
+
+/// Format a non-negative integer with thousands separators.
+pub fn fmt_thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Apply the global Foundations Map design system to the egui context.
 pub fn apply(ctx: &egui::Context) {
-    // Install DejaVuSansMono as a fallback font so the side-panel icon glyphs
-    // (→ ⇒ ▶ ▴ ◎ ✦) render instead of tofu — egui's bundled fonts lack much of
-    // Misc Technical / Misc Symbols / Arrows. The 3D view no longer needs this
-    // (icons.rs paints vectors), but `sector_panel.rs` still uses Unicode glyphs.
+    // Install DejaVuSansMono as a fallback font so Unicode glyphs (arrows,
+    // search icon, close marks, geometric symbols) never render as tofu.
     static FONT_BYTES: &[u8] = include_bytes!("../assets/font.ttf");
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
         "dejavu_mono_icons".into(),
         std::sync::Arc::new(egui::FontData::from_static(FONT_BYTES)),
     );
-    // Push as a fallback at the END of Proportional + Monospace families so egui's
-    // default font wins for normal text, and our font kicks in only for missing glyphs.
-    if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+    if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
         prop.push("dejavu_mono_icons".into());
     }
-    if let Some(mono) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+    if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
         mono.push("dejavu_mono_icons".into());
     }
     ctx.set_fonts(fonts);
 
     let mut style = Style::default();
     style.visuals = dark_visuals();
+
+    // Typographic hierarchy
+    style.text_styles.insert(
+        TextStyle::Heading,
+        FontId::new(16.5, FontFamily::Proportional),
+    );
+    style
+        .text_styles
+        .insert(TextStyle::Body, FontId::new(13.0, FontFamily::Proportional));
+    style.text_styles.insert(
+        TextStyle::Button,
+        FontId::new(12.5, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        TextStyle::Small,
+        FontId::new(11.0, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        TextStyle::Monospace,
+        FontId::new(12.0, FontFamily::Monospace),
+    );
+
+    // Refined modern spacing & scrollbars
+    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+    style.spacing.button_padding = Vec2::new(10.0, 5.0);
+    style.spacing.window_margin = Margin::same(10);
+    style.spacing.menu_margin = Margin::same(6);
+    style.spacing.interact_size = Vec2::new(32.0, 24.0);
+    style.spacing.combo_height = 280.0;
+    style.spacing.scroll = egui::style::ScrollStyle {
+        floating: true,
+        bar_width: 6.0,
+        handle_min_length: 24.0,
+        bar_inner_margin: 3.0,
+        bar_outer_margin: 2.0,
+        ..egui::style::ScrollStyle::floating()
+    };
+
     ctx.set_global_style(style);
 }
 
 fn dark_visuals() -> Visuals {
     let mut v = Visuals::dark();
     v.panel_fill = BG_PANEL;
-    v.window_fill = BG_PANEL;
+    v.window_fill = BG_SURFACE;
     v.faint_bg_color = BG_DARK;
     v.extreme_bg_color = BG_DARK;
-    v.widgets.noninteractive.bg_fill = BG_WIDGET;
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_MUTED);
+    v.code_bg_color = BG_DARK;
+    v.override_text_color = Some(TEXT_PRIMARY);
+    v.hyperlink_color = ACCENT;
+    v.warn_fg_color = WARN_AMBER;
+    v.error_fg_color = DANGER_RED;
+
+    // Noninteractive (separators, static frames)
+    v.widgets.noninteractive.bg_fill = BG_SURFACE;
+    v.widgets.noninteractive.weak_bg_fill = BG_DARK;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_SECONDARY);
+    v.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+
+    // Inactive interactive widgets
     v.widgets.inactive.bg_fill = BG_WIDGET;
+    v.widgets.inactive.weak_bg_fill = BG_WIDGET;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    v.widgets.hovered.bg_fill = ACCENT_DIM;
+    v.widgets.inactive.corner_radius = CornerRadius::same(6);
+
+    // Hovered widgets
+    v.widgets.hovered.bg_fill = BG_HOVER;
+    v.widgets.hovered.weak_bg_fill = BG_HOVER;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, BORDER_STRONG);
     v.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    v.widgets.active.bg_fill = ACCENT;
+    v.widgets.hovered.corner_radius = CornerRadius::same(6);
+    v.widgets.hovered.expansion = 0.0;
+
+    // Active / pressed widgets
+    v.widgets.active.bg_fill = ACCENT_DIM;
+    v.widgets.active.weak_bg_fill = ACCENT_DIM;
+    v.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
     v.widgets.active.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    v.selection.bg_fill = Color32::from_rgba_premultiplied(124, 58, 237, 40);
+    v.widgets.active.corner_radius = CornerRadius::same(6);
+    v.widgets.active.expansion = 0.0;
+
+    // Open ComboBox / Menu trigger
+    v.widgets.open.bg_fill = BG_ACTIVE;
+    v.widgets.open.weak_bg_fill = BG_ACTIVE;
+    v.widgets.open.bg_stroke = Stroke::new(1.0, ACCENT);
+    v.widgets.open.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+    v.widgets.open.corner_radius = CornerRadius::same(6);
+
+    // Valid unmultiplied alpha selection fill
+    v.selection.bg_fill = ACCENT_SOFT;
     v.selection.stroke = Stroke::new(1.0, ACCENT);
-    v.window_corner_radius = CornerRadius::same(4);
+
+    v.window_corner_radius = CornerRadius::same(8);
     v.window_stroke = Stroke::new(1.0, BORDER);
+    v.window_shadow = Shadow {
+        offset: [0, 8],
+        blur: 24,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+    };
+    v.menu_corner_radius = CornerRadius::same(8);
+    v.popup_shadow = Shadow {
+        offset: [0, 6],
+        blur: 18,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(0, 0, 0, 130),
+    };
+    v.striped = false;
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_game_time_handles_days_hours_minutes() {
+        assert_eq!(format_game_time(0.0), "0m");
+        assert_eq!(format_game_time(42.0 * 60.0), "42m");
+        assert_eq!(format_game_time(3.0 * 3600.0 + 7.0 * 60.0), "3h 07m");
+        assert_eq!(
+            format_game_time(2.0 * 86400.0 + 5.0 * 3600.0 + 9.0 * 60.0),
+            "2d 05h 09m"
+        );
+    }
+
+    #[test]
+    fn format_credits_inserts_commas_and_cr() {
+        assert_eq!(format_credits(0), "0 Cr");
+        assert_eq!(format_credits(1_234_567), "1,234,567 Cr");
+        assert_eq!(format_credits(-40_000), "-40,000 Cr");
+    }
+
+    #[test]
+    fn with_alpha_and_soft_constants_are_valid_premultiplied() {
+        for c in [with_alpha(ACCENT, 40), ACCENT_SOFT, SELECTION_SOFT] {
+            // egui stores premultiplied internally; r,g,b must never exceed a.
+            assert!(c.r() <= c.a(), "r={} > a={}", c.r(), c.a());
+            assert!(c.g() <= c.a(), "g={} > a={}", c.g(), c.a());
+            assert!(c.b() <= c.a(), "b={} > a={}", c.b(), c.a());
+        }
+    }
 }

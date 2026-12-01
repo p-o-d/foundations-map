@@ -1,5 +1,12 @@
 use glam::{Mat4, Vec3};
 
+const MIN_DISTANCE: f32 = 2.0;
+const MAX_DISTANCE: f32 = 1_500_000.0;
+const MAX_PITCH_RAD: f32 = 85.0_f32 * std::f32::consts::PI / 180.0;
+const DEFAULT_YAW: f32 = std::f32::consts::PI;
+const DEFAULT_PITCH: f32 = 1.15; // ~66° tactical isometric elevation
+const TOP_DOWN_PITCH: f32 = 1.46; // ~83.6° near top-down
+
 /// Bounding-box centre of a set of points — the "sector content centre" that
 /// `fit_all` frames and that gate arrows point toward. Empty slice → origin.
 pub fn content_center(positions: &[Vec3]) -> Vec3 {
@@ -14,11 +21,43 @@ pub fn content_center(positions: &[Vec3]) -> Vec3 {
     (lo + hi) * 0.5
 }
 
+/// Compute `(content_center, bounding_radius)` for a slice of 3D points.
+/// Empty slice returns `(Vec3::ZERO, 100.0)`.
+pub fn content_bounds(positions: &[Vec3]) -> (Vec3, f32) {
+    if positions.is_empty() {
+        return (Vec3::ZERO, 100.0);
+    }
+    let center = content_center(positions);
+    let radius = positions
+        .iter()
+        .map(|p| (*p - center).length())
+        .fold(0.0f32, f32::max);
+    (center, radius.max(25.0))
+}
+
+/// Shortest signed angular delta from `from` to `to` in `[-π, π]`.
+fn shortest_angle_delta(from: f32, to: f32) -> f32 {
+    let two_pi = std::f32::consts::TAU;
+    let mut d = (to - from) % two_pi;
+    if d > std::f32::consts::PI {
+        d -= two_pi;
+    } else if d < -std::f32::consts::PI {
+        d += two_pi;
+    }
+    d
+}
+
 pub struct OrbitCamera {
     pub target: Vec3,
     pub distance: f32,
     pub yaw: f32,
     pub pitch: f32,
+
+    // Smooth animation goals — `tick(dt)` eases live values toward these.
+    goal_target: Vec3,
+    goal_distance: f32,
+    goal_yaw: f32,
+    goal_pitch: f32,
 }
 
 impl Default for OrbitCamera {
@@ -29,11 +68,12 @@ impl Default for OrbitCamera {
             // Default yaw = π puts the eye on the -Z (south) side looking north.
             // With the left-handed view/proj below this yields east→right,
             // north(+Z)→up — matching the 2D map + in-game orientation.
-            yaw: std::f32::consts::PI,
-            // Near top-down (80°) to mirror the in-game sector map: the flat
-            // Y≈0 object plane is viewed almost perpendicular, so the N–S spread
-            // is not foreshortened into a thin band. Clamp ceiling is 85°.
-            pitch: 1.4,
+            yaw: DEFAULT_YAW,
+            pitch: DEFAULT_PITCH,
+            goal_target: Vec3::ZERO,
+            goal_distance: 100.0,
+            goal_yaw: DEFAULT_YAW,
+            goal_pitch: DEFAULT_PITCH,
         }
     }
 }
@@ -45,6 +85,15 @@ impl OrbitCamera {
         self.target + self.distance * Vec3::new(cp * sy, sp, cp * cy)
     }
 
+    /// Orthonormal camera basis `(right, up, forward)` in X4 left-handed world space.
+    pub fn basis(&self) -> (Vec3, Vec3, Vec3) {
+        let forward = (self.target - self.eye()).normalize_or_zero();
+        // Left-handed: right = up × forward (so with forward = +Z, up = +Y → right = +X East)
+        let right = Vec3::Y.cross(forward).normalize_or_zero();
+        let up = forward.cross(right).normalize_or_zero();
+        (right, up, forward)
+    }
+
     pub fn view_matrix(&self) -> Mat4 {
         // Left-handed to match X4's left-handed engine coords. Using *_rh here
         // mirror-flips the scene (parity flip) relative to the game.
@@ -52,50 +101,160 @@ impl OrbitCamera {
     }
 
     pub fn proj_matrix(&self, aspect: f32) -> Mat4 {
-        Mat4::perspective_lh(60f32.to_radians(), aspect, 0.1, 2_000_000.0)
+        let near = (self.distance * 0.0005).clamp(0.1, 20.0);
+        Mat4::perspective_lh(60f32.to_radians(), aspect.max(0.01), near, 2_000_000.0)
+    }
+
+    /// Infinite Reversed-Z left-handed projection for rock-solid GPU depth
+    /// precision across sector scales (1 km to 1,500,000 km). Produces identical
+    /// `(ndc_x, ndc_y)` screen coordinates to `proj_matrix`.
+    pub fn proj_matrix_reversed_z(&self, aspect: f32) -> Mat4 {
+        let near = (self.distance * 0.0005).clamp(0.1, 20.0);
+        Mat4::perspective_infinite_reverse_lh(60f32.to_radians(), aspect.max(0.01), near)
     }
 
     pub fn rotate(&mut self, dyaw: f32, dpitch: f32) {
         self.yaw += dyaw;
-        self.pitch = (self.pitch + dpitch).clamp(-85f32.to_radians(), 85f32.to_radians());
+        self.pitch = (self.pitch + dpitch).clamp(-MAX_PITCH_RAD, MAX_PITCH_RAD);
+        self.goal_yaw = self.yaw;
+        self.goal_pitch = self.pitch;
     }
 
+    /// Exponential scroll zoom — positive `delta` zooms in, negative zooms out.
     pub fn zoom(&mut self, delta: f32) {
-        self.distance = (self.distance * (1.0 - delta * 0.1)).clamp(1.0, 5_000_000.0);
+        let factor = (-delta * 0.12).exp();
+        self.distance = (self.distance * factor).clamp(MIN_DISTANCE, MAX_DISTANCE);
+        self.goal_distance = self.distance;
     }
 
-    /// Frame the whole sector — orbit the *content* centre (bounding-box centre
-    /// of the given objects) at a distance large enough to see them all. X4's
-    /// sector map frames the gate/zone layout, which is generally offset from the
-    /// sector macro origin (0,0,0); centring on the origin instead makes the
-    /// whole sector look shifted. Use this when no specific selection drives the
-    /// camera.
+    /// Pan `target` on the camera-parallel plane by screen-space pixel delta.
+    pub fn pan_screen(&mut self, dx_px: f32, dy_px: f32, viewport_height: f32) {
+        let vh = viewport_height.max(1.0);
+        let world_per_px = self.distance * 2.0 * 30f32.to_radians().tan() / vh;
+        let (right, up, _) = self.basis();
+        // Dragging right moves world right → camera target shifts left (-right).
+        // Dragging down (+dy_px) moves world down → camera target shifts up (+up).
+        let shift = (-right * dx_px + up * dy_px) * world_per_px;
+        self.target += shift;
+        self.goal_target = self.target;
+    }
+
+    /// Immediate framing (used on initial sector entry & deterministic tests).
     pub fn fit_all(&mut self, positions: &[Vec3]) {
         if positions.is_empty() {
             self.target = Vec3::ZERO;
             self.distance = 100.0;
-            self.yaw = std::f32::consts::PI;
-            self.pitch = 1.4;
+            self.yaw = DEFAULT_YAW;
+            self.pitch = DEFAULT_PITCH;
+            self.sync_goals();
             return;
         }
-        let center = content_center(positions);
-        // Radius = farthest object from the content centre.
-        let radius = positions
-            .iter()
-            .map(|p| (*p - center).length())
-            .fold(0.0f32, f32::max);
+        let (center, radius) = content_bounds(positions);
         self.target = center;
-        self.distance = ((radius + 1.0) / 30f32.to_radians().tan()).max(10.0);
-        self.yaw = std::f32::consts::PI;
-        // Match Default: near top-down so the sector plane fills the frame.
-        self.pitch = 1.4;
+        self.distance =
+            ((radius + 1.0) / 30f32.to_radians().tan() * 1.08).clamp(15.0, MAX_DISTANCE * 0.5);
+        self.yaw = DEFAULT_YAW;
+        self.pitch = DEFAULT_PITCH;
+        self.sync_goals();
     }
 
-    /// Orbit around a single point (selected object/entity). Keeps yaw/pitch
-    /// so the camera glides in rather than snapping orientation.
+    /// Smoothly glide the camera to frame all given positions.
+    /// When `reset_angles` is false, preserves the user's current orbit angle.
+    pub fn animate_fit_all(&mut self, positions: &[Vec3], reset_angles: bool) {
+        if positions.is_empty() {
+            self.goal_target = Vec3::ZERO;
+            self.goal_distance = 100.0;
+        } else {
+            let (center, radius) = content_bounds(positions);
+            self.goal_target = center;
+            self.goal_distance =
+                ((radius + 1.0) / 30f32.to_radians().tan() * 1.08).clamp(15.0, MAX_DISTANCE * 0.5);
+        }
+        if reset_angles {
+            self.goal_yaw = DEFAULT_YAW;
+            self.goal_pitch = DEFAULT_PITCH;
+        }
+    }
+
+    /// Immediate focus around a single point.
     pub fn focus_on(&mut self, point: Vec3) {
         self.target = point;
-        self.distance = 30.0;
+        self.distance = 35.0;
+        self.sync_goals();
+    }
+
+    /// Smoothly glide to focus on `point`, choosing a comfortable inspection
+    /// distance without jolting violently if already zoomed in close.
+    pub fn animate_focus_on(&mut self, point: Vec3) {
+        self.goal_target = point;
+        self.goal_distance = self.distance.clamp(22.0, 65.0);
+    }
+
+    /// Smoothly animate to a cardinal or tactical preset angle.
+    pub fn animate_to_preset(&mut self, yaw: f32, pitch: f32) {
+        self.goal_yaw = yaw;
+        self.goal_pitch = pitch.clamp(-MAX_PITCH_RAD, MAX_PITCH_RAD);
+    }
+
+    /// Preset: near top-down tactical map view (North up).
+    pub fn animate_top_down(&mut self) {
+        self.animate_to_preset(DEFAULT_YAW, TOP_DOWN_PITCH);
+    }
+
+    /// Preset: 3D isometric tactical overview (North-East angled).
+    pub fn animate_isometric(&mut self) {
+        self.animate_to_preset(DEFAULT_YAW + 0.55, 0.72);
+    }
+
+    /// Advance exponential camera damping by `dt` seconds.
+    /// Returns `true` if the camera is still moving and another frame should be requested.
+    pub fn tick(&mut self, dt: f32) -> bool {
+        let dt = dt.clamp(0.0, 0.1);
+        let t = 1.0 - (-12.0 * dt).exp();
+
+        let target_diff = self.goal_target - self.target;
+        let dist_diff = self.goal_distance - self.distance;
+        let yaw_diff = shortest_angle_delta(self.yaw, self.goal_yaw);
+        let pitch_diff = self.goal_pitch - self.pitch;
+
+        let pos_eps = (self.distance * 0.0005).max(0.01);
+        let dist_eps = (self.distance * 0.001).max(0.02);
+        let ang_eps = 0.0008;
+
+        if target_diff.length() < pos_eps
+            && dist_diff.abs() < dist_eps
+            && yaw_diff.abs() < ang_eps
+            && pitch_diff.abs() < ang_eps
+        {
+            self.target = self.goal_target;
+            self.distance = self.goal_distance;
+            self.yaw = self.goal_yaw;
+            self.pitch = self.goal_pitch;
+            return false;
+        }
+
+        self.target += target_diff * t;
+        self.distance += dist_diff * t;
+        self.yaw += yaw_diff * t;
+        self.pitch = (self.pitch + pitch_diff * t).clamp(-MAX_PITCH_RAD, MAX_PITCH_RAD);
+        true
+    }
+
+    /// Returns `true` when the camera has an active smooth transition in progress.
+    pub fn is_animating(&self) -> bool {
+        let pos_eps = (self.distance * 0.0005).max(0.01);
+        let dist_eps = (self.distance * 0.001).max(0.02);
+        (self.goal_target - self.target).length() >= pos_eps
+            || (self.goal_distance - self.distance).abs() >= dist_eps
+            || shortest_angle_delta(self.yaw, self.goal_yaw).abs() >= 0.0008
+            || (self.goal_pitch - self.pitch).abs() >= 0.0008
+    }
+
+    fn sync_goals(&mut self) {
+        self.goal_target = self.target;
+        self.goal_distance = self.distance;
+        self.goal_yaw = self.yaw;
+        self.goal_pitch = self.pitch;
     }
 }
 
@@ -130,12 +289,24 @@ mod tests {
     fn proj_matrix_maps_center_to_zero() {
         let cam = OrbitCamera::default();
         let proj = cam.proj_matrix(16.0 / 9.0);
-        // In glam's column-major perspective_lh, z_axis.w == 1.0 (the perspective divide term).
-        // An orthographic matrix would have 0.0 there, so this confirms it's perspective.
         assert!(
             proj.z_axis.w != 0.0,
             "projection must be perspective (non-zero z_axis.w)"
         );
+    }
+
+    #[test]
+    fn reversed_z_matches_standard_ndc_xy() {
+        let cam = OrbitCamera::default();
+        let p = Vec3::new(15.0, 8.0, 22.0);
+        let view = cam.view_matrix();
+        let c1 = cam.proj_matrix(1.6) * view * p.extend(1.0);
+        let c2 = cam.proj_matrix_reversed_z(1.6) * view * p.extend(1.0);
+        assert!((c1.x / c1.w - c2.x / c2.w).abs() < 1e-4);
+        assert!((c1.y / c1.w - c2.y / c2.w).abs() < 1e-4);
+        // Reversed-Z maps near → 1, far → 0, so depth is in (0, 1).
+        let z_rev = c2.z / c2.w;
+        assert!(z_rev > 0.0 && z_rev < 1.0);
     }
 
     #[test]
@@ -154,11 +325,34 @@ mod tests {
     }
 
     #[test]
-    fn zoom_changes_distance() {
+    fn zoom_changes_distance_and_stays_positive() {
         let mut cam = OrbitCamera::default();
         let old = cam.distance;
         cam.zoom(-1.0);
         assert!(cam.distance > old);
+        // Huge positive scroll must never flip distance negative.
+        cam.zoom(500.0);
+        assert!(cam.distance >= MIN_DISTANCE);
+    }
+
+    #[test]
+    fn pan_screen_shifts_target_horizontally() {
+        let mut cam = OrbitCamera::default();
+        let before = cam.target;
+        cam.pan_screen(50.0, 0.0, 800.0);
+        assert!(cam.target.x < before.x, "dragging right pans target west");
+    }
+
+    #[test]
+    fn smooth_animation_converges_to_goal() {
+        let mut cam = OrbitCamera::default();
+        let pt = Vec3::new(80.0, 10.0, -40.0);
+        cam.animate_focus_on(pt);
+        assert!(cam.is_animating());
+        for _ in 0..120 {
+            cam.tick(1.0 / 60.0);
+        }
+        assert!((cam.target - pt).length() < 0.2);
     }
 
     #[test]
@@ -200,7 +394,6 @@ mod tests {
     fn cardinal_directions_map_correctly() {
         // X4 axes: +X east, +Z north, +Y up. Screen: +ndc_x right, +ndc_y up.
         let mut cam = OrbitCamera::default();
-        // Symmetric points so the content centre is the origin.
         cam.fit_all(&[Vec3::new(100.0, 0.0, 100.0), Vec3::new(-100.0, 0.0, -100.0)]);
         let (nx, ny) = ndc(&cam, Vec3::new(0.0, 0.0, 50.0)); // north
         let (sx, sy) = ndc(&cam, Vec3::new(0.0, 0.0, -50.0)); // south
@@ -221,8 +414,6 @@ mod tests {
 
     #[test]
     fn fit_all_centres_on_content_not_origin() {
-        // X4 frames the content, which is usually offset from the macro origin.
-        // Two objects clustered to the NE must orbit their midpoint, not (0,0,0).
         let mut cam = OrbitCamera::default();
         cam.fit_all(&[Vec3::new(120.0, 0.0, 140.0), Vec3::new(100.0, 0.0, 160.0)]);
         assert!((cam.target - Vec3::new(110.0, 0.0, 150.0)).length() < 1e-3);

@@ -1,11 +1,8 @@
-//! Icon classification for the 3D sector view.
-//!
-//! Maps live entities and static objects to an `IconId`, and groups those into
-//! a `SuperCategory` (Station / Ship / Static). Rendering lives in
-//! `renderer::icons`, which draws each icon via `egui::Painter` primitives.
+//! Icon classification and human-readable object labels for the 3D sector view
+//! and inspector panel.
 
 use map_domain::objects::StaticObjectKind;
-use map_domain::world::LiveObjectKind;
+use map_domain::world::{EntityId, LiveObjectKind, World};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IconId {
@@ -51,6 +48,48 @@ impl IconId {
             IconId::Anomaly | IconId::ResourceZone => SuperCategory::Static,
         }
     }
+
+    /// Clean human-readable label for tooltips and inspector badges.
+    pub fn role_label(self) -> &'static str {
+        match self {
+            IconId::Factory => "Factory",
+            IconId::WharfShipyard => "Wharf / Shipyard",
+            IconId::Defense => "Defence Station",
+            IconId::Trading => "Trade Station",
+            IconId::EquipDock => "Equipment Dock",
+            IconId::HQ => "Headquarters",
+            IconId::PlayerStation => "Player Station",
+            IconId::GenericStation => "Station",
+            IconId::Capital => "Capital Ship",
+            IconId::Medium => "Medium Ship",
+            IconId::Small => "Small Ship",
+            IconId::Transport => "Transport / Miner",
+            IconId::Anomaly => "Anomaly",
+            IconId::ResourceZone => "Resource Zone",
+        }
+    }
+}
+
+/// Human-readable display label for a `LiveObjectKind` (never raw Rust Debug).
+pub fn live_kind_label(kind: &LiveObjectKind) -> &'static str {
+    match kind {
+        LiveObjectKind::Station => "Station",
+        LiveObjectKind::ShipExtraLarge => "XL Capital Ship",
+        LiveObjectKind::ShipLarge => "L Capital Ship",
+        LiveObjectKind::ShipMedium => "Medium Ship",
+        LiveObjectKind::ShipSmall => "Small Ship",
+    }
+}
+
+/// Human-readable display label for a `StaticObjectKind`.
+pub fn static_kind_label(kind: &StaticObjectKind) -> &'static str {
+    match kind {
+        StaticObjectKind::Station => "Station",
+        StaticObjectKind::Gate => "Jumpgate",
+        StaticObjectKind::ResourceZone => "Resource Zone",
+        StaticObjectKind::Anomaly => "Anomaly",
+        StaticObjectKind::Highway => "Superhighway",
+    }
 }
 
 pub fn classify_live(kind: LiveObjectKind, macro_name: &str, owner: Option<&str>) -> IconId {
@@ -66,7 +105,7 @@ pub fn classify_live(kind: LiveObjectKind, macro_name: &str, owner: Option<&str>
             if m.contains("defence") || m.contains("defense") {
                 return IconId::Defense;
             }
-            if m.contains("trading") {
+            if m.contains("trading") || m.contains("tradestation") {
                 return IconId::Trading;
             }
             if m.contains("equip") || m.contains("dock") {
@@ -87,6 +126,29 @@ pub fn classify_live(kind: LiveObjectKind, macro_name: &str, owner: Option<&str>
         LiveObjectKind::ShipMedium => IconId::Medium,
         LiveObjectKind::ShipSmall => IconId::Small,
     }
+}
+
+/// World-aware entity classifier that respects save-parsed `wharf_stations`,
+/// `shipyard_stations`, and `trade_stations` sets in addition to macro names.
+pub fn classify_live_entity(
+    world: &World,
+    eid: EntityId,
+    kind: LiveObjectKind,
+    macro_name: &str,
+    owner: Option<&str>,
+) -> IconId {
+    if matches!(kind, LiveObjectKind::Station) {
+        if owner == Some("player") {
+            return IconId::PlayerStation;
+        }
+        if world.wharf_stations.contains(&eid) || world.shipyard_stations.contains(&eid) {
+            return IconId::WharfShipyard;
+        }
+        if world.trade_stations.contains(&eid) {
+            return IconId::Trading;
+        }
+    }
+    classify_live(kind, macro_name, owner)
 }
 
 pub fn classify_static(kind: &StaticObjectKind) -> Option<IconId> {
@@ -111,6 +173,45 @@ mod tests {
                 Some("argon")
             ),
             IconId::Factory
+        );
+    }
+
+    #[test]
+    fn classify_live_routes_tradestation_macro_to_trading_icon() {
+        assert_eq!(
+            classify_live(
+                LiveObjectKind::Station,
+                "station_arg_tradestation_base_01_macro",
+                Some("argon")
+            ),
+            IconId::Trading
+        );
+    }
+
+    #[test]
+    fn classify_live_entity_respects_wharf_and_trade_sets() {
+        let mut w = World::new();
+        w.wharf_stations.insert(10);
+        w.trade_stations.insert(20);
+        assert_eq!(
+            classify_live_entity(
+                &w,
+                10,
+                LiveObjectKind::Station,
+                "station_generic_01_macro",
+                Some("argon")
+            ),
+            IconId::WharfShipyard
+        );
+        assert_eq!(
+            classify_live_entity(
+                &w,
+                20,
+                LiveObjectKind::Station,
+                "station_generic_02_macro",
+                Some("argon")
+            ),
+            IconId::Trading
         );
     }
 
