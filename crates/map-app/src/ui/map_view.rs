@@ -936,9 +936,9 @@ impl MapView {
                 let max_label_w = if is_selected || is_hovered {
                     f32::INFINITY
                 } else if sector.cluster_sector_count > 1 {
-                    (hex_r * 1.75).max(36.0)
+                    (hex_r * 1.95).max(46.0)
                 } else {
-                    (hex_r * 2.35).max(58.0)
+                    (hex_r * 3.8).max(145.0)
                 };
                 let label_text = fit_label_width(
                     &painter,
@@ -1284,7 +1284,7 @@ fn sector_display_label(
 ) -> String {
     if cluster_sector_count > 1
         && show_cluster_labels
-        && hex_r < 36.0
+        && hex_r < 68.0
         && let Some(cname) = cluster_name
         && !cname.is_empty()
         && let Some(rest) = sector_name.strip_prefix(cname)
@@ -1604,7 +1604,7 @@ mod tests {
                 "Hatikvah's Choice III",
                 Some("Hatikvah's Choice"),
                 2,
-                40.0,
+                72.0,
                 true
             ),
             "Hatikvah's Choice III"

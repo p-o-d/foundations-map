@@ -753,23 +753,20 @@ impl TopBar {
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(8, 3))
                             .show(ui, |ui| {
-                                ui.with_layout(
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.add(
-                                            egui::Spinner::new().size(13.0).color(theme::ACCENT),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(if snapshot.is_some() {
-                                                "Reloading save…"
-                                            } else {
-                                                "Loading save…"
-                                            })
-                                            .size(11.5)
-                                            .color(theme::ACCENT),
-                                        );
-                                    },
-                                );
+                                // Parent layout is RTL — add rightmost item first so the
+                                // frame hugs its content instead of expanding across the bar.
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(if snapshot.is_some() {
+                                            "Reloading save…"
+                                        } else {
+                                            "Loading save…"
+                                        })
+                                        .size(11.5)
+                                        .color(theme::ACCENT),
+                                    );
+                                    ui.add(egui::Spinner::new().size(13.0).color(theme::ACCENT));
+                                });
                             });
                     } else {
                         ui.add(egui::Spinner::new().size(15.0).color(theme::ACCENT))
@@ -811,36 +808,36 @@ impl TopBar {
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(8, 3))
                             .show(ui, |ui| {
-                                ui.with_layout(
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        ui.label(
-                                            egui::RichText::new("●")
-                                                .size(9.0)
-                                                .color(theme::SUCCESS_GREEN),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(&age_txt)
-                                                .size(11.5)
-                                                .color(theme::TEXT_SECONDARY),
-                                        );
-                                        ui.label(egui::RichText::new("·").color(theme::TEXT_FAINT));
-                                        ui.label(
-                                            egui::RichText::new(&money_txt)
-                                                .size(11.5)
-                                                .monospace()
-                                                .color(theme::TEXT_PRIMARY),
-                                        );
-                                        ui.label(egui::RichText::new("·").color(theme::TEXT_FAINT));
-                                        ui.label(
-                                            egui::RichText::new(&time_txt)
-                                                .size(11.5)
-                                                .monospace()
-                                                .color(theme::TEXT_SECONDARY),
-                                        );
-                                    },
-                                );
+                                // Parent layout is RTL — emit items right-to-left so the
+                                // visual reading order is `● age · money · time` while the
+                                // frame hugs its exact content width.
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(
+                                        egui::RichText::new(&time_txt)
+                                            .size(11.5)
+                                            .monospace()
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
+                                    ui.label(egui::RichText::new("·").color(theme::TEXT_FAINT));
+                                    ui.label(
+                                        egui::RichText::new(&money_txt)
+                                            .size(11.5)
+                                            .monospace()
+                                            .color(theme::TEXT_PRIMARY),
+                                    );
+                                    ui.label(egui::RichText::new("·").color(theme::TEXT_FAINT));
+                                    ui.label(
+                                        egui::RichText::new(&age_txt)
+                                            .size(11.5)
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new("●")
+                                            .size(9.0)
+                                            .color(theme::SUCCESS_GREEN),
+                                    );
+                                });
                             });
                     } else {
                         // Compact live status dot with full telemetry on hover
@@ -955,9 +952,11 @@ impl TopBar {
                                 );
                                 ui.add_space(6.0);
                             } else {
-                                egui::ScrollArea::vertical().max_height(max_scroll_h).show(
-                                    ui,
-                                    |ui| {
+                                let est_h = (hits.len() as f32 * 52.0).min(max_scroll_h);
+                                egui::ScrollArea::vertical()
+                                    .min_scrolled_height(est_h)
+                                    .max_height(max_scroll_h)
+                                    .show(ui, |ui| {
                                         for (idx, hit) in hits.iter().enumerate() {
                                             let bg_idx = ui.painter().add(egui::Shape::Noop);
                                             let row = egui::Frame::new()
@@ -1047,8 +1046,7 @@ impl TopBar {
                                                 ui.memory_mut(|m| m.surrender_focus(search_id));
                                             }
                                         }
-                                    },
-                                );
+                                    });
                             }
                         });
                 });
