@@ -10,7 +10,7 @@ path = "src/main.rs"
 [dependencies]
 map-domain = { path = "../map-domain" }
 map-io = { path = "../map-io" }
-eframe = { version = "0.34.2", features = ["wgpu"] }
+eframe = { version = "0.34.2", default-features = false, features = ["default_fonts", "wayland", "x11", "wgpu"] }
 egui = "0.34.2"
 glam = "0.32.1"
 bytemuck = { version = "1", features = ["derive"] }

@@ -13,9 +13,17 @@ resolver = "2"
 opt-level = 3
 debug = false
 
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
 # Release-optimized but keeps debug symbols, so external profilers
 # (heaptrack, samply, perf) show real function names. Build with
 # `cargo build --profile profiling` / `cargo run --profile profiling`.
 [profile.profiling]
 inherits = "release"
 debug = true
+strip = "none"
+lto = "thin"
