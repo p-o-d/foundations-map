@@ -296,67 +296,509 @@ fn route_ctrl_point(
     Some(mid + perp * (line_len * 0.25 * sign))
 }
 
-fn draw_connection(
-    painter: &egui::Painter,
-    fp: Pos2,
-    tp: Pos2,
-    ctrl_screen: Option<Pos2>,
-    color: Color32,
-    width: f32,
-) {
-    match ctrl_screen {
-        None => {
-            painter.line_segment([fp, tp], Stroke::new(width, color));
-        }
-        Some(ctrl) => {
-            let pts: Vec<Pos2> = (0..=14)
-                .map(|i| {
-                    let t = i as f32 / 14.0;
-                    let u = 1.0 - t;
-                    Pos2::new(
-                        u * u * fp.x + 2.0 * u * t * ctrl.x + t * t * tp.x,
-                        u * u * fp.y + 2.0 * u * t * ctrl.y + t * t * tp.y,
-                    )
-                })
-                .collect();
-            painter.add(egui::Shape::line(pts, Stroke::new(width, color)));
+const ROUTE_BEZIER_SEGMENTS: usize = 24;
+
+#[inline]
+fn scale_alpha(a: u8, factor: f32) -> u8 {
+    ((a as f32) * factor).round().clamp(0.0, 255.0) as u8
+}
+
+/// Exact intersection of a ray starting at `center` in direction `dir` with a
+/// flat-top regular hexagon of circumradius `hex_r` (vertices at angles `k * π/3`).
+fn hex_perimeter_point(center: Pos2, dir: Vec2, hex_r: f32) -> Pos2 {
+    let len = dir.length();
+    if len < 1e-6 || hex_r <= 0.0 {
+        return center;
+    }
+    let nx = dir.x / len;
+    let ny = dir.y / len;
+    let ux = nx.abs();
+    let uy = ny.abs();
+    let inv_sqrt3 = 1.0 / 3.0_f32.sqrt();
+    // Flat-top hex half-spaces: |y| <= R * sqrt(3)/2  and  |x| + |y|/sqrt(3) <= R.
+    let denom = (2.0 * uy * inv_sqrt3).max(ux + uy * inv_sqrt3);
+    let dist = hex_r / denom;
+    Pos2::new(center.x + nx * dist, center.y + ny * dist)
+}
+
+/// Sample a point on a straight segment (`ctrl == None`) or quadratic bezier (`ctrl == Some`).
+#[inline]
+fn sample_quad_bezier(p0: Pos2, ctrl: Option<Pos2>, p1: Pos2, t: f32) -> Pos2 {
+    match ctrl {
+        None => Pos2::new(p0.x + (p1.x - p0.x) * t, p0.y + (p1.y - p0.y) * t),
+        Some(c) => {
+            let u = 1.0 - t;
+            Pos2::new(
+                u * u * p0.x + 2.0 * u * t * c.x + t * t * p1.x,
+                u * u * p0.y + 2.0 * u * t * c.y + t * t * p1.y,
+            )
         }
     }
 }
 
-fn draw_dotted_flow(
-    painter: &egui::Painter,
+/// Sample the unit tangent vector pointing `p0 -> p1` along a straight segment or quadratic bezier.
+#[inline]
+fn sample_quad_bezier_tangent(p0: Pos2, ctrl: Option<Pos2>, p1: Pos2, t: f32) -> Vec2 {
+    let raw = match ctrl {
+        None => p1 - p0,
+        Some(c) => {
+            let u = 1.0 - t;
+            let d0 = c - p0;
+            let d1 = p1 - c;
+            Vec2::new(2.0 * (u * d0.x + t * d1.x), 2.0 * (u * d0.y + t * d1.y))
+        }
+    };
+    let len = raw.length();
+    if len > 1e-6 {
+        raw / len
+    } else {
+        let fallback = p1 - p0;
+        let flen = fallback.length();
+        if flen > 1e-6 {
+            fallback / flen
+        } else {
+            Vec2::ZERO
+        }
+    }
+}
+
+fn sample_route_points(p0: Pos2, ctrl: Option<Pos2>, p1: Pos2) -> Vec<Pos2> {
+    match ctrl {
+        None => vec![p0, p1],
+        Some(_) => (0..=ROUTE_BEZIER_SEGMENTS)
+            .map(|i| {
+                let t = i as f32 / ROUTE_BEZIER_SEGMENTS as f32;
+                sample_quad_bezier(p0, ctrl, p1, t)
+            })
+            .collect(),
+    }
+}
+
+fn polyline_length(pts: &[Pos2]) -> f32 {
+    pts.windows(2).map(|w| (w[1] - w[0]).length()).sum()
+}
+
+fn stroke_route_path(painter: &egui::Painter, pts: &[Pos2], stroke: Stroke) {
+    if pts.len() == 2 {
+        painter.line_segment([pts[0], pts[1]], stroke);
+    } else if pts.len() > 2 {
+        painter.add(egui::Shape::line(pts.to_vec(), stroke));
+    }
+}
+
+struct PreparedRoute {
+    from: SectorId,
+    to: SectorId,
+    gate_type: GateType,
+    bidirectional_sh: bool,
+    a_from: Pos2,
+    a_to: Pos2,
+    ctrl: Option<Pos2>,
+    dir_from: Vec2,
+    dir_to: Vec2,
+    has_span: bool,
+    show_pips: bool,
+    is_highlighted: bool,
+}
+
+fn prepare_route(
+    route: &CachedRoute,
     fp: Pos2,
     tp: Pos2,
     ctrl_screen: Option<Pos2>,
-    color: Color32,
-    time: f32,
-    width: f32,
-) {
-    const NUM_DASHES: usize = 16;
-    const DASH_LEN: f32 = 0.028;
-    const SPEED: f32 = 0.055;
+    hex_r: f32,
+    is_highlighted: bool,
+) -> PreparedRoute {
+    // Only keep a bezier control point when it sits cleanly outside both sector hexes.
+    let effective_ctrl = ctrl_screen
+        .filter(|&c| (c - fp).length() > hex_r * 1.05 && (c - tp).length() > hex_r * 1.05);
 
-    let sample = |t: f32| -> Pos2 {
-        match ctrl_screen {
-            None => Pos2::new(fp.x + (tp.x - fp.x) * t, fp.y + (tp.y - fp.y) * t),
-            Some(c) => {
-                let u = 1.0 - t;
-                Pos2::new(
-                    u * u * fp.x + 2.0 * u * t * c.x + t * t * tp.x,
-                    u * u * fp.y + 2.0 * u * t * c.y + t * t * tp.y,
-                )
+    let dir_from = match effective_ctrl {
+        Some(c) => c - fp,
+        None => tp - fp,
+    };
+    let dir_to = match effective_ctrl {
+        Some(c) => c - tp,
+        None => fp - tp,
+    };
+
+    let mut a_from = hex_perimeter_point(fp, dir_from, hex_r);
+    let mut a_to = hex_perimeter_point(tp, dir_to, hex_r);
+
+    let (has_span, show_pips) = if effective_ctrl.is_none() {
+        let chord = tp - fp;
+        let chord_len = chord.length();
+        let span = a_to - a_from;
+        if span.dot(chord) <= 0.5 {
+            // Hexes touch (e.g. 2-sector cluster) or overlap at extreme zoom-out.
+            if chord_len >= hex_r * 1.5 {
+                let mid = Pos2::new((fp.x + tp.x) * 0.5, (fp.y + tp.y) * 0.5);
+                a_from = mid;
+                a_to = mid;
+                (false, true)
+            } else {
+                (false, false)
+            }
+        } else {
+            (true, true)
+        }
+    } else {
+        ((a_to - a_from).length() > 1.0, true)
+    };
+
+    PreparedRoute {
+        from: route.from,
+        to: route.to,
+        gate_type: route.gate_type.clone(),
+        bidirectional_sh: route.bidirectional_sh,
+        a_from,
+        a_to,
+        ctrl: effective_ctrl,
+        dir_from,
+        dir_to,
+        has_span,
+        show_pips,
+        is_highlighted,
+    }
+}
+
+fn draw_jumpgate_route(painter: &egui::Painter, route: &PreparedRoute, hex_r: f32, dim: f32) {
+    if !route.has_span {
+        return;
+    }
+    let pts = sample_route_points(route.a_from, route.ctrl, route.a_to);
+    let curve_len = polyline_length(&pts);
+
+    let (core_col, core_w, glow_col) = if route.is_highlighted {
+        (
+            theme::with_alpha(theme::lerp_color(theme::ACCENT, Color32::WHITE, 0.16), 242),
+            2.2,
+            theme::with_alpha(theme::ACCENT, 64),
+        )
+    } else {
+        (
+            theme::with_alpha(theme::GATE_BLUE, scale_alpha(158, dim)),
+            1.35,
+            theme::with_alpha(theme::GATE_BLUE, scale_alpha(30, dim)),
+        )
+    };
+
+    // Soft underglow + crisp cobalt-slate / luminous ACCENT core rail
+    stroke_route_path(painter, &pts, Stroke::new(core_w + 3.2, glow_col));
+    stroke_route_path(painter, &pts, Stroke::new(core_w, core_col));
+
+    // Subtle jump-gate diamond emblem at the curve midpoint
+    if (route.is_highlighted || hex_r >= 22.0) && curve_len >= 16.0 {
+        let mid = sample_quad_bezier(route.a_from, route.ctrl, route.a_to, 0.5);
+        let tan = sample_quad_bezier_tangent(route.a_from, route.ctrl, route.a_to, 0.5);
+        if tan.length_sq() > 0.5 {
+            let perp = Vec2::new(-tan.y, tan.x);
+            let (rx, ry) = if route.is_highlighted {
+                (4.2, 2.9)
+            } else {
+                (3.1, 2.2)
+            };
+            let diamond = vec![
+                mid + tan * rx,
+                mid + perp * ry,
+                mid - tan * rx,
+                mid - perp * ry,
+            ];
+            let bg_alpha = if route.is_highlighted {
+                245
+            } else {
+                scale_alpha(230, dim)
+            };
+            let stroke_col = if route.is_highlighted {
+                theme::lerp_color(theme::ACCENT, Color32::WHITE, 0.25)
+            } else {
+                theme::with_alpha(theme::GATE_BLUE, scale_alpha(205, dim))
+            };
+            painter.add(egui::Shape::convex_polygon(
+                diamond,
+                theme::with_alpha(theme::BG_VOID, bg_alpha),
+                Stroke::new(if route.is_highlighted { 1.35 } else { 1.05 }, stroke_col),
+            ));
+            if route.is_highlighted {
+                painter.circle_filled(
+                    mid,
+                    1.2,
+                    theme::lerp_color(theme::ACCENT, Color32::WHITE, 0.6),
+                );
             }
         }
+    }
+}
+
+fn draw_bidirectional_superhighway(painter: &egui::Painter, route: &PreparedRoute, dim: f32) {
+    if !route.has_span {
+        return;
+    }
+    let pts = sample_route_points(route.a_from, route.ctrl, route.a_to);
+
+    let (main_w, aura_alpha, main_col, core_w, core_alpha) = if route.is_highlighted {
+        (
+            3.6,
+            75u8,
+            theme::with_alpha(
+                theme::lerp_color(theme::GATE_GREEN, Color32::WHITE, 0.14),
+                246,
+            ),
+            1.15,
+            252u8,
+        )
+    } else {
+        (
+            2.8,
+            scale_alpha(36, dim),
+            theme::with_alpha(theme::GATE_GREEN, scale_alpha(215, dim)),
+            1.0,
+            scale_alpha(225, dim),
+        )
     };
-    let phase = (time * SPEED).rem_euclid(1.0);
-    for i in 0..NUM_DASHES {
-        let t0 = ((i as f32 / NUM_DASHES as f32) + phase).rem_euclid(1.0);
-        let t1 = (t0 + DASH_LEN).rem_euclid(1.0);
-        if t1 < t0 || t0 < 0.04 || t1 > 0.96 {
+
+    let core_tint = theme::lerp_color(theme::GATE_GREEN, Color32::WHITE, 0.55);
+
+    // 1. Wide soft emerald outer aura glow
+    stroke_route_path(
+        painter,
+        &pts,
+        Stroke::new(
+            main_w + 5.0,
+            theme::with_alpha(theme::GATE_GREEN, aura_alpha),
+        ),
+    );
+    // 2. Crisp vibrant emerald-teal main conduit
+    stroke_route_path(painter, &pts, Stroke::new(main_w, main_col));
+    // 3. Razor-sharp bright mint-white inner core filament
+    stroke_route_path(
+        painter,
+        &pts,
+        Stroke::new(core_w, theme::with_alpha(core_tint, core_alpha)),
+    );
+}
+
+fn draw_oneway_superhighway(
+    painter: &egui::Painter,
+    route: &PreparedRoute,
+    hex_r: f32,
+    dim: f32,
+    time: f32,
+    animate: bool,
+) {
+    if !route.has_span {
+        return;
+    }
+    let pts = sample_route_points(route.a_from, route.ctrl, route.a_to);
+    let curve_len = polyline_length(&pts);
+
+    // Subtle dimmed emerald base conduit rail + soft outer aura so path stays continuous
+    let (base_w, base_alpha, aura_alpha) = if route.is_highlighted {
+        (1.8, 152u8, 56u8)
+    } else {
+        (1.4, scale_alpha(90, dim), scale_alpha(24, dim))
+    };
+
+    stroke_route_path(
+        painter,
+        &pts,
+        Stroke::new(
+            base_w + 4.4,
+            theme::with_alpha(theme::GATE_GREEN, aura_alpha),
+        ),
+    );
+    stroke_route_path(
+        painter,
+        &pts,
+        Stroke::new(base_w, theme::with_alpha(theme::GATE_GREEN, base_alpha)),
+    );
+
+    // Crisp directional chevrons (›) oriented strictly along the exact curve tangent (from -> to)
+    if curve_len < 10.0 {
+        return;
+    }
+    let spacing = (hex_r * 1.15).clamp(18.0, 32.0);
+    let count = ((curve_len / spacing).floor() as usize).clamp(1, 14);
+    let slot_offset = if animate {
+        (time * 0.55).rem_euclid(1.0)
+    } else {
+        0.5
+    };
+    let margin = (6.0 / curve_len.max(12.0)).clamp(0.05, 0.16);
+    let chev_len = if route.is_highlighted {
+        4.2
+    } else {
+        (hex_r * 0.16).clamp(2.8, 3.8)
+    };
+    let chev_wing = chev_len * 0.88;
+    let chev_stroke_w = if route.is_highlighted { 2.05 } else { 1.65 };
+    let chev_tint = theme::lerp_color(
+        theme::GATE_GREEN,
+        Color32::WHITE,
+        if route.is_highlighted { 0.55 } else { 0.35 },
+    );
+
+    for i in 0..count {
+        let t = (i as f32 + slot_offset) / count as f32;
+        if t < margin * 0.35 || t > 1.0 - margin * 0.35 {
             continue;
         }
-        painter.line_segment([sample(t0), sample(t1)], Stroke::new(width, color));
+        let fade_in = ((t - margin * 0.35) / (margin * 0.75)).clamp(0.0, 1.0);
+        let fade_out = ((1.0 - margin * 0.35 - t) / (margin * 0.75)).clamp(0.0, 1.0);
+        let edge_fade = fade_in.min(fade_out);
+        if edge_fade <= 0.02 {
+            continue;
+        }
+
+        let pos = sample_quad_bezier(route.a_from, route.ctrl, route.a_to, t);
+        let tan = sample_quad_bezier_tangent(route.a_from, route.ctrl, route.a_to, t);
+        if tan.length_sq() < 0.5 {
+            continue;
+        }
+        let perp = Vec2::new(-tan.y, tan.x);
+
+        let wing_l = pos - tan * chev_len + perp * chev_wing;
+        let tip = pos + tan * (chev_len * 0.75);
+        let wing_r = pos - tan * chev_len - perp * chev_wing;
+
+        // Leading glow pulse when animated or highlighted
+        if animate || route.is_highlighted {
+            let pulse_alpha = scale_alpha(
+                if route.is_highlighted { 72 } else { 42 },
+                if route.is_highlighted {
+                    edge_fade
+                } else {
+                    dim * edge_fade
+                },
+            );
+            painter.circle_filled(
+                pos + tan * (chev_len * 0.15),
+                chev_len * 1.1,
+                theme::with_alpha(theme::GATE_GREEN, pulse_alpha),
+            );
+            let glow_stroke_alpha = scale_alpha(
+                if route.is_highlighted { 105 } else { 64 },
+                if route.is_highlighted {
+                    edge_fade
+                } else {
+                    dim * edge_fade
+                },
+            );
+            painter.add(egui::Shape::line(
+                vec![wing_l, tip, wing_r],
+                Stroke::new(
+                    chev_stroke_w + 2.2,
+                    theme::with_alpha(theme::GATE_GREEN, glow_stroke_alpha),
+                ),
+            ));
+        }
+
+        let chev_alpha = scale_alpha(
+            if route.is_highlighted { 250 } else { 228 },
+            if route.is_highlighted {
+                edge_fade
+            } else {
+                dim * edge_fade
+            },
+        );
+        painter.add(egui::Shape::line(
+            vec![wing_l, tip, wing_r],
+            Stroke::new(chev_stroke_w, theme::with_alpha(chev_tint, chev_alpha)),
+        ));
+    }
+}
+
+fn draw_gate_socket_pip(
+    painter: &egui::Painter,
+    pos: Pos2,
+    outward_dir: Vec2,
+    route: &PreparedRoute,
+    hex_r: f32,
+    is_active_sector_end: bool,
+    dim: f32,
+) {
+    let is_highlighted = route.is_highlighted;
+    let base_r = (hex_r * 0.085).clamp(2.0, 3.2);
+    let pip_r = if is_highlighted {
+        (base_r + 0.45).min(3.6)
+    } else {
+        base_r
+    };
+    let ring_alpha = if is_highlighted {
+        245
+    } else {
+        scale_alpha(235, dim.max(0.55))
+    };
+
+    match route.gate_type {
+        GateType::Standard => {
+            let dot_col = if is_active_sector_end && is_highlighted {
+                theme::SELECTION
+            } else if is_highlighted {
+                theme::ACCENT
+            } else {
+                theme::with_alpha(theme::GATE_BLUE, scale_alpha(225, dim))
+            };
+            if is_highlighted {
+                painter.circle_filled(pos, pip_r + 2.6, theme::with_alpha(dot_col, 52));
+            }
+            painter.circle_filled(
+                pos,
+                pip_r + 1.25,
+                theme::with_alpha(theme::BG_VOID, ring_alpha),
+            );
+            painter.circle_filled(pos, pip_r, dot_col);
+            if is_highlighted {
+                painter.circle_filled(
+                    pos,
+                    (pip_r * 0.42).max(1.0),
+                    theme::lerp_color(dot_col, Color32::WHITE, 0.55),
+                );
+            }
+        }
+        GateType::Superhighway => {
+            let tan = if outward_dir.length_sq() > 1e-6 {
+                outward_dir.normalized()
+            } else {
+                Vec2::X
+            };
+            let perp = Vec2::new(-tan.y, tan.x);
+            let outer_r = pip_r + 1.55;
+            let inner_r = pip_r + 0.35;
+
+            let diamond_pts =
+                |r: f32| vec![pos + tan * r, pos + perp * r, pos - tan * r, pos - perp * r];
+
+            let fill_col = if is_active_sector_end && is_highlighted {
+                theme::SELECTION
+            } else if is_highlighted {
+                theme::lerp_color(theme::GATE_GREEN, Color32::WHITE, 0.28)
+            } else {
+                theme::with_alpha(theme::GATE_GREEN, scale_alpha(232, dim))
+            };
+
+            if is_highlighted {
+                painter.circle_filled(pos, pip_r + 3.0, theme::with_alpha(fill_col, 58));
+            }
+            painter.add(egui::Shape::convex_polygon(
+                diamond_pts(outer_r),
+                theme::with_alpha(theme::BG_VOID, ring_alpha),
+                Stroke::NONE,
+            ));
+            painter.add(egui::Shape::convex_polygon(
+                diamond_pts(inner_r),
+                fill_col,
+                Stroke::NONE,
+            ));
+            if is_highlighted {
+                let core_col = if is_active_sector_end {
+                    theme::lerp_color(theme::SELECTION, Color32::WHITE, 0.5)
+                } else {
+                    theme::lerp_color(theme::GATE_GREEN, Color32::WHITE, 0.65)
+                };
+                painter.circle_filled(pos, (pip_r * 0.4).max(1.0), core_col);
+            }
+        }
     }
 }
 
@@ -685,11 +1127,20 @@ impl MapView {
             }
         }
 
-        // ── 3. Cached Gate & Superhighway Connections ─────────────────────
+        // ── 3. Cached Gate & Superhighway Connections (Background + Highlighted Foreground) ──
         let time = ui.input(|i| i.time) as f32;
         let mut has_animated_sh = false;
         let active_focus = hovered_sector.or(selected);
+        let bg_dim = if filter.is_some() {
+            0.35
+        } else if active_focus.is_some() {
+            0.65
+        } else {
+            1.0
+        };
+        let route_cull_rect = rect.expand(hex_r + 28.0);
 
+        let mut prepared_routes: Vec<PreparedRoute> = Vec::with_capacity(self.cached_routes.len());
         for route in &self.cached_routes {
             let (Some(&fp), Some(&tp)) = (
                 sector_pos_map.get(&route.from),
@@ -698,48 +1149,60 @@ impl MapView {
                 continue;
             };
             let ctrl_screen = route.ctrl_u.map(|cu| self.universe_to_screen(rect, cu));
-            let is_highlighted = active_focus == Some(route.from) || active_focus == Some(route.to);
 
-            match route.gate_type {
-                GateType::Standard => {
-                    let (col, width) = if is_highlighted {
-                        (theme::with_alpha(theme::ACCENT, 220), 2.0)
-                    } else if filter.is_some() {
-                        (Color32::from_rgba_unmultiplied(64, 82, 118, 70), 1.0)
-                    } else {
-                        (theme::with_alpha(theme::GATE_BLUE, 125), 1.2)
-                    };
-                    draw_connection(&painter, fp, tp, ctrl_screen, col, width);
+            // Viewport bounding-box cull (includes bezier control point)
+            let mut min_x = fp.x.min(tp.x);
+            let mut max_x = fp.x.max(tp.x);
+            let mut min_y = fp.y.min(tp.y);
+            let mut max_y = fp.y.max(tp.y);
+            if let Some(c) = ctrl_screen {
+                min_x = min_x.min(c.x);
+                max_x = max_x.max(c.x);
+                min_y = min_y.min(c.y);
+                max_y = max_y.max(c.y);
+            }
+            let route_bounds = Rect::from_min_max(Pos2::new(min_x, min_y), Pos2::new(max_x, max_y));
+            if !route_cull_rect.intersects(route_bounds) {
+                continue;
+            }
+
+            let is_highlighted = active_focus == Some(route.from) || active_focus == Some(route.to);
+            prepared_routes.push(prepare_route(
+                route,
+                fp,
+                tp,
+                ctrl_screen,
+                hex_r,
+                is_highlighted,
+            ));
+        }
+
+        // Draw background routes first, then active-focus routes in a crisp foreground pass
+        for pass_highlighted in [false, true] {
+            for route in &prepared_routes {
+                if route.is_highlighted != pass_highlighted {
+                    continue;
                 }
-                GateType::Superhighway if route.bidirectional_sh => {
-                    let (col, width) = if is_highlighted {
-                        (
-                            theme::lerp_color(theme::GATE_GREEN, Color32::WHITE, 0.25),
-                            3.0,
-                        )
-                    } else {
-                        (theme::with_alpha(theme::GATE_GREEN, 200), 2.2)
-                    };
-                    draw_connection(&painter, fp, tp, ctrl_screen, col, width);
-                }
-                GateType::Superhighway => {
-                    let col = if is_highlighted {
-                        theme::lerp_color(theme::GATE_GREEN, Color32::WHITE, 0.25)
-                    } else {
-                        theme::GATE_GREEN
-                    };
-                    let t = if settings.animate_highways { time } else { 0.0 };
-                    draw_dotted_flow(
-                        &painter,
-                        fp,
-                        tp,
-                        ctrl_screen,
-                        col,
-                        t,
-                        if is_highlighted { 2.6 } else { 2.0 },
-                    );
-                    if settings.animate_highways {
-                        has_animated_sh = true;
+                let dim = if pass_highlighted { 1.0 } else { bg_dim };
+                match route.gate_type {
+                    GateType::Standard => {
+                        draw_jumpgate_route(&painter, route, hex_r, dim);
+                    }
+                    GateType::Superhighway if route.bidirectional_sh => {
+                        draw_bidirectional_superhighway(&painter, route, dim);
+                    }
+                    GateType::Superhighway => {
+                        draw_oneway_superhighway(
+                            &painter,
+                            route,
+                            hex_r,
+                            dim,
+                            time,
+                            settings.animate_highways,
+                        );
+                        if settings.animate_highways && route.has_span {
+                            has_animated_sh = true;
+                        }
                     }
                 }
             }
@@ -750,7 +1213,7 @@ impl MapView {
                 .request_repaint_after(std::time::Duration::from_millis(33));
         }
 
-        // ── 4. Sector Hexagons, Beacons, Labels & Count Badges ────────────
+        // ── 4a. Sector Hexagons & Specular Bevels ─────────────────────────
         let cluster_names: HashMap<ClusterId, &str> = universe
             .clusters
             .iter()
@@ -895,6 +1358,60 @@ impl MapView {
                     ));
                 }
             }
+        }
+
+        // ── 4b. Hex-Perimeter Gate Socket Pips (Background then Highlighted) ──
+        if hex_r >= 13.0 {
+            let pip_cull = rect.expand(14.0);
+            for pass_highlighted in [false, true] {
+                for route in &prepared_routes {
+                    if route.is_highlighted != pass_highlighted || !route.show_pips {
+                        continue;
+                    }
+                    let dim = if pass_highlighted { 1.0 } else { bg_dim };
+                    let from_active = active_focus == Some(route.from);
+                    let to_active = active_focus == Some(route.to);
+
+                    // Paint active-focus socket second so warm SELECTION pip wins on shared vertices
+                    let endpoints = if from_active && !to_active {
+                        [
+                            (route.a_to, route.dir_to, to_active),
+                            (route.a_from, route.dir_from, from_active),
+                        ]
+                    } else {
+                        [
+                            (route.a_from, route.dir_from, from_active),
+                            (route.a_to, route.dir_to, to_active),
+                        ]
+                    };
+
+                    for (pip_pos, outward_dir, is_active_end) in endpoints {
+                        if pip_cull.contains(pip_pos) {
+                            draw_gate_socket_pip(
+                                &painter,
+                                pip_pos,
+                                outward_dir,
+                                route,
+                                hex_r,
+                                is_active_end,
+                                dim,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── 4c. Player Beacons, Sector Labels & Count Badges ──────────────
+        for (sector, &(_, screen_pos)) in universe.sectors.iter().zip(sector_screens.iter()) {
+            if !rect.expand(hex_r + 60.0).contains(screen_pos) {
+                continue;
+            }
+            let is_selected = selected == Some(sector.id);
+            let is_hovered = hovered_sector == Some(sector.id);
+            let is_player_here = player_sector == Some(sector.id);
+            let filtered_out = filter.map(|f| !f.contains_key(&sector.id)).unwrap_or(false);
+            let is_filter_match = filter.is_some() && !filtered_out;
 
             // Player indicator dot at top vertex of player's current sector
             if is_player_here {
@@ -1202,10 +1719,13 @@ impl MapView {
         });
         hud_rects.push(zoom_resp.response.rect);
 
-        // Bottom-right Compact Legend Pill (hidden on narrow viewports so it never collides with Zoom HUD)
-        if rect.width() >= 580.0 {
+        // Bottom-right Compact Legend Pill (compacts gracefully on narrower viewports,
+        // and hides below 480px so it never collides with the Zoom HUD).
+        if rect.width() >= 480.0 {
+            let full_legend = rect.width() >= 680.0;
+            let max_leg_w = if full_legend { 430.0 } else { 250.0 };
             let leg_rect = Rect::from_min_max(
-                Pos2::new(rect.right() - 340.0, rect.bottom() - 48.0),
+                Pos2::new(rect.right() - max_leg_w, rect.bottom() - 48.0),
                 Pos2::new(rect.right() - 14.0, rect.bottom() - 12.0),
             );
             let mut leg_ui = ui.new_child(
@@ -1213,29 +1733,41 @@ impl MapView {
                     .max_rect(leg_rect)
                     .layout(egui::Layout::bottom_up(egui::Align::RIGHT)),
             );
+            let oneway_col = theme::lerp_color(theme::GATE_GREEN, Color32::WHITE, 0.35);
             let leg_resp = theme::hud_frame().show(&mut leg_ui, |ui| {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(
-                        egui::RichText::new("━ Gate")
+                        egui::RichText::new("─ Gate")
                             .size(10.5)
                             .color(theme::GATE_BLUE),
                     );
+                    ui.label(egui::RichText::new("·").size(10.5).color(theme::TEXT_FAINT));
                     ui.label(
-                        egui::RichText::new("━ Highway")
-                            .size(10.5)
-                            .color(theme::GATE_GREEN),
+                        egui::RichText::new(if full_legend {
+                            "═ Highway"
+                        } else {
+                            "═ Hwy"
+                        })
+                        .size(10.5)
+                        .color(theme::GATE_GREEN),
                     );
-                    ui.label(
-                        egui::RichText::new("■ Player")
-                            .size(10.5)
-                            .color(theme::PLAYER_CYAN),
-                    );
-                    ui.label(
-                        egui::RichText::new("■ Assets")
-                            .size(10.5)
-                            .color(theme::TEXT_MUTED),
-                    );
+                    ui.label(egui::RichText::new("·").size(10.5).color(theme::TEXT_FAINT));
+                    ui.label(egui::RichText::new("› 1-Way").size(10.5).color(oneway_col));
+                    if full_legend {
+                        ui.label(egui::RichText::new("·").size(10.5).color(theme::TEXT_FAINT));
+                        ui.label(
+                            egui::RichText::new("■ Player")
+                                .size(10.5)
+                                .color(theme::PLAYER_CYAN),
+                        );
+                        ui.label(egui::RichText::new("·").size(10.5).color(theme::TEXT_FAINT));
+                        ui.label(
+                            egui::RichText::new("■ Assets")
+                                .size(10.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    }
                 });
             });
             hud_rects.push(leg_resp.response.rect);
@@ -1609,5 +2141,107 @@ mod tests {
             ),
             "Hatikvah's Choice III"
         );
+    }
+
+    #[test]
+    fn hex_perimeter_point_cardinal_and_diagonal_exact() {
+        let center = Pos2::new(100.0, 200.0);
+        let r = 40.0_f32;
+        let apothem = r * 3.0_f32.sqrt() * 0.5;
+        let eps = 1e-4;
+
+        // East & West hit the left/right vertices at exact circumradius R
+        let east = hex_perimeter_point(center, Vec2::new(10.0, 0.0), r);
+        assert!((east.x - (center.x + r)).abs() < eps);
+        assert!((east.y - center.y).abs() < eps);
+
+        let west = hex_perimeter_point(center, Vec2::new(-5.0, 0.0), r);
+        assert!((west.x - (center.x - r)).abs() < eps);
+        assert!((west.y - center.y).abs() < eps);
+
+        // North & South hit the top/bottom flat edges at exact apothem R * sqrt(3)/2
+        let north = hex_perimeter_point(center, Vec2::new(0.0, -3.0), r);
+        assert!((north.x - center.x).abs() < eps);
+        assert!((north.y - (center.y - apothem)).abs() < eps);
+
+        let south = hex_perimeter_point(center, Vec2::new(0.0, 7.0), r);
+        assert!((south.x - center.x).abs() < eps);
+        assert!((south.y - (center.y + apothem)).abs() < eps);
+
+        // All 6 hex vertices (k * 60°) land at exact distance R
+        for k in 0..6 {
+            let a = std::f32::consts::FRAC_PI_3 * k as f32;
+            let p = hex_perimeter_point(center, Vec2::new(a.cos(), a.sin()), r);
+            assert!(
+                (p.x - (center.x + r * a.cos())).abs() < eps
+                    && (p.y - (center.y + r * a.sin())).abs() < eps,
+                "vertex {k} mismatch: {p:?}"
+            );
+        }
+
+        // All 6 edge midpoints (30° + k * 60°) land at exact apothem distance R * sqrt(3)/2
+        for k in 0..6 {
+            let a = std::f32::consts::FRAC_PI_6 + std::f32::consts::FRAC_PI_3 * k as f32;
+            let p = hex_perimeter_point(center, Vec2::new(a.cos(), a.sin()), r);
+            let dist = (p - center).length();
+            assert!(
+                (dist - apothem).abs() < eps,
+                "edge midpoint {k} dist={dist} expected={apothem}"
+            );
+        }
+
+        // 45° diagonal satisfies slanted edge equation |dx| + |dy| / sqrt(3) == R
+        let diag = hex_perimeter_point(center, Vec2::new(1.0, 1.0), r);
+        let dx = (diag.x - center.x).abs();
+        let dy = (diag.y - center.y).abs();
+        assert!((dx - dy).abs() < eps);
+        assert!(((dx + dy / 3.0_f32.sqrt()) - r).abs() < eps);
+        assert!(dy <= apothem + eps);
+
+        // Degenerate inputs safely return center without NaN
+        assert_eq!(hex_perimeter_point(center, Vec2::ZERO, r), center);
+        assert_eq!(hex_perimeter_point(center, Vec2::X, 0.0), center);
+    }
+
+    #[test]
+    fn bezier_sampling_and_tangents_match_analytic_derivatives() {
+        let p0 = Pos2::new(0.0, 0.0);
+        let ctrl = Pos2::new(50.0, -50.0);
+        let p1 = Pos2::new(100.0, 0.0);
+        let eps = 1e-4;
+
+        // Straight segment tangent is constant unit chord
+        let t_straight = sample_quad_bezier_tangent(p0, None, Pos2::new(30.0, 40.0), 0.35);
+        assert!((t_straight.x - 0.6).abs() < eps);
+        assert!((t_straight.y - 0.8).abs() < eps);
+
+        // Quadratic bezier endpoints & midpoint
+        assert_eq!(sample_quad_bezier(p0, Some(ctrl), p1, 0.0), p0);
+        assert_eq!(sample_quad_bezier(p0, Some(ctrl), p1, 1.0), p1);
+        let mid = sample_quad_bezier(p0, Some(ctrl), p1, 0.5);
+        assert!((mid.x - 50.0).abs() < eps);
+        assert!((mid.y - (-25.0)).abs() < eps);
+
+        // Departure tangent at t=0 points along (ctrl - p0) = (1, -1) / sqrt(2)
+        let t0 = sample_quad_bezier_tangent(p0, Some(ctrl), p1, 0.0);
+        let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((t0.x - inv_sqrt2).abs() < eps);
+        assert!((t0.y - (-inv_sqrt2)).abs() < eps);
+
+        // Apex tangent at t=0.5 is purely horizontal +X
+        let t_mid = sample_quad_bezier_tangent(p0, Some(ctrl), p1, 0.5);
+        assert!((t_mid.x - 1.0).abs() < eps);
+        assert!(t_mid.y.abs() < eps);
+
+        // Arrival tangent at t=1 points along (p1 - ctrl) = (1, 1) / sqrt(2)
+        let t1 = sample_quad_bezier_tangent(p0, Some(ctrl), p1, 1.0);
+        assert!((t1.x - inv_sqrt2).abs() < eps);
+        assert!((t1.y - inv_sqrt2).abs() < eps);
+
+        // Sampled curve uses 24 segments (25 vertices)
+        let pts = sample_route_points(p0, Some(ctrl), p1);
+        assert_eq!(pts.len(), ROUTE_BEZIER_SEGMENTS + 1);
+        assert_eq!(pts.first().copied(), Some(p0));
+        assert_eq!(pts.last().copied(), Some(p1));
     }
 }
