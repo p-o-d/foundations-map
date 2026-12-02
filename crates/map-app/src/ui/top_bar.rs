@@ -826,7 +826,7 @@ impl TopBar {
                 } else if let Some(meta) = snapshot {
                     let age_txt = format_age(meta.mtime);
                     let money_txt = format!("{} Cr", format_money(meta.player_money));
-                    let time_txt = theme::format_game_time(meta.game_time_seconds as f64);
+                    let time_txt = theme::format_game_time(meta.game_time_seconds);
 
                     if show_full_telemetry {
                         egui::Frame::new()

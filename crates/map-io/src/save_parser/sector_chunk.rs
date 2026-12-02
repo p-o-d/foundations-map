@@ -4,7 +4,7 @@
 //! `Vec<EntityRecord>` with ships and stations. No shared state.
 
 use glam::Vec3;
-use map_domain::world::{LiveGateState, LiveObjectKind, TradeOffer};
+use map_domain::world::{EntityId, LiveGateState, LiveObjectKind, TradeOffer};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
@@ -17,10 +17,9 @@ pub fn parse_sector_chunk(slice: &[u8], sector_macro: &str) -> Vec<EntityRecord>
 }
 
 /// Parse one sector subtree for both live entities (ships/stations) AND live
-/// jumpgate state deltas (`<component class="gate">`). Failures inside a single
-/// chunk are swallowed (return whatever was parsed before the error) — Stage 2
-/// already validated the chunk boundaries, and a single bad sector should not
-/// abort the whole parse.
+/// jumpgate state/records (`<component class="gate">`). Failures inside a single
+/// chunk are logged with sector macro + byte offset and return whatever was
+/// parsed before the error so a single bad sector cannot abort the whole parse.
 pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkResult {
     let mut reader = Reader::from_reader(slice);
     reader.config_mut().trim_text(true);
@@ -29,6 +28,10 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
     let mut gates: Vec<GateRecord> = Vec::new();
     let mut buf: Vec<u8> = Vec::new();
 
+    // True XML element nesting depth (incremented on every Event::Start,
+    // decremented on every Event::End). Used to enforce that `<offset>` is only
+    // accepted as a direct child of its `<component>`.
+    let mut xml_depth: u32 = 0;
     let mut comp_depth: u32 = 0;
     let mut stack: Vec<Pending> = Vec::new();
     // One frame per *open* component (zone, station, ship, …) regardless of class.
@@ -39,274 +42,281 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
     let mut conn_stack: Vec<Option<String>> = Vec::new();
     // Active `<component class="gate">` currently being parsed, if any.
     let mut pending_gate: Option<PendingGate> = None;
-    // Depth at which we are currently inside an <offset> element; None otherwise.
-    let mut offset_depth: Option<u32> = None;
-    // True while inside an `<offers>` element. `<trade>` elements inside this
-    // scope (with a buyer= or seller= attribute) are offers, not in-flight trades.
-    let mut in_offers: bool = false;
-    // Counters to track <construction><sequence> nesting for prod_* detection.
+    // XML element depth of the currently-open direct-child `<offset>` element, if any.
+    let mut offset_xml_depth: Option<u32> = None;
+    // Depth counter while inside `<offers>` elements. `<trade>` elements inside
+    // this scope at the enclosing entity's own component depth are offers.
+    let mut in_offers: u32 = 0;
+    // Counters to track <construction><sequence> nesting for module detection.
     let mut in_construction: u32 = 0;
     let mut in_seq_under_construction: u32 = 0;
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) if e.name().as_ref() == "connection" => {
-                let conn_name = attr_str(e, "connection").map(|s| s.to_lowercase());
-                conn_stack.push(conn_name);
-            }
-            Ok(Event::End(ref e)) if e.name().as_ref() == "connection" => {
-                conn_stack.pop();
-            }
-            Ok(Event::Start(ref e)) if e.name().as_ref() == "component" => {
-                comp_depth += 1;
-                let class_attr = attr_str(e, "class");
-                let zone_macro = if class_attr.as_deref() == Some("zone") {
-                    attr_str(e, "macro").map(|m| m.to_lowercase())
-                } else {
-                    None
-                };
-                comp_stack.push(CompFrame {
-                    offset: None,
-                    zone_macro,
-                });
-                if class_attr.as_deref() == Some("gate") && pending_gate.is_none() {
-                    if let Some(gate_conn) = conn_stack.last().and_then(|c| c.clone())
-                        && !gate_conn.is_empty()
-                    {
-                        pending_gate = Some(PendingGate {
-                            open_depth: comp_depth,
-                            gate_conn,
-                            explicit_active: None,
-                            has_connected: false,
-                        });
+            Ok(Event::Start(ref e)) => {
+                xml_depth += 1;
+                let tag_name = e.name();
+                match tag_name.as_ref() {
+                    "connection" => {
+                        let conn_name = attr_str(e, "connection").map(|s| s.to_lowercase());
+                        conn_stack.push(conn_name);
                     }
-                }
-                if let Some(p) = build_pending(e, comp_depth, stack.last().map(|sp| sp.id)) {
-                    stack.push(p);
-                }
-                // A station's wharf/shipyard identity comes from its build
-                // modules, which appear as nested `<component>` macros. Attribute
-                // the flag to the nearest enclosing station (skip docked ships).
-                if let Some(kind) = attr_str(e, "macro").as_deref().and_then(build_module_kind) {
-                    if let Some(station) = stack
-                        .iter_mut()
-                        .rev()
-                        .find(|p| p.kind == LiveObjectKind::Station)
-                    {
-                        match kind {
-                            BuildKind::Wharf => station.is_wharf = true,
-                            BuildKind::Shipyard => station.is_shipyard = true,
-                        }
-                    }
-                }
-            }
-            Ok(Event::End(ref e)) if e.name().as_ref() == "component" => {
-                if let Some(pg) = pending_gate.as_ref()
-                    && pg.open_depth == comp_depth
-                {
-                    let pg = pending_gate.take().unwrap();
-                    gates.push(GateRecord {
-                        sector_macro: sector_macro.to_string(),
-                        gate_conn: pg.gate_conn,
-                        state: LiveGateState {
-                            explicit_active: pg.explicit_active,
-                            has_connected: pg.has_connected,
-                        },
-                    });
-                }
-                if let Some(top) = stack.last() {
-                    if top.open_depth == comp_depth {
-                        let mut p = stack.pop().unwrap();
-                        // Position relative to the enclosing zone = sum of offsets
-                        // from that zone frame down to this entity. We stop at the
-                        // zone (do NOT include the sector/cluster offset above it):
-                        // the zone's *sector*-relative position is added later from
-                        // the static `zone_positions` table. If there is no zone
-                        // ancestor, fall back to the entity's own offset only.
-                        let zone_idx = comp_stack.iter().rposition(|c| c.zone_macro.is_some());
-                        let position = match zone_idx {
-                            Some(i) => comp_stack[i..]
-                                .iter()
-                                .filter_map(|c| c.offset)
-                                .fold(Vec3::ZERO, |a, b| a + b),
-                            None => comp_stack
-                                .last()
-                                .and_then(|c| c.offset)
-                                .unwrap_or(Vec3::ZERO),
+                    "component" => {
+                        comp_depth += 1;
+                        let class_lc = attr_str(e, "class").map(|s| s.to_ascii_lowercase());
+                        let is_zone = class_lc.as_deref() == Some("zone");
+                        let zone_macro = if is_zone {
+                            attr_str(e, "macro")
+                                .map(|m| m.to_lowercase())
+                                .filter(|m| !m.is_empty())
+                        } else {
+                            None
                         };
-                        let zone_macro = zone_idx.and_then(|i| comp_stack[i].zone_macro.clone());
-                        out.push(EntityRecord {
-                            id: p.id,
-                            parent_id: p.parent_id,
-                            macro_name: p.macro_name,
-                            code: p.code,
-                            kind: p.kind,
-                            owner: p.owner,
-                            position,
-                            sector_macro: sector_macro.to_string(),
+                        comp_stack.push(CompFrame {
+                            open_xml_depth: xml_depth,
+                            offset: None,
+                            has_explicit_offset: false,
+                            is_zone,
                             zone_macro,
-                            trade_offers: std::mem::take(&mut p.trade_offers),
-                            display_name_ref: p.display_name_ref.take(),
-                            production_module_macros: std::mem::take(
-                                &mut p.production_module_macros,
-                            ),
-                            is_wharf: p.is_wharf,
-                            is_shipyard: p.is_shipyard,
-                            is_trade: p.is_trade,
-                            is_defence: p.is_defence,
-                            name_index: p.name_index,
-                            job: p.job.take(),
-                            is_wreck: p.is_wreck,
                         });
-                    }
-                }
-                comp_stack.pop();
-                comp_depth = comp_depth.saturating_sub(1);
-            }
-            // A self-closing build-module or gate `<component .../>`: detect only, do not
-            // touch the depth/zone stacks (there is no matching End event).
-            Ok(Event::Empty(ref e)) if e.name().as_ref() == "component" => {
-                if attr_str(e, "class").as_deref() == Some("gate")
-                    && let Some(gate_conn) = conn_stack.last().and_then(|c| c.clone())
-                    && !gate_conn.is_empty()
-                {
-                    gates.push(GateRecord {
-                        sector_macro: sector_macro.to_string(),
-                        gate_conn,
-                        state: LiveGateState {
-                            explicit_active: None,
-                            has_connected: false,
-                        },
-                    });
-                }
-                if let Some(kind) = attr_str(e, "macro").as_deref().and_then(build_module_kind) {
-                    if let Some(station) = stack
-                        .iter_mut()
-                        .rev()
-                        .find(|p| p.kind == LiveObjectKind::Station)
-                    {
-                        match kind {
-                            BuildKind::Wharf => station.is_wharf = true,
-                            BuildKind::Shipyard => station.is_shipyard = true,
-                        }
-                    }
-                }
-            }
-            Ok(Event::Empty(ref e)) | Ok(Event::Start(ref e)) if e.name().as_ref() == "object" => {
-                if let Some(pg) = pending_gate.as_mut()
-                    && pg.open_depth == comp_depth
-                    && let Some(active_str) = attr_str(e, "active")
-                {
-                    match active_str.as_str() {
-                        "1" | "true" => pg.explicit_active = Some(true),
-                        "0" | "false" => pg.explicit_active = Some(false),
-                        _ => {}
-                    }
-                }
-            }
-            Ok(Event::Empty(ref e)) | Ok(Event::Start(ref e))
-                if e.name().as_ref() == "connected" =>
-            {
-                if let Some(pg) = pending_gate.as_mut() {
-                    pg.has_connected = true;
-                }
-            }
-            Ok(Event::Start(ref e)) if e.name().as_ref() == "offset" => {
-                offset_depth = Some(comp_depth);
-            }
-            Ok(Event::End(ref e)) if e.name().as_ref() == "offset" => {
-                offset_depth = None;
-            }
-            Ok(Event::Start(ref e)) if e.name().as_ref() == "offers" => {
-                in_offers = true;
-            }
-            Ok(Event::End(ref e)) if e.name().as_ref() == "offers" => {
-                in_offers = false;
-            }
-            Ok(Event::Start(ref e)) if e.name().as_ref() == "construction" => {
-                in_construction += 1;
-            }
-            Ok(Event::End(ref e)) if e.name().as_ref() == "construction" => {
-                if in_construction > 0 {
-                    in_construction -= 1;
-                    // Any open sequences from inside this construction are now closed.
-                    // (In practice sequences don't outlive their construction.)
-                }
-            }
-            Ok(Event::Start(ref e)) if e.name().as_ref() == "sequence" => {
-                if in_construction > 0 {
-                    in_seq_under_construction += 1;
-                }
-            }
-            Ok(Event::End(ref e)) if e.name().as_ref() == "sequence" => {
-                if in_seq_under_construction > 0 {
-                    in_seq_under_construction -= 1;
-                }
-            }
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
-                if e.name().as_ref() == "entry" && in_seq_under_construction > 0 =>
-            {
-                if let Some(macro_val) = attr_str(e, "macro") {
-                    let macro_lc = macro_val.to_lowercase();
-                    if let Some(station) = stack
-                        .iter_mut()
-                        .rev()
-                        .find(|p| p.kind == LiveObjectKind::Station)
-                    {
-                        if macro_lc.starts_with("prod_") {
-                            if !station.production_module_macros.contains(&macro_lc) {
-                                station.production_module_macros.push(macro_lc);
+                        if class_lc.as_deref() == Some("gate") && pending_gate.is_none() {
+                            let gate_conn = conn_stack
+                                .last()
+                                .and_then(|c| c.clone())
+                                .unwrap_or_default();
+                            let gate_id = attr_str(e, "id")
+                                .and_then(|s| parse_entity_id(&s))
+                                .unwrap_or(0);
+                            if !gate_conn.is_empty() || gate_id != 0 {
+                                let macro_name =
+                                    attr_str(e, "macro").unwrap_or_default().to_lowercase();
+                                pending_gate = Some(PendingGate {
+                                    open_depth: comp_depth,
+                                    id: gate_id,
+                                    gate_conn,
+                                    macro_name,
+                                    explicit_active: None,
+                                    has_connected: false,
+                                    connected_id: None,
+                                });
                             }
-                        } else if let Some(bk) = build_module_kind(&macro_lc) {
-                            match bk {
-                                BuildKind::Wharf => station.is_wharf = true,
-                                BuildKind::Shipyard => station.is_shipyard = true,
+                        }
+                        if let Some(p) = build_pending(e, comp_depth, stack.last().map(|sp| sp.id))
+                        {
+                            stack.push(p);
+                        } else if let Some(station) = stack
+                            .last_mut()
+                            .filter(|p| p.kind == LiveObjectKind::Station)
+                        {
+                            apply_station_subcomponent(station, class_lc.as_deref(), e);
+                        }
+                    }
+                    "object" => {
+                        apply_gate_object_attrs(pending_gate.as_mut(), comp_depth, e);
+                    }
+                    "connected" => {
+                        apply_gate_connected_attrs(pending_gate.as_mut(), e);
+                    }
+                    "offset" => {
+                        if let Some(frame) = comp_stack.last()
+                            && xml_depth == frame.open_xml_depth + 1
+                        {
+                            offset_xml_depth = Some(xml_depth);
+                        }
+                    }
+                    "position" => {
+                        apply_position_attrs(comp_stack.last_mut(), offset_xml_depth, xml_depth, e);
+                    }
+                    "offers" => {
+                        in_offers += 1;
+                    }
+                    "construction" => {
+                        in_construction += 1;
+                    }
+                    "sequence" => {
+                        if in_construction > 0 {
+                            in_seq_under_construction += 1;
+                        }
+                    }
+                    "entry" if in_seq_under_construction > 0 => {
+                        apply_construction_entry(stack.last_mut(), e);
+                    }
+                    "trade" if in_offers > 0 => {
+                        apply_trade_offer(stack.last_mut(), comp_depth, e);
+                    }
+                    "source" => {
+                        apply_source_job(stack.last_mut(), comp_depth, e);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                let elem_depth = xml_depth + 1;
+                let tag_name = e.name();
+                match tag_name.as_ref() {
+                    "component" => {
+                        let class_lc = attr_str(e, "class").map(|s| s.to_ascii_lowercase());
+                        if class_lc.as_deref() == Some("gate") {
+                            let gate_conn = conn_stack
+                                .last()
+                                .and_then(|c| c.clone())
+                                .unwrap_or_default();
+                            let gate_id = attr_str(e, "id")
+                                .and_then(|s| parse_entity_id(&s))
+                                .unwrap_or(0);
+                            if !gate_conn.is_empty() || gate_id != 0 {
+                                let (position, zone_macro, zone_has_save_offset) =
+                                    resolve_comp_position(&comp_stack);
+                                let macro_name =
+                                    attr_str(e, "macro").unwrap_or_default().to_lowercase();
+                                gates.push(GateRecord {
+                                    id: gate_id,
+                                    sector_macro: sector_macro.to_string(),
+                                    gate_conn,
+                                    macro_name,
+                                    position,
+                                    zone_macro,
+                                    zone_has_save_offset,
+                                    connected_id: None,
+                                    state: LiveGateState {
+                                        explicit_active: None,
+                                        has_connected: false,
+                                    },
+                                });
                             }
-                        } else if macro_lc.starts_with("defence_") {
-                            station.is_defence = true;
+                        } else if let Some(p) =
+                            build_pending(e, comp_depth + 1, stack.last().map(|sp| sp.id))
+                        {
+                            let (position, zone_macro, zone_has_save_offset) =
+                                resolve_comp_position(&comp_stack);
+                            out.push(pending_to_record(
+                                p,
+                                position,
+                                sector_macro,
+                                zone_macro,
+                                zone_has_save_offset,
+                            ));
+                        } else if let Some(station) = stack
+                            .last_mut()
+                            .filter(|p| p.kind == LiveObjectKind::Station)
+                        {
+                            apply_station_subcomponent(station, class_lc.as_deref(), e);
                         }
                     }
-                }
-            }
-            Ok(Event::Empty(ref e)) if e.name().as_ref() == "position" => {
-                // Attribute this <position> to the component currently being parsed,
-                // but only if the enclosing <offset> sits immediately inside it
-                // (offset_depth == comp_depth). First position wins — entities may
-                // carry several offset blocks (predicted/render); the first is the
-                // authoritative one.
-                if let (Some(frame), Some(od)) = (comp_stack.last_mut(), offset_depth) {
-                    if od == comp_depth && frame.offset.is_none() {
-                        let x = attr_f32(e, "x").unwrap_or(0.0);
-                        let y = attr_f32(e, "y").unwrap_or(0.0);
-                        let z = attr_f32(e, "z").unwrap_or(0.0);
-                        // X4 stores positions in metres; convert to km.
-                        frame.offset = Some(Vec3::new(x / 1000.0, y / 1000.0, z / 1000.0));
+                    "object" => {
+                        apply_gate_object_attrs(pending_gate.as_mut(), comp_depth, e);
                     }
-                }
-            }
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
-                if e.name().as_ref() == "trade" && in_offers =>
-            {
-                if let Some(offer) = build_offer(e) {
-                    if let Some(top) = stack.last_mut() {
-                        top.trade_offers.push(offer);
+                    "connected" => {
+                        apply_gate_connected_attrs(pending_gate.as_mut(), e);
                     }
-                }
-            }
-            // `<source job="..." class="job"/>`: the NPC job that spawned this
-            // ship, attributed to the nearest enclosing entity. The game prefixes
-            // generated names with the job's display name ("Builder Ship …").
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) if e.name().as_ref() == "source" => {
-                if let Some(job) = attr_str(e, "job") {
-                    if let Some(top) = stack.last_mut() {
-                        if top.job.is_none() {
-                            top.job = Some(job.to_lowercase());
+                    "offset" => {
+                        // `<offset default="1"/>` (or empty `<offset/>`) as a direct
+                        // child of `<component>`: lock `frame.offset = Some(Vec3::ZERO)`
+                        // with `has_explicit_offset = false` so nested `<construction>` /
+                        // `<movement>` offsets cannot hijack the position while static
+                        // zones still pick up `zone_positions[zone_macro]` in Stage 4.
+                        if let Some(frame) = comp_stack.last_mut()
+                            && elem_depth == frame.open_xml_depth + 1
+                            && frame.offset.is_none()
+                        {
+                            frame.offset = Some(Vec3::ZERO);
                         }
                     }
+                    "position" => {
+                        apply_position_attrs(
+                            comp_stack.last_mut(),
+                            offset_xml_depth,
+                            elem_depth,
+                            e,
+                        );
+                    }
+                    "entry" if in_seq_under_construction > 0 => {
+                        apply_construction_entry(stack.last_mut(), e);
+                    }
+                    "trade" if in_offers > 0 => {
+                        apply_trade_offer(stack.last_mut(), comp_depth, e);
+                    }
+                    "source" => {
+                        apply_source_job(stack.last_mut(), comp_depth, e);
+                    }
+                    _ => {}
                 }
+            }
+            Ok(Event::End(ref e)) => {
+                let tag_name = e.name();
+                match tag_name.as_ref() {
+                    "connection" => {
+                        conn_stack.pop();
+                    }
+                    "component" => {
+                        if let Some(pg) = pending_gate.as_ref()
+                            && pg.open_depth == comp_depth
+                        {
+                            let pg = pending_gate.take().unwrap();
+                            let (position, zone_macro, zone_has_save_offset) =
+                                resolve_comp_position(&comp_stack);
+                            gates.push(GateRecord {
+                                id: pg.id,
+                                sector_macro: sector_macro.to_string(),
+                                gate_conn: pg.gate_conn,
+                                macro_name: pg.macro_name,
+                                position,
+                                zone_macro,
+                                zone_has_save_offset,
+                                connected_id: pg.connected_id,
+                                state: LiveGateState {
+                                    explicit_active: pg.explicit_active,
+                                    has_connected: pg.has_connected,
+                                },
+                            });
+                        }
+                        if let Some(p) = stack.pop_if(|top| top.open_depth == comp_depth) {
+                            let (position, zone_macro, zone_has_save_offset) =
+                                resolve_comp_position(&comp_stack);
+                            out.push(pending_to_record(
+                                p,
+                                position,
+                                sector_macro,
+                                zone_macro,
+                                zone_has_save_offset,
+                            ));
+                        }
+                        comp_stack.pop();
+                        comp_depth = comp_depth.saturating_sub(1);
+                    }
+                    "offset" => {
+                        if offset_xml_depth == Some(xml_depth) {
+                            if let Some(frame) = comp_stack.last_mut()
+                                && frame.offset.is_none()
+                            {
+                                frame.offset = Some(Vec3::ZERO);
+                            }
+                            offset_xml_depth = None;
+                        }
+                    }
+                    "offers" => {
+                        in_offers = in_offers.saturating_sub(1);
+                    }
+                    "construction" => {
+                        in_construction = in_construction.saturating_sub(1);
+                    }
+                    "sequence" => {
+                        in_seq_under_construction = in_seq_under_construction.saturating_sub(1);
+                    }
+                    _ => {}
+                }
+                xml_depth = xml_depth.saturating_sub(1);
             }
             Ok(Event::Eof) => break,
-            Err(_) => break,
+            Err(err) => {
+                eprintln!(
+                    "[parse] XML error in sector '{}' at byte offset {}: {}",
+                    sector_macro,
+                    reader.error_position(),
+                    err
+                );
+                break;
+            }
             _ => {}
         }
         buf.clear();
@@ -317,17 +327,191 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
     }
 }
 
+/// Resolve the position (km), enclosing zone macro, and whether that zone had an
+/// explicit save `<offset><position .../>` from the open component stack.
+fn resolve_comp_position(comp_stack: &[CompFrame]) -> (Vec3, Option<String>, bool) {
+    let zone_idx = comp_stack.iter().rposition(|c| c.is_zone);
+    match zone_idx {
+        Some(i) => {
+            let pos = comp_stack[i..]
+                .iter()
+                .filter_map(|c| c.offset)
+                .fold(Vec3::ZERO, |a, b| a + b);
+            (
+                pos,
+                comp_stack[i].zone_macro.clone(),
+                comp_stack[i].has_explicit_offset,
+            )
+        }
+        None => {
+            // No zone ancestor: skip the sector frame at index 0 (if present) so
+            // docked children under a zone-less station retain their parent offset.
+            let start = if comp_stack.len() > 1 { 1 } else { 0 };
+            let pos = comp_stack[start..]
+                .iter()
+                .filter_map(|c| c.offset)
+                .fold(Vec3::ZERO, |a, b| a + b);
+            (pos, None, false)
+        }
+    }
+}
+
+fn pending_to_record(
+    mut p: Pending,
+    position: Vec3,
+    sector_macro: &str,
+    zone_macro: Option<String>,
+    zone_has_save_offset: bool,
+) -> EntityRecord {
+    EntityRecord {
+        id: p.id,
+        parent_id: p.parent_id,
+        macro_name: p.macro_name,
+        code: p.code,
+        kind: p.kind,
+        owner: p.owner,
+        position,
+        sector_macro: sector_macro.to_string(),
+        zone_macro,
+        zone_has_save_offset,
+        trade_offers: std::mem::take(&mut p.trade_offers),
+        display_name_ref: p.display_name_ref.take(),
+        production_module_macros: std::mem::take(&mut p.production_module_macros),
+        is_wharf: p.is_wharf,
+        is_shipyard: p.is_shipyard,
+        is_trade: p.is_trade,
+        is_defence: p.is_defence,
+        name_index: p.name_index,
+        job: p.job.take(),
+        is_wreck: p.is_wreck,
+    }
+}
+
+fn apply_gate_object_attrs(
+    pending_gate: Option<&mut PendingGate>,
+    comp_depth: u32,
+    e: &BytesStart<'_>,
+) {
+    if let Some(pg) = pending_gate
+        && pg.open_depth == comp_depth
+        && let Some(active_str) = attr_str(e, "active")
+    {
+        if active_str == "1" || active_str.eq_ignore_ascii_case("true") {
+            pg.explicit_active = Some(true);
+        } else if active_str == "0" || active_str.eq_ignore_ascii_case("false") {
+            pg.explicit_active = Some(false);
+        }
+    }
+}
+
+fn apply_gate_connected_attrs(pending_gate: Option<&mut PendingGate>, e: &BytesStart<'_>) {
+    if let Some(pg) = pending_gate {
+        pg.has_connected = true;
+        if pg.connected_id.is_none() {
+            pg.connected_id = attr_str(e, "connection").and_then(|s| parse_entity_id(&s));
+        }
+    }
+}
+
+fn apply_position_attrs(
+    frame: Option<&mut CompFrame>,
+    offset_xml_depth: Option<u32>,
+    elem_depth: u32,
+    e: &BytesStart<'_>,
+) {
+    if let (Some(frame), Some(od)) = (frame, offset_xml_depth)
+        && elem_depth == od + 1
+        && frame.offset.is_none()
+    {
+        let x = attr_f32(e, "x").unwrap_or(0.0);
+        let y = attr_f32(e, "y").unwrap_or(0.0);
+        let z = attr_f32(e, "z").unwrap_or(0.0);
+        // X4 stores positions in metres; convert to km.
+        frame.offset = Some(Vec3::new(x / 1000.0, y / 1000.0, z / 1000.0));
+        frame.has_explicit_offset = true;
+    }
+}
+
+fn apply_station_subcomponent(station: &mut Pending, class_lc: Option<&str>, e: &BytesStart<'_>) {
+    match class_lc {
+        Some("buildmodule") => {
+            if let Some(mac) = attr_str(e, "macro") {
+                let mac_lc = mac.to_lowercase();
+                let (w, s) = build_module_kind_with_class(&mac_lc, true);
+                station.is_wharf |= w;
+                station.is_shipyard |= s;
+            }
+        }
+        Some("production") => {
+            if let Some(mac) = attr_str(e, "macro") {
+                let mac_lc = mac.to_lowercase();
+                if !mac_lc.is_empty() && !station.production_module_macros.contains(&mac_lc) {
+                    station.production_module_macros.push(mac_lc);
+                }
+            }
+        }
+        Some("defencemodule") => {
+            station.is_defence = true;
+        }
+        _ => {}
+    }
+}
+
+fn apply_construction_entry(top: Option<&mut Pending>, e: &BytesStart<'_>) {
+    let Some(station) = top.filter(|p| p.kind == LiveObjectKind::Station) else {
+        return;
+    };
+    let Some(macro_val) = attr_str(e, "macro") else {
+        return;
+    };
+    let macro_lc = macro_val.to_lowercase();
+    if macro_lc.contains("prod_") && !station.production_module_macros.contains(&macro_lc) {
+        station.production_module_macros.push(macro_lc.clone());
+    }
+    let (w, s) = build_module_kind(&macro_lc);
+    station.is_wharf |= w;
+    station.is_shipyard |= s;
+    if macro_lc.contains("defence") || macro_lc.contains("defense") {
+        station.is_defence = true;
+    }
+    if is_trade_station_macro(&macro_lc) {
+        station.is_trade = true;
+    }
+}
+
+fn apply_trade_offer(top: Option<&mut Pending>, comp_depth: u32, e: &BytesStart<'_>) {
+    if let Some(top) = top
+        && comp_depth == top.open_depth
+        && let Some(offer) = build_offer(e)
+    {
+        top.trade_offers.push(offer);
+    }
+}
+
+fn apply_source_job(top: Option<&mut Pending>, comp_depth: u32, e: &BytesStart<'_>) {
+    if let Some(job) = attr_str(e, "job").filter(|s| !s.is_empty())
+        && let Some(top) = top
+        && comp_depth == top.open_depth
+        && top.job.is_none()
+    {
+        top.job = Some(job.to_lowercase());
+    }
+}
+
 struct PendingGate {
     open_depth: u32,
+    id: EntityId,
     gate_conn: String,
+    macro_name: String,
     explicit_active: Option<bool>,
     has_connected: bool,
+    connected_id: Option<EntityId>,
 }
 
 struct Pending {
     open_depth: u32,
-    id: u32,
-    parent_id: Option<u32>,
+    id: EntityId,
+    parent_id: Option<EntityId>,
     macro_name: String,
     code: Option<String>,
     kind: LiveObjectKind,
@@ -344,49 +528,84 @@ struct Pending {
     is_wreck: bool,
 }
 
-/// One open `<component>` while parsing. Tracks its own `<offset>` (km) and, if
-/// it is a zone, its macro — so an entity can sum the offset chain and find its
-/// enclosing zone.
+/// One open `<component>` while parsing. Tracks its XML element depth, its own
+/// direct `<offset>` (km), whether that offset was explicitly supplied in the
+/// save (vs `<offset default="1"/>`), and whether it is a zone.
 struct CompFrame {
+    open_xml_depth: u32,
     offset: Option<Vec3>,
+    has_explicit_offset: bool,
+    is_zone: bool,
     zone_macro: Option<String>,
 }
 
-/// A build module that identifies a station as a wharf or shipyard.
-#[derive(Clone, Copy)]
-enum BuildKind {
-    Wharf,
-    Shipyard,
+fn is_trade_station_macro(macro_lc: &str) -> bool {
+    macro_lc.contains("tradestation")
+        || macro_lc.contains("tradingstation")
+        || macro_lc.contains("trading_station")
+        || macro_lc.contains("tradehub")
 }
 
-/// Classify a component macro as a wharf/shipyard build module. Wharfs build S/M
-/// ships (`buildmodule_*_ships_s/m_*`), shipyards build L/XL ships and carriers
-/// (`buildmodule_*_ships_l/xl_*`, `buildmodule_*_carrier_*`). The Xenon shipyard
-/// is also recognised by its station macro `station_xen_shipyard_*`.
-fn build_module_kind(macro_lc: &str) -> Option<BuildKind> {
-    let m = macro_lc.to_lowercase();
-    if m.contains("buildmodule") {
-        if m.contains("ships_s") || m.contains("ships_m") {
-            return Some(BuildKind::Wharf);
-        }
-        if m.contains("ships_l") || m.contains("ships_xl") || m.contains("carrier") {
-            return Some(BuildKind::Shipyard);
-        }
-    }
-    if m.contains("shipyard") {
-        return Some(BuildKind::Shipyard);
-    }
-    if m.contains("wharf") {
-        return Some(BuildKind::Wharf);
-    }
-    None
+/// Classify a macro name as a wharf and/or shipyard build module, returning
+/// `(is_wharf, is_shipyard)` so omni Wharf+Shipyard modules set BOTH flags.
+/// Excludes equipment dock modules (`equip`).
+fn build_module_kind(macro_lc: &str) -> (bool, bool) {
+    build_module_kind_with_class(macro_lc, false)
 }
 
-fn build_pending(e: &BytesStart<'_>, depth: u32, parent_id: Option<u32>) -> Option<Pending> {
+fn build_module_kind_with_class(macro_lc: &str, is_buildmodule_class: bool) -> (bool, bool) {
+    if macro_lc.contains("equip") {
+        return (false, false);
+    }
+    let mut is_wharf = false;
+    let mut is_shipyard = false;
+    if is_buildmodule_class
+        || macro_lc.contains("buildmodule")
+        || macro_lc.contains("_bm_")
+        || macro_lc.starts_with("bm_")
+    {
+        if macro_lc.contains("ships_s")
+            || macro_lc.contains("ships_m")
+            || macro_lc.contains("small")
+            || macro_lc.contains("medium")
+            || has_size_token(macro_lc, "s")
+            || has_size_token(macro_lc, "m")
+        {
+            is_wharf = true;
+        }
+        if macro_lc.contains("ships_l")
+            || macro_lc.contains("ships_xl")
+            || macro_lc.contains("large")
+            || macro_lc.contains("capital")
+            || macro_lc.contains("carrier")
+            || has_size_token(macro_lc, "l")
+            || has_size_token(macro_lc, "xl")
+        {
+            is_shipyard = true;
+        }
+    }
+    if macro_lc.contains("wharf") {
+        is_wharf = true;
+    }
+    if macro_lc.contains("shipyard") {
+        is_shipyard = true;
+    }
+    (is_wharf, is_shipyard)
+}
+
+fn has_size_token(macro_lc: &str, token: &str) -> bool {
+    macro_lc
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part == token)
+}
+
+fn build_pending(e: &BytesStart<'_>, depth: u32, parent_id: Option<EntityId>) -> Option<Pending> {
     let class = attr_str(e, "class")?;
-    let kind = match class.as_str() {
+    let class_lc = class.to_ascii_lowercase();
+    let kind = match class_lc.as_str() {
         "station" => LiveObjectKind::Station,
-        "ship_xs" | "ship_s" => LiveObjectKind::ShipSmall,
+        "ship_xs" => LiveObjectKind::ShipExtraSmall,
+        "ship_s" => LiveObjectKind::ShipSmall,
         "ship_m" => LiveObjectKind::ShipMedium,
         "ship_l" => LiveObjectKind::ShipLarge,
         "ship_xl" => LiveObjectKind::ShipExtraLarge,
@@ -395,33 +614,30 @@ fn build_pending(e: &BytesStart<'_>, depth: u32, parent_id: Option<u32>) -> Opti
     let id_str = attr_str(e, "id")?;
     let id = parse_entity_id(&id_str)?;
     let macro_name = attr_str(e, "macro").unwrap_or_else(|| class.clone());
-    let code = attr_str(e, "code");
-    let owner = attr_str(e, "owner");
-    let name_attr = attr_str(e, "name");
-    let basename_attr = attr_str(e, "basename");
-    // Stations: prefer `name=` if present, else `basename=`.
-    // Ships:    use `name=`. (Ships do not carry `basename=`.)
+    let code = attr_str(e, "code").filter(|s| !s.is_empty());
+    let owner = attr_str(e, "owner").filter(|s| !s.is_empty());
+    let name_attr = attr_str(e, "name").filter(|s| !s.is_empty());
+    let basename_attr = attr_str(e, "basename").filter(|s| !s.is_empty());
+    // Stations: prefer non-empty `name=` if present, else `basename=`.
+    // Ships:    use non-empty `name=`.
     let display_name_ref = name_attr.or(basename_attr);
-    // `nameindex` → trailing roman numeral on generated names ("… I"). The
-    // `job` that prefixes NPC ship names comes from a nested `<source>`, not an
-    // attribute here, so it starts as None and is filled in during the walk.
+    // `nameindex` → trailing roman numeral on generated names ("… I").
     let name_index = attr_str(e, "nameindex").and_then(|s| s.parse().ok());
     // A destroyed hull carries `state="wreck"`; live entities have no state attr.
-    let is_wreck = attr_str(e, "state").as_deref() == Some("wreck");
+    let is_wreck = attr_str(e, "state")
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("wreck"));
 
-    // The station's own macro can already mark it (e.g. the Xenon shipyard,
-    // whose ship-build capability lives in a single fixed macro).
+    // The station's own macro can already mark it (e.g. the Xenon shipyard or
+    // trading stations).
     let (mut is_wharf, mut is_shipyard) = (false, false);
-    // Trading stations are identified by their station macro alone (e.g.
-    // `station_arg_tradestation_base_01_macro`); they carry no build module.
     let mut is_trade = false;
     if kind == LiveObjectKind::Station {
-        match build_module_kind(&macro_name) {
-            Some(BuildKind::Wharf) => is_wharf = true,
-            Some(BuildKind::Shipyard) => is_shipyard = true,
-            None => {}
-        }
-        if macro_name.to_lowercase().contains("tradestation") {
+        let macro_lc = macro_name.to_lowercase();
+        let (w, s) = build_module_kind(&macro_lc);
+        is_wharf |= w;
+        is_shipyard |= s;
+        if is_trade_station_macro(&macro_lc) {
             is_trade = true;
         }
     }
@@ -447,16 +663,23 @@ fn build_pending(e: &BytesStart<'_>, depth: u32, parent_id: Option<u32>) -> Opti
     })
 }
 
-fn parse_entity_id(s: &str) -> Option<u32> {
-    let inner = s.strip_prefix("[0x")?.strip_suffix(']')?;
-    u32::from_str_radix(inner, 16).ok()
+fn parse_entity_id(s: &str) -> Option<EntityId> {
+    let inner = s
+        .strip_prefix("[0x")
+        .or_else(|| s.strip_prefix("[0X"))?
+        .strip_suffix(']')?;
+    u64::from_str_radix(inner, 16).ok()
 }
 
 fn attr_str(e: &BytesStart<'_>, name: &str) -> Option<String> {
     e.attributes()
         .filter_map(Result::ok)
         .find(|a| a.key.as_ref() == name)
-        .map(|a| a.value.into_owned())
+        .map(|a| {
+            a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .map(std::borrow::Cow::into_owned)
+                .unwrap_or_else(|_| a.value.into_owned())
+        })
 }
 
 fn attr_f32(e: &BytesStart<'_>, name: &str) -> Option<f32> {
@@ -467,10 +690,14 @@ fn attr_f32(e: &BytesStart<'_>, name: &str) -> Option<f32> {
 }
 
 fn attr_i64(e: &BytesStart<'_>, name: &str) -> Option<i64> {
-    e.attributes()
+    let attr = e
+        .attributes()
         .filter_map(Result::ok)
-        .find(|a| a.key.as_ref() == name)
-        .and_then(|a| a.value.parse::<i64>().ok())
+        .find(|a| a.key.as_ref() == name)?;
+    let s = attr.value.as_ref();
+    s.parse::<i64>()
+        .ok()
+        .or_else(|| s.parse::<f64>().ok().map(|f| f.round() as i64))
 }
 
 fn build_offer(e: &BytesStart<'_>) -> Option<TradeOffer> {
@@ -635,7 +862,10 @@ mod tests {
 
         let drone = out.iter().find(|r| r.id == 0x200).unwrap();
         assert_eq!(drone.parent_id, Some(0x100));
-        assert_eq!(drone.kind, map_domain::world::LiveObjectKind::ShipSmall);
+        assert_eq!(
+            drone.kind,
+            map_domain::world::LiveObjectKind::ShipExtraSmall
+        );
         // Position is captured relative to drone's own offset (parent-local).
         assert!((drone.position.x - 0.5).abs() < 1e-3);
     }
@@ -978,5 +1208,261 @@ mod tests {
         assert!(drone.trade_offers.is_empty());
         let station = out.iter().find(|r| r.id == 0x100).unwrap();
         assert_eq!(station.trade_offers.len(), 1);
+    }
+
+    #[test]
+    fn parses_64bit_ids_case_insensitive_classes_and_self_closing_entities() {
+        let chunk: &[u8] = br#"<component class="sector" macro="m">
+  <component class="zone">
+    <offset><position x="5000" y="0" z="0"/></offset>
+    <component class="Station" macro="st_mod_01" owner="argon" id="[0x100000001]">
+      <offset><position x="1000" y="0" z="0"/></offset>
+      <component class="SHIP_XS" macro="drone_01" owner="argon" id="[0X100000002]"/>
+    </component>
+  </component>
+</component>"#;
+        let out = parse_sector_chunk(chunk, "m");
+        assert_eq!(out.len(), 2);
+        let st = out.iter().find(|r| r.id == 0x1_0000_0001).unwrap();
+        assert_eq!(st.kind, LiveObjectKind::Station);
+        // Macro-less zone offset (5 km) + station offset (1 km) = 6 km.
+        assert!((st.position.x - 6.0).abs() < 1e-3);
+        assert!(st.zone_has_save_offset);
+
+        let drone = out.iter().find(|r| r.id == 0x1_0000_0002).unwrap();
+        assert_eq!(drone.kind, LiveObjectKind::ShipExtraSmall);
+        assert_eq!(drone.parent_id, Some(0x1_0000_0001));
+        assert!((drone.position.x - 6.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn offset_default_and_nested_construction_offset_do_not_hijack_position() {
+        let chunk: &[u8] = br#"<component class="sector" macro="m">
+  <component class="zone" macro="zone001_static_macro">
+    <offset default="1"/>
+    <component class="station" macro="station_gen_factory_01" id="[0x100]">
+      <offset default="1"/>
+      <construction>
+        <sequence>
+          <entry macro="sw_prod_tibanna_macro">
+            <offset><position x="999000" y="888000" z="777000"/></offset>
+          </entry>
+        </sequence>
+      </construction>
+    </component>
+    <component class="ship_m" macro="ship_m_01" id="[0x200]">
+      <offset><position x="2000" y="3000" z="4000"></position></offset>
+      <movement><offset><position x="500000" y="0" z="0"/></offset></movement>
+    </component>
+  </component>
+</component>"#;
+        let out = parse_sector_chunk(chunk, "m");
+        let st = out.iter().find(|r| r.id == 0x100).unwrap();
+        assert_eq!(
+            st.position,
+            Vec3::ZERO,
+            "nested construction offset must not hijack position"
+        );
+        assert!(
+            !st.zone_has_save_offset,
+            "static zone with <offset default=\"1\"/> must still receive zone_positions"
+        );
+        assert_eq!(
+            st.production_module_macros,
+            vec!["sw_prod_tibanna_macro".to_string()]
+        );
+
+        let ship = out.iter().find(|r| r.id == 0x200).unwrap();
+        assert!((ship.position.x - 2.0).abs() < 1e-3);
+        assert!((ship.position.y - 3.0).abs() < 1e-3);
+        assert!((ship.position.z - 4.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn omni_wharf_shipyard_equip_exclusion_and_mod_station_heuristics() {
+        let chunk: &[u8] = br#"<component class="sector" macro="m">
+  <component class="zone">
+    <component class="station" macro="station_mod_omni_01" id="[0x10]">
+      <offset default="1"/>
+      <component class="buildmodule" macro="buildmodule_gen_ships_s_m_l_xl_macro" id="[0x11]"/>
+      <component class="production" macro="mod_prod_kyber_macro" id="[0x12]"/>
+      <component class="defencemodule" macro="mod_turret_ring_01" id="[0x13]"/>
+    </component>
+    <component class="station" macro="station_arg_equipmentdock_01_macro" id="[0x20]">
+      <offset default="1"/>
+      <component class="buildmodule" macro="buildmodule_gen_equip_ships_s_macro" id="[0x21]"/>
+    </component>
+    <component class="station" macro="station_mod_capital_builder" id="[0x30]">
+      <offset default="1"/>
+      <component class="buildmodule" macro="sw_bm_capital_01_macro" id="[0x31]"/>
+    </component>
+    <component class="station" macro="station_generic_01" id="[0x40]">
+      <offset default="1"/>
+      <construction>
+        <sequence>
+          <entry macro="mod_defense_platform_01_macro"/>
+          <entry macro="mod_tradehub_core_01_macro"/>
+          <entry macro="buildmodule_mod_small_01_macro"/>
+        </sequence>
+      </construction>
+    </component>
+  </component>
+</component>"#;
+        let out = parse_sector_chunk(chunk, "m");
+        let omni = out.iter().find(|r| r.id == 0x10).unwrap();
+        assert!(
+            omni.is_wharf && omni.is_shipyard,
+            "omni module must set BOTH wharf and shipyard"
+        );
+        assert!(omni.is_defence, "defencemodule class must flag is_defence");
+        assert_eq!(omni.production_module_macros, vec!["mod_prod_kyber_macro"]);
+
+        let equip = out.iter().find(|r| r.id == 0x20).unwrap();
+        assert!(
+            !equip.is_wharf && !equip.is_shipyard,
+            "equipment dock must not flag as wharf/shipyard"
+        );
+
+        let cap = out.iter().find(|r| r.id == 0x30).unwrap();
+        assert!(
+            !cap.is_wharf && cap.is_shipyard,
+            "capital buildmodule must flag shipyard"
+        );
+
+        let seq_st = out.iter().find(|r| r.id == 0x40).unwrap();
+        assert!(
+            seq_st.is_defence,
+            "US-spelled defense entry must flag is_defence"
+        );
+        assert!(seq_st.is_trade, "tradehub entry must flag is_trade");
+        assert!(
+            seq_st.is_wharf && !seq_st.is_shipyard,
+            "small token must flag wharf"
+        );
+    }
+
+    #[test]
+    fn docked_carrier_does_not_contaminate_host_factory_and_nested_attrs_stay_scoped() {
+        let chunk: &[u8] = br#"<component class="sector" macro="m">
+  <component class="zone">
+    <component class="station" macro="station_gen_factory_01" owner="argon" id="[0x100]">
+      <offset default="1"/>
+      <connections>
+        <component class="ship_xl" macro="ship_arg_xl_carrier_01" owner="argon" id="[0x200]">
+          <offset default="1"/>
+          <component class="buildmodule" macro="buildmodule_gen_ships_s_macro" id="[0x201]"/>
+          <component class="npc" id="[0x202]">
+            <source job="npc_pilot_should_not_leak" class="job"/>
+          </component>
+          <source job="argon_carrier_patrol" class="job"/>
+        </component>
+        <component class="buildstorage" id="[0x300]">
+          <trade><offers><production>
+            <trade id="[0x1]" buyer="[0x300]" ware="hullparts" price="250.5" amount="100.0"/>
+          </production></offers></trade>
+        </component>
+      </connections>
+      <trade>
+        <offers>
+          <production>
+            <offers><trade id="[0x2]" seller="[0x100]" ware="energycells" price="16.4" amount="500.6" desired="1000.2"/></offers>
+          </production>
+        </offers>
+      </trade>
+    </component>
+  </component>
+</component>"#;
+        let out = parse_sector_chunk(chunk, "m");
+        let factory = out.iter().find(|r| r.id == 0x100).unwrap();
+        assert!(
+            !factory.is_wharf && !factory.is_shipyard,
+            "docked carrier buildmodule must NOT contaminate host factory"
+        );
+        assert_eq!(factory.job, None);
+        // Only the station's own offer should be recorded (not buildstorage's), with float fallback.
+        assert_eq!(factory.trade_offers.len(), 1);
+        assert_eq!(factory.trade_offers[0].ware_id, "energycells");
+        assert_eq!(factory.trade_offers[0].price, 16);
+        assert_eq!(factory.trade_offers[0].amount, 501);
+        assert_eq!(factory.trade_offers[0].desired, 1000);
+
+        let carrier = out.iter().find(|r| r.id == 0x200).unwrap();
+        assert_eq!(
+            carrier.job.as_deref(),
+            Some("argon_carrier_patrol"),
+            "nested npc <source job> must not hijack carrier job"
+        );
+    }
+
+    #[test]
+    fn unescapes_xml_entities_and_filters_empty_name_before_basename() {
+        let chunk: &[u8] = br#"<component class="sector" macro="m">
+  <component class="station" macro="st" name="" basename="Hatikvah&apos;s &amp; &quot;Friends&quot;" id="[0x10]">
+    <offset default="1"/>
+  </component>
+  <component class="ship_s" macro="sh" name="Rock &amp; Roll &lt;1&gt;" id="[0x20]">
+    <offset default="1"/>
+  </component>
+</component>"#;
+        let out = parse_sector_chunk(chunk, "m");
+        let st = out.iter().find(|r| r.id == 0x10).unwrap();
+        assert_eq!(
+            st.display_name_ref.as_deref(),
+            Some("Hatikvah's & \"Friends\"")
+        );
+        let sh = out.iter().find(|r| r.id == 0x20).unwrap();
+        assert_eq!(sh.display_name_ref.as_deref(), Some("Rock & Roll <1>"));
+    }
+
+    #[test]
+    fn captures_dynamic_md_gates_with_id_position_and_connected_target() {
+        let chunk: &[u8] = br#"<component class="sector" macro="swi_sector_01">
+  <component class="zone" macro="tempzone">
+    <offset><position x="50000" y="0" z="-20000"/></offset>
+    <connections>
+      <connection connection="gates">
+        <component class="gate" macro="Props_Gates_Mod_Gate_01" id="[0x100000010]">
+          <offset><position x="1000" y="2000" z="3000"/></offset>
+          <object active="1"/>
+          <connections>
+            <connection connection="gate_a" id="[0x100000011]">
+              <connected connection="[0x200000011]"/>
+            </connection>
+          </connections>
+        </component>
+      </connection>
+      <connection connection="gates">
+        <component class="gate" macro="Props_Gates_Mod_Gate_02" id="[0x100000020]">
+          <offset><position x="-4000" y="0" z="5000"/></offset>
+          <object active="0"/>
+          <connections>
+            <connection connection="gate_b" id="[0x100000021]">
+              <connected connection="[0x300000021]"/>
+            </connection>
+          </connections>
+        </component>
+      </connection>
+    </connections>
+  </component>
+</component>"#;
+        let res = parse_sector_chunk_full(chunk, "swi_sector_01");
+        assert_eq!(res.gates.len(), 2);
+
+        let g1 = res.gates.iter().find(|g| g.id == 0x1_0000_0010).unwrap();
+        assert_eq!(g1.gate_conn, "gates");
+        assert_eq!(g1.macro_name, "props_gates_mod_gate_01");
+        assert_eq!(g1.connected_id, Some(0x2_0000_0011));
+        assert!(g1.zone_has_save_offset);
+        assert!((g1.position.x - 51.0).abs() < 1e-3);
+        assert!((g1.position.y - 2.0).abs() < 1e-3);
+        assert!((g1.position.z - (-17.0)).abs() < 1e-3);
+        assert_eq!(g1.state.explicit_active, Some(true));
+        assert!(g1.state.has_connected);
+
+        let g2 = res.gates.iter().find(|g| g.id == 0x1_0000_0020).unwrap();
+        assert_eq!(g2.gate_conn, "gates");
+        assert_eq!(g2.connected_id, Some(0x3_0000_0021));
+        assert!((g2.position.x - 46.0).abs() < 1e-3);
+        assert_eq!(g2.state.explicit_active, Some(false));
     }
 }

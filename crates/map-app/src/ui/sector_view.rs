@@ -2728,6 +2728,7 @@ mod tests {
                     faction: None,
                     name: "North Gate".into(),
                     rotation: None,
+                    is_inactive: false,
                     details: vec![],
                 },
                 StaticObject {
@@ -2737,6 +2738,7 @@ mod tests {
                     faction: None,
                     name: "South Superhighway".into(),
                     rotation: None,
+                    is_inactive: false,
                     details: vec![],
                 },
                 StaticObject {
@@ -2746,6 +2748,7 @@ mod tests {
                     faction: None,
                     name: "Anomaly".into(),
                     rotation: None,
+                    is_inactive: false,
                     details: vec![],
                 },
                 StaticObject {
@@ -2755,6 +2758,7 @@ mod tests {
                     faction: None,
                     name: "Ore Belt".into(),
                     rotation: None,
+                    is_inactive: false,
                     details: vec![],
                 },
             ],
@@ -2837,6 +2841,7 @@ mod tests {
                     faction: None,
                     name: "Helium Cloud".into(),
                     rotation: None,
+                    is_inactive: false,
                     details: vec![],
                 },
                 StaticObject {
@@ -2846,6 +2851,7 @@ mod tests {
                     faction: None,
                     name: "Spatial Anomaly".into(),
                     rotation: None,
+                    is_inactive: false,
                     details: vec![],
                 },
             ],
@@ -2881,6 +2887,7 @@ mod tests {
                     faction: None,
                     name: "East Gate".into(),
                     rotation: None,
+                    is_inactive: false,
                     details: vec![],
                 },
                 StaticObject {
@@ -2890,6 +2897,7 @@ mod tests {
                     faction: None,
                     name: "West Superhighway Out".into(),
                     rotation: None,
+                    is_inactive: false,
                     details: vec![("Direction".into(), "Outbound".into())],
                 },
                 StaticObject {
@@ -2899,6 +2907,7 @@ mod tests {
                     faction: None,
                     name: "South Superhighway In".into(),
                     rotation: None,
+                    is_inactive: false,
                     details: vec![("Direction".into(), "Inbound".into())],
                 },
             ],
@@ -2968,6 +2977,7 @@ mod tests {
                     faction: None,
                     name: "Active Gate".into(),
                     rotation: None,
+                    is_inactive: false,
                     details: vec![("Status".into(), "Active".into())],
                 },
                 StaticObject {
@@ -2977,6 +2987,7 @@ mod tests {
                     faction: None,
                     name: "Dormant Gate".into(),
                     rotation: None,
+                    is_inactive: true,
                     details: vec![("Status".into(), "Inactive".into())],
                 },
             ],

@@ -211,6 +211,7 @@ impl Universe {
                     continue;
                 };
                 let is_active = effective.get(key).copied().unwrap_or(true);
+                obj.is_inactive = !is_active;
                 obj.details
                     .retain(|(k, _)| !k.eq_ignore_ascii_case("Status"));
                 if !is_active {
@@ -416,6 +417,7 @@ mod tests {
             faction: None,
             name: "Gate → Hatikvah's Choice I".into(),
             rotation: None,
+            is_inactive: true,
             details: vec![("Status".into(), "Inactive".into())],
         });
         u.sectors[1].static_objects.push(StaticObject {
@@ -425,6 +427,7 @@ mod tests {
             faction: None,
             name: "Gate → Argon Prime".into(),
             rotation: None,
+            is_inactive: true,
             details: vec![("Status".into(), "Inactive".into())],
         });
         u.connections[0].active = false;

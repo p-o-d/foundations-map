@@ -1,6 +1,6 @@
 //! Shared types for the parallel save parser.
 
-use map_domain::world::{LiveGateState, LiveObjectKind, TradeOffer};
+use map_domain::world::{EntityId, LiveGateState, LiveObjectKind, TradeOffer};
 use std::ops::Range;
 
 /// Map sector_macro (lowercase) → faction owner string from `<sector owner="...">`.
@@ -19,31 +19,35 @@ pub struct SectorChunk {
 /// Caller resolves `sector_macro` → SectorId and `owner` → FactionId.
 #[derive(Debug, Clone)]
 pub struct EntityRecord {
-    pub id: u32, // parsed from "[0xHEX]"
-    pub parent_id: Option<u32>,
+    pub id: EntityId, // parsed from "[0xHEX]"
+    pub parent_id: Option<EntityId>,
     pub macro_name: String,
     pub code: Option<String>,
     pub kind: LiveObjectKind,
     pub owner: Option<String>,
     /// Sum of the offsets from the nearest enclosing zone down to this entity,
-    /// in km — i.e. the position relative to that zone. `merge` adds
+    /// in km. If `zone_has_save_offset` is `false`, `merge` adds
     /// `zone_positions[zone_macro]` to reach the true sector-relative position.
     pub position: glam::Vec3, // km (metres / 1000)
     pub sector_macro: String, // lowercase
     /// Lowercase macro of the nearest enclosing `<component class="zone">`, used
     /// to look up the zone's sector-relative position. `None` if no zone ancestor.
     pub zone_macro: Option<String>,
+    /// `true` if the nearest enclosing zone carried an explicit `<offset><position .../>`
+    /// in the savegame (so `position` already includes the zone's sector offset
+    /// and `merge` must NOT double-count `zone_positions[zone_macro]`).
+    pub zone_has_save_offset: bool,
     pub trade_offers: Vec<TradeOffer>,
     pub display_name_ref: Option<String>,
-    /// All distinct `prod_*` macros (lowercase, in construction order) on a station.
+    /// All distinct production-module macros (lowercase, in construction order) on a station.
     pub production_module_macros: Vec<String>,
     /// Station carries a wharf build-module (builds S/M ships).
     pub is_wharf: bool,
     /// Station carries a shipyard build-module (builds L/XL ships / carriers).
     pub is_shipyard: bool,
-    /// Station macro identifies it as a trading station (`tradestation`).
+    /// Station macro identifies it as a trading station (`tradestation`, etc.).
     pub is_trade: bool,
-    /// Station carries `defence_*` modules in its construction sequence.
+    /// Station carries defence modules in its construction sequence or components.
     pub is_defence: bool,
     /// `nameindex` attribute → trailing roman numeral on generated names.
     pub name_index: Option<u32>,
@@ -53,11 +57,17 @@ pub struct EntityRecord {
     pub is_wreck: bool,
 }
 
-/// Live gate state extracted from one `<component class="gate">` inside a sector chunk.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Live gate record extracted from one `<component class="gate">` inside a sector chunk.
+#[derive(Debug, Clone, PartialEq)]
 pub struct GateRecord {
+    pub id: EntityId,
     pub sector_macro: String, // lowercase
     pub gate_conn: String,    // lowercase e.g. "connection_clustergate008to704"
+    pub macro_name: String,   // lowercase e.g. "props_gates_anc_gate_anim_macro"
+    pub position: glam::Vec3, // km (zone-relative until merge_gates adds zone_positions)
+    pub zone_macro: Option<String>,
+    pub zone_has_save_offset: bool,
+    pub connected_id: Option<EntityId>,
     pub state: LiveGateState,
 }
 
@@ -86,7 +96,7 @@ mod tests {
     #[test]
     fn entity_record_constructs() {
         let e = EntityRecord {
-            id: 0x100,
+            id: 0x1_0000_0100,
             parent_id: None,
             macro_name: "station_arg_factory_01".into(),
             code: Some("YIB-942".into()),
@@ -95,6 +105,7 @@ mod tests {
             position: glam::Vec3::new(0.0, 0.0, 0.0),
             sector_macro: "cluster_01_sector001_macro".into(),
             zone_macro: None,
+            zone_has_save_offset: false,
             trade_offers: vec![],
             display_name_ref: Some("{20102,1701}".into()),
             production_module_macros: vec![],
@@ -106,7 +117,7 @@ mod tests {
             job: None,
             is_wreck: false,
         };
-        assert_eq!(e.id, 0x100);
+        assert_eq!(e.id, 0x1_0000_0100);
         assert_eq!(e.display_name_ref.as_deref(), Some("{20102,1701}"));
         assert!(e.trade_offers.is_empty());
         assert!(e.production_module_macros.is_empty());

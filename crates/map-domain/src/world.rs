@@ -2,10 +2,11 @@ use crate::ids::{FactionId, SectorId};
 use glam::Vec3;
 use std::collections::{HashMap, HashSet};
 
-pub type EntityId = u32;
+pub type EntityId = u64;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveObjectKind {
+    ShipExtraSmall,
     ShipSmall,
     ShipMedium,
     ShipLarge,
@@ -29,6 +30,20 @@ pub struct PositionUpdate {
 pub struct LiveGateState {
     pub explicit_active: Option<bool>,
     pub has_connected: bool,
+}
+
+/// Full live gate record parsed from a savegame, preserving identity, macro,
+/// sector-relative position (km), and `<connected connection="[0x...]"/>` target
+/// so dynamic MD-created gates do not collide on generic connection names.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveGateRecord {
+    pub id: EntityId,
+    pub sector_macro: String,
+    pub gate_conn: String,
+    pub macro_name: String,
+    pub position: Vec3,
+    pub connected_id: Option<EntityId>,
+    pub state: LiveGateState,
 }
 
 #[derive(Debug, Default)]
@@ -60,10 +75,11 @@ pub struct World {
     /// Stations carrying a shipyard build-module (builds L/XL ships / carriers).
     /// Drives the "Shipyards" map filter.
     pub shipyard_stations: HashSet<EntityId>,
-    /// Trading stations (station macro contains `tradestation`). Drives the
+    /// Trading stations (station macro contains `tradestation` etc.). Drives the
     /// "Trade stations" map filter.
     pub trade_stations: HashSet<EntityId>,
-    /// Stations carrying `defence_*` modules in their construction sequence.
+    /// Stations carrying `defence_*` modules in their construction sequence or
+    /// `class="defencemodule"` sub-components.
     /// Used as a naming fallback ("Defence Platform") when no explicit name,
     /// build module, trade macro, or production module applies.
     pub defence_stations: HashSet<EntityId>,
@@ -81,11 +97,55 @@ pub struct World {
     /// Live gate state deltas parsed from the savegame, keyed by
     /// `(sector_macro_lowercase, gate_connection_name_lowercase)`.
     pub gate_states: HashMap<(String, String), LiveGateState>,
+    /// Full live gate records parsed from the savegame (including dynamic MD
+    /// gates whose connection names may collide on `"gates"` / `"space"`).
+    pub live_gates: Vec<LiveGateRecord>,
+    /// Number of parsed entities dropped because their `sector_macro` was not
+    /// present in the loaded `Universe::sector_macros`.
+    pub unmapped_sector_entities: usize,
+    /// Sorted list of distinct unmapped `sector_macro` strings seen in the save.
+    pub unmapped_sector_macros: Vec<String>,
+    /// Newly allocated `(FactionId, faction_name_lowercase)` pairs discovered
+    /// while merging the savegame, so callers can merge them cleanly into
+    /// `Universe` without cross-thread ID aliasing.
+    pub new_factions: Vec<(FactionId, String)>,
 }
 
 impl World {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Pre-allocate core entity maps for `entity_count` entities to avoid
+    /// repeated rehashing when merging large/modded saves.
+    pub fn with_capacity(entity_count: usize) -> Self {
+        Self {
+            names: HashMap::with_capacity(entity_count),
+            positions: HashMap::with_capacity(entity_count),
+            velocities: HashMap::new(),
+            factions: HashMap::with_capacity(entity_count),
+            kinds: HashMap::with_capacity(entity_count),
+            sectors: HashMap::with_capacity(entity_count),
+            sector_idx: HashMap::with_capacity(128),
+            parents: HashMap::with_capacity(entity_count / 4),
+            children: HashMap::with_capacity(entity_count / 8),
+            codes: HashMap::with_capacity(entity_count),
+            trade_offers: HashMap::new(),
+            display_name_refs: HashMap::with_capacity(entity_count / 2),
+            production_modules: HashMap::new(),
+            wharf_stations: HashSet::new(),
+            shipyard_stations: HashSet::new(),
+            trade_stations: HashSet::new(),
+            defence_stations: HashSet::new(),
+            name_index: HashMap::new(),
+            entity_jobs: HashMap::new(),
+            wreck_entities: HashSet::new(),
+            gate_states: HashMap::new(),
+            live_gates: Vec::new(),
+            unmapped_sector_entities: 0,
+            unmapped_sector_macros: Vec::new(),
+            new_factions: Vec::new(),
+        }
     }
 
     pub fn insert_entity(
@@ -105,12 +165,42 @@ impl World {
             self.factions.insert(id, f);
         }
         self.positions.insert(id, position);
-        self.sectors.insert(id, sector);
-        self.sector_idx.entry(sector).or_default().push(id);
-        if let Some(p) = parent {
-            self.parents.insert(id, p);
-            self.children.entry(p).or_default().push(id);
+
+        let old_sector = self.sectors.insert(id, sector);
+        match old_sector {
+            None => {
+                self.sector_idx.entry(sector).or_default().push(id);
+            }
+            Some(old) if old != sector => {
+                if let Some(list) = self.sector_idx.get_mut(&old) {
+                    list.retain(|&e| e != id);
+                }
+                let list = self.sector_idx.entry(sector).or_default();
+                if !list.contains(&id) {
+                    list.push(id);
+                }
+            }
+            Some(_) => {}
         }
+
+        let old_parent = match parent {
+            Some(p) => self.parents.insert(id, p),
+            None => self.parents.remove(&id),
+        };
+        if old_parent != parent {
+            if let Some(old_p) = old_parent
+                && let Some(list) = self.children.get_mut(&old_p)
+            {
+                list.retain(|&e| e != id);
+            }
+            if let Some(p) = parent {
+                let list = self.children.entry(p).or_default();
+                if old_parent.is_none() || !list.contains(&id) {
+                    list.push(id);
+                }
+            }
+        }
+
         if let Some(c) = code {
             self.codes.insert(id, c);
         }
@@ -347,6 +437,69 @@ mod tests {
         assert_eq!(offers[1].ware_id, "medicalsupplies");
         assert!(w.trade_offers_of(999).is_empty());
     }
+
+    #[test]
+    fn entity_id_supports_64_bit_values_and_insert_deduplicates() {
+        let mut w = World::with_capacity(4);
+        let id_hi: EntityId = 0x1_0000_0001;
+        let parent_hi: EntityId = 0x1_0000_0000;
+        w.insert_entity(
+            parent_hi,
+            "station".into(),
+            LiveObjectKind::Station,
+            Some(FactionId(1)),
+            Vec3::ZERO,
+            sector_a(),
+            None,
+            None,
+        );
+        w.insert_entity(
+            id_hi,
+            "drone".into(),
+            LiveObjectKind::ShipExtraSmall,
+            Some(FactionId(1)),
+            Vec3::ZERO,
+            sector_a(),
+            Some(parent_hi),
+            None,
+        );
+        // Re-inserting same ID in same sector & parent must not create duplicates.
+        w.insert_entity(
+            id_hi,
+            "drone".into(),
+            LiveObjectKind::ShipExtraSmall,
+            Some(FactionId(1)),
+            Vec3::new(1.0, 0.0, 0.0),
+            sector_a(),
+            Some(parent_hi),
+            None,
+        );
+        assert_eq!(w.entities_in_sector(sector_a()).len(), 2);
+        assert_eq!(w.children_of(parent_hi), &[id_hi]);
+        // Re-inserting in a different sector moves it cleanly without duplicates.
+        w.insert_entity(
+            id_hi,
+            "drone".into(),
+            LiveObjectKind::ShipExtraSmall,
+            Some(FactionId(1)),
+            Vec3::new(2.0, 0.0, 0.0),
+            sector_b(),
+            None,
+            None,
+        );
+        assert_eq!(w.entities_in_sector(sector_a()), &[parent_hi]);
+        assert_eq!(w.entities_in_sector(sector_b()), &[id_hi]);
+        assert!(w.children_of(parent_hi).is_empty());
+        assert_eq!(w.parent_of(id_hi), None);
+    }
+}
+
+/// One extension/DLC entry listed under `<info><patches><patch .../>` in a savegame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavePatch {
+    pub extension_id: String,
+    pub version: String,
+    pub name: String,
 }
 
 /// Metadata for a single X4 save-game snapshot.
@@ -354,16 +507,22 @@ mod tests {
 pub struct SnapshotMeta {
     pub path: std::path::PathBuf,
     pub mtime: std::time::SystemTime,
-    pub game_time_seconds: f32,
+    pub game_time_seconds: f64,
     pub player_money: u64,
     pub player_location_name: String,
     /// `<game version="X" build="Y">` joined as `"X.Y"`. Empty if unknown.
     pub game_version: String,
+    /// Extensions/DLCs recorded in `<info><patches><patch .../>`.
+    pub patches: Vec<SavePatch>,
+    /// `true` when `<game modified="1"/>` (or `"true"`).
+    pub is_modified: bool,
+    /// Active galaxy macro from `<universe><component class="galaxy" macro="..."/>` (lowercased).
+    pub galaxy_macro: Option<String>,
 }
 
 #[cfg(test)]
 mod snapshot_meta_tests {
-    use super::SnapshotMeta;
+    use super::{SavePatch, SnapshotMeta};
 
     #[test]
     fn snapshot_meta_construction() {
@@ -374,8 +533,18 @@ mod snapshot_meta_tests {
             player_money: 40000,
             player_location_name: "Argon Prime".into(),
             game_version: "800.580735".into(),
+            patches: vec![SavePatch {
+                extension_id: "ego_dlc_split".into(),
+                version: "800".into(),
+                name: "Split Vendetta".into(),
+            }],
+            is_modified: true,
+            galaxy_macro: Some("xu_ep2_universe_macro".into()),
         };
         assert_eq!(m.player_money, 40000);
-        assert!((m.game_time_seconds - 1734.285).abs() < 1e-3);
+        assert!((m.game_time_seconds - 1734.285).abs() < 1e-6);
+        assert!(m.is_modified);
+        assert_eq!(m.patches.len(), 1);
+        assert_eq!(m.galaxy_macro.as_deref(), Some("xu_ep2_universe_macro"));
     }
 }

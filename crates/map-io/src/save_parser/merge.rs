@@ -1,27 +1,54 @@
 //! Stage 4: merge per-worker entity records into a single `World`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use map_domain::ids::{FactionId, SectorId};
-use map_domain::world::World;
+use map_domain::world::{LiveGateRecord, World};
 
 use super::types::{EntityRecord, GateRecord};
 
-/// Populate `world.gate_states` from per-sector Stage 3 gate records.
-pub fn merge_gates(world: &mut World, gate_batches: Vec<Vec<GateRecord>>) {
+/// Populate `world.gate_states` AND `world.live_gates` from per-sector Stage 3
+/// gate records, resolving static zone offsets via `zone_positions` when the
+/// enclosing zone did not carry an explicit save offset.
+pub fn merge_gates(
+    world: &mut World,
+    gate_batches: Vec<Vec<GateRecord>>,
+    zone_positions: &HashMap<String, (f32, f32, f32)>,
+) {
     for batch in gate_batches {
         for g in batch {
-            world
-                .gate_states
-                .insert((g.sector_macro, g.gate_conn), g.state);
+            let zone_off = if g.zone_has_save_offset {
+                glam::Vec3::ZERO
+            } else {
+                g.zone_macro
+                    .as_ref()
+                    .and_then(|z| zone_positions.get(z))
+                    .map(|(x, y, z)| glam::Vec3::new(x / 1000.0, y / 1000.0, z / 1000.0))
+                    .unwrap_or(glam::Vec3::ZERO)
+            };
+            if !g.gate_conn.is_empty() {
+                world
+                    .gate_states
+                    .insert((g.sector_macro.clone(), g.gate_conn.clone()), g.state);
+            }
+            world.live_gates.push(LiveGateRecord {
+                id: g.id,
+                sector_macro: g.sector_macro,
+                gate_conn: g.gate_conn,
+                macro_name: g.macro_name,
+                position: g.position + zone_off,
+                connected_id: g.connected_id,
+                state: g.state,
+            });
         }
     }
 }
 
 /// Combine all per-worker entity lists into a single `World`. Resolves each
-/// record's `sector_macro` via `sector_macros` (drops records whose sector
-/// isn't known). For new owner strings not already present in `faction_strings`,
-/// allocates the next FactionId from `next_faction_id` and inserts the mapping.
+/// record's `sector_macro` via `sector_macros` (recording unmapped entity counts
+/// and sector macros). For new owner strings not already present in
+/// `faction_strings`, allocates the next FactionId from `next_faction_id`,
+/// inserts the mapping, and records `(FactionId, name)` in `world.new_factions`.
 pub fn merge(
     batches: Vec<Vec<EntityRecord>>,
     sector_macros: Option<&HashMap<String, SectorId>>,
@@ -29,21 +56,38 @@ pub fn merge(
     faction_strings: &mut HashMap<String, FactionId>,
     next_faction_id: &mut u32,
 ) -> World {
-    let mut world = World::new();
+    let total_records: usize = batches.iter().map(Vec::len).sum();
     let Some(sector_macros) = sector_macros else {
+        let mut world = World::new();
+        let mut unmapped_set: HashSet<String> = HashSet::new();
+        for batch in batches {
+            for r in batch {
+                world.unmapped_sector_entities += 1;
+                unmapped_set.insert(r.sector_macro);
+            }
+        }
+        let mut unmapped: Vec<String> = unmapped_set.into_iter().collect();
+        unmapped.sort();
+        world.unmapped_sector_macros = unmapped;
         return world;
     };
+
+    let mut world = World::with_capacity(total_records);
+    let mut unmapped_set: HashSet<String> = HashSet::new();
 
     for batch in batches {
         for r in batch {
             let Some(&sec_id) = sector_macros.get(&r.sector_macro) else {
+                world.unmapped_sector_entities += 1;
+                unmapped_set.insert(r.sector_macro);
                 continue;
             };
             let faction = r.owner.map(|name| {
                 let name = name.to_lowercase();
-                *faction_strings.entry(name).or_insert_with(|| {
+                *faction_strings.entry(name.clone()).or_insert_with(|| {
                     let id = FactionId(*next_faction_id);
                     *next_faction_id += 1;
+                    world.new_factions.push((id, name));
                     id
                 })
             });
@@ -53,17 +97,19 @@ pub fn merge(
             let production_module_macros = r.production_module_macros;
             let (is_wharf, is_shipyard, is_trade, is_defence) =
                 (r.is_wharf, r.is_shipyard, r.is_trade, r.is_defence);
-            // Add the enclosing zone's sector-relative position (km) so live
-            // objects share the same frame as static gates. Named static zones
-            // carry a zero save offset and get their position from here; dynamic
-            // zones (e.g. tempzone) carry their offset in `r.position` already
-            // and are absent from `zone_positions`, so this adds nothing.
-            let zone_off = r
-                .zone_macro
-                .as_ref()
-                .and_then(|z| zone_positions.get(z))
-                .map(|(x, y, z)| glam::Vec3::new(x / 1000.0, y / 1000.0, z / 1000.0))
-                .unwrap_or(glam::Vec3::ZERO);
+            // Add the enclosing zone's sector-relative position (km) ONLY when
+            // the zone did NOT already carry an explicit save offset (e.g.
+            // `<offset default="1"/>`), preventing double-counting on relocated
+            // or dynamic zones.
+            let zone_off = if r.zone_has_save_offset {
+                glam::Vec3::ZERO
+            } else {
+                r.zone_macro
+                    .as_ref()
+                    .and_then(|z| zone_positions.get(z))
+                    .map(|(x, y, z)| glam::Vec3::new(x / 1000.0, y / 1000.0, z / 1000.0))
+                    .unwrap_or(glam::Vec3::ZERO)
+            };
             world.insert_entity(
                 entity_id,
                 r.macro_name,
@@ -85,21 +131,29 @@ pub fn merge(
                     entity_id,
                     production_module_macros
                         .into_iter()
-                        .map(|m| m.to_lowercase())
+                        .map(|m| {
+                            if m.bytes().any(|b| b.is_ascii_uppercase()) {
+                                m.to_lowercase()
+                            } else {
+                                m
+                            }
+                        })
                         .collect(),
                 );
             }
-            if is_wharf {
-                world.wharf_stations.insert(entity_id);
-            }
-            if is_shipyard {
-                world.shipyard_stations.insert(entity_id);
-            }
-            if is_trade {
-                world.trade_stations.insert(entity_id);
-            }
-            if is_defence {
-                world.defence_stations.insert(entity_id);
+            if !r.is_wreck {
+                if is_wharf {
+                    world.wharf_stations.insert(entity_id);
+                }
+                if is_shipyard {
+                    world.shipyard_stations.insert(entity_id);
+                }
+                if is_trade {
+                    world.trade_stations.insert(entity_id);
+                }
+                if is_defence {
+                    world.defence_stations.insert(entity_id);
+                }
             }
             if let Some(ni) = r.name_index {
                 world.name_index.insert(entity_id, ni);
@@ -111,6 +165,11 @@ pub fn merge(
                 world.wreck_entities.insert(entity_id);
             }
         }
+    }
+    if !unmapped_set.is_empty() {
+        let mut unmapped: Vec<String> = unmapped_set.into_iter().collect();
+        unmapped.sort();
+        world.unmapped_sector_macros = unmapped;
     }
     world
 }
@@ -137,6 +196,7 @@ mod tests {
                 position: glam::Vec3::ZERO,
                 sector_macro: "sa".into(),
                 zone_macro: None,
+                zone_has_save_offset: false,
                 trade_offers: vec![],
                 display_name_ref: None,
                 production_module_macros: vec![],
@@ -158,6 +218,7 @@ mod tests {
                 position: glam::Vec3::ZERO,
                 sector_macro: "sa".into(),
                 zone_macro: None,
+                zone_has_save_offset: false,
                 trade_offers: vec![],
                 display_name_ref: None,
                 production_module_macros: vec![],
@@ -196,6 +257,7 @@ mod tests {
             position: glam::Vec3::ZERO,
             sector_macro: "unknown".into(),
             zone_macro: None,
+            zone_has_save_offset: false,
             trade_offers: vec![],
             display_name_ref: None,
             production_module_macros: vec![],
@@ -227,6 +289,7 @@ mod tests {
             position: glam::Vec3::ZERO,
             sector_macro: "anything".into(),
             zone_macro: None,
+            zone_has_save_offset: false,
             trade_offers: vec![],
             display_name_ref: None,
             production_module_macros: vec![],
@@ -258,6 +321,7 @@ mod tests {
             position: glam::Vec3::ZERO,
             sector_macro: "sa".into(),
             zone_macro: None,
+            zone_has_save_offset: false,
             trade_offers: vec![TradeOffer {
                 ware_id: "energycells".into(),
                 direction: TradeDirection::Buy,
@@ -299,6 +363,7 @@ mod tests {
             position: glam::Vec3::ZERO,
             sector_macro: "sa".into(),
             zone_macro: None,
+            zone_has_save_offset: false,
             trade_offers: vec![],
             display_name_ref: None,
             production_module_macros: vec![
@@ -343,6 +408,7 @@ mod tests {
                 position: glam::Vec3::ZERO,
                 sector_macro: "sa".into(),
                 zone_macro: None,
+                zone_has_save_offset: false,
                 trade_offers: vec![],
                 display_name_ref: None,
                 production_module_macros: vec![],
@@ -364,6 +430,7 @@ mod tests {
                 position: glam::Vec3::ZERO,
                 sector_macro: "sa".into(),
                 zone_macro: None,
+                zone_has_save_offset: false,
                 trade_offers: vec![],
                 display_name_ref: None,
                 production_module_macros: vec![],
@@ -400,6 +467,7 @@ mod tests {
                 position: glam::Vec3::ZERO,
                 sector_macro: "sa".into(),
                 zone_macro: None,
+                zone_has_save_offset: false,
                 trade_offers: vec![],
                 display_name_ref: None,
                 production_module_macros: vec![],
@@ -421,6 +489,7 @@ mod tests {
                 position: glam::Vec3::ZERO,
                 sector_macro: "sa".into(),
                 zone_macro: None,
+                zone_has_save_offset: false,
                 trade_offers: vec![],
                 display_name_ref: None,
                 production_module_macros: vec![],
@@ -455,6 +524,7 @@ mod tests {
             position: glam::Vec3::ZERO,
             sector_macro: "sa".into(),
             zone_macro: None,
+            zone_has_save_offset: false,
             trade_offers: vec![],
             display_name_ref: Some("{20101,122701}".into()),
             production_module_macros: vec![],
@@ -476,5 +546,210 @@ mod tests {
             world.display_name_refs.get(&0x55).map(String::as_str),
             Some("{20101,122701}")
         );
+    }
+
+    #[test]
+    fn zone_offset_not_double_counted_when_zone_has_save_offset() {
+        let mut sm = HashMap::new();
+        sm.insert("sa".into(), SectorId(1));
+        let mut zp = HashMap::new();
+        // Static zone table says zone_a is at (100_000 m, 0, 0) = (100 km, 0, 0).
+        zp.insert("zone_a".into(), (100_000.0, 0.0, 0.0));
+        let mut fs = HashMap::new();
+        let mut next = 1u32;
+
+        let records = vec![
+            // Static zone (<offset default="1"/>): zone_has_save_offset = false -> add 100 km.
+            EntityRecord {
+                id: 0x1_0000_0001,
+                parent_id: None,
+                macro_name: "st_static".into(),
+                code: None,
+                kind: LiveObjectKind::Station,
+                owner: Some("mod_faction".into()),
+                position: glam::Vec3::new(5.0, 0.0, 0.0),
+                sector_macro: "sa".into(),
+                zone_macro: Some("zone_a".into()),
+                zone_has_save_offset: false,
+                trade_offers: vec![],
+                display_name_ref: None,
+                production_module_macros: vec![],
+                is_wharf: false,
+                is_shipyard: false,
+                is_trade: false,
+                is_defence: false,
+                name_index: None,
+                job: None,
+                is_wreck: false,
+            },
+            // Relocated zone with explicit save offset already folded into position -> do NOT add 100 km again!
+            EntityRecord {
+                id: 0x1_0000_0002,
+                parent_id: None,
+                macro_name: "st_relocated".into(),
+                code: None,
+                kind: LiveObjectKind::Station,
+                owner: Some("mod_faction".into()),
+                position: glam::Vec3::new(105.0, 0.0, 0.0),
+                sector_macro: "sa".into(),
+                zone_macro: Some("zone_a".into()),
+                zone_has_save_offset: true,
+                trade_offers: vec![],
+                display_name_ref: None,
+                production_module_macros: vec![],
+                is_wharf: false,
+                is_shipyard: false,
+                is_trade: false,
+                is_defence: false,
+                name_index: None,
+                job: None,
+                is_wreck: false,
+            },
+        ];
+
+        let world = merge(vec![records], Some(&sm), &zp, &mut fs, &mut next);
+        assert!((world.positions[&0x1_0000_0001].x - 105.0).abs() < 1e-3);
+        assert!((world.positions[&0x1_0000_0002].x - 105.0).abs() < 1e-3);
+        // Newly discovered faction recorded once in world.new_factions!
+        assert_eq!(
+            world.new_factions,
+            vec![(FactionId(1), "mod_faction".into())]
+        );
+    }
+
+    #[test]
+    fn wrecked_stations_excluded_from_station_sets_and_unmapped_sectors_tracked() {
+        let mut sm = HashMap::new();
+        sm.insert("sa".into(), SectorId(1));
+        let zp = HashMap::new();
+        let mut fs = HashMap::new();
+        let mut next = 1u32;
+
+        let records = vec![
+            EntityRecord {
+                id: 1,
+                parent_id: None,
+                macro_name: "wrecked_omni".into(),
+                code: None,
+                kind: LiveObjectKind::Station,
+                owner: Some("argon".into()),
+                position: glam::Vec3::ZERO,
+                sector_macro: "sa".into(),
+                zone_macro: None,
+                zone_has_save_offset: false,
+                trade_offers: vec![],
+                display_name_ref: None,
+                production_module_macros: vec![],
+                is_wharf: true,
+                is_shipyard: true,
+                is_trade: true,
+                is_defence: true,
+                name_index: None,
+                job: None,
+                is_wreck: true,
+            },
+            EntityRecord {
+                id: 2,
+                parent_id: None,
+                macro_name: "lost_ship".into(),
+                code: None,
+                kind: LiveObjectKind::ShipSmall,
+                owner: None,
+                position: glam::Vec3::ZERO,
+                sector_macro: "mod_sector_b".into(),
+                zone_macro: None,
+                zone_has_save_offset: false,
+                trade_offers: vec![],
+                display_name_ref: None,
+                production_module_macros: vec![],
+                is_wharf: false,
+                is_shipyard: false,
+                is_trade: false,
+                is_defence: false,
+                name_index: None,
+                job: None,
+                is_wreck: false,
+            },
+            EntityRecord {
+                id: 3,
+                parent_id: None,
+                macro_name: "lost_ship_2".into(),
+                code: None,
+                kind: LiveObjectKind::ShipSmall,
+                owner: None,
+                position: glam::Vec3::ZERO,
+                sector_macro: "mod_sector_a".into(),
+                zone_macro: None,
+                zone_has_save_offset: false,
+                trade_offers: vec![],
+                display_name_ref: None,
+                production_module_macros: vec![],
+                is_wharf: false,
+                is_shipyard: false,
+                is_trade: false,
+                is_defence: false,
+                name_index: None,
+                job: None,
+                is_wreck: false,
+            },
+        ];
+
+        let world = merge(vec![records], Some(&sm), &zp, &mut fs, &mut next);
+        assert!(world.wreck_entities.contains(&1));
+        assert!(world.wharf_stations.is_empty());
+        assert!(world.shipyard_stations.is_empty());
+        assert!(world.trade_stations.is_empty());
+        assert!(world.defence_stations.is_empty());
+        assert_eq!(world.unmapped_sector_entities, 2);
+        assert_eq!(
+            world.unmapped_sector_macros,
+            vec!["mod_sector_a".to_string(), "mod_sector_b".to_string()]
+        );
+    }
+
+    #[test]
+    fn merge_gates_preserves_dynamic_md_gates_without_collision_and_resolves_zone_positions() {
+        use map_domain::world::LiveGateState;
+        let mut world = World::new();
+        let mut zp = HashMap::new();
+        zp.insert("static_zone".into(), (20_000.0, 0.0, 0.0));
+
+        let batch = vec![
+            GateRecord {
+                id: 0x1_0000_0001,
+                sector_macro: "sec_a".into(),
+                gate_conn: "gates".into(),
+                macro_name: "gate_a".into(),
+                position: glam::Vec3::new(1.0, 0.0, 0.0),
+                zone_macro: Some("static_zone".into()),
+                zone_has_save_offset: false,
+                connected_id: Some(0x2_0000_0001),
+                state: LiveGateState {
+                    explicit_active: Some(true),
+                    has_connected: true,
+                },
+            },
+            GateRecord {
+                id: 0x1_0000_0002,
+                sector_macro: "sec_a".into(),
+                gate_conn: "gates".into(),
+                macro_name: "gate_b".into(),
+                position: glam::Vec3::new(50.0, 0.0, 0.0),
+                zone_macro: Some("static_zone".into()),
+                zone_has_save_offset: true,
+                connected_id: Some(0x3_0000_0002),
+                state: LiveGateState {
+                    explicit_active: Some(false),
+                    has_connected: true,
+                },
+            },
+        ];
+
+        merge_gates(&mut world, vec![batch], &zp);
+        assert_eq!(world.live_gates.len(), 2, "both dynamic gates preserved");
+        assert!((world.live_gates[0].position.x - 21.0).abs() < 1e-3);
+        assert!((world.live_gates[1].position.x - 50.0).abs() < 1e-3);
+        assert_eq!(world.live_gates[0].connected_id, Some(0x2_0000_0001));
+        assert_eq!(world.live_gates[1].connected_id, Some(0x3_0000_0002));
     }
 }

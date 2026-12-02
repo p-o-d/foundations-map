@@ -245,7 +245,7 @@ mod tests {
             selected_obj: Some(ObjectId(99)),
             selected_entity: None,
         };
-        let v = v.select_entity(42_u32);
+        let v = v.select_entity(42_u64);
         match v {
             ViewMode::SectorView {
                 selected_obj,
