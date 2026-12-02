@@ -13,7 +13,7 @@
 //!   4. Reversed-Z depth-tested instanced ecliptic foot anchors (above-plane
 //!      crosshair/dot rings vs below-plane hollow tactical diamonds) +
 //!      volumetric camera-facing elevation ribbon beams (solid + ticks above,
-//!      precision-dashed below, animated scan-pulse on selection).
+//!      precision-dashed below, calm amber-gold beam on selection).
 //!   5. Sculpted lit 3D Jumpgate, Superhighway accelerator, and directional
 //!      transit chevron meshes (Reversed-Z depth write + Fresnel rim shading).
 //!   6. Reversed-Z depth-tested 3D event-horizon portal vortex discs and
@@ -84,7 +84,7 @@ struct FrameUniforms {
 /// - `0.0`: minor (small/medium ships, wrecks, minor statics) — soft-glow hairline
 /// - `1.0`: capital ships & anomalies — sleek medium-thin luminous beam
 /// - `2.0`: stations & gates — structured luminous beam with elevation ruler ticks
-/// - `3.0`: selected target — wider golden-amber incandescent beam with scan-pulse
+/// - `3.0`: selected target — calm, crisp, slender amber-gold elevation beam
 ///
 /// `elevation_km` carries the signed Y coordinate:
 /// - `> 0.0`: above ecliptic — solid tapered beam (+ ruler ticks on major/selected)
@@ -497,16 +497,13 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // Selected-entity animated ecliptic holo-beacon ring
+    // Selected-entity crisp single hairline ecliptic circle
     if (u.flags.z > 0.5) {
         let sel_rel = v.world_xz - u.selected_pos.xz;
         let sel_dist = length(sel_rel);
         let base_r = max(u.selected_pos.w, 2.0);
-        let pulse = 1.0 + 0.06 * sin(u.cam_forward.w * 3.5);
-        let sr_inner = ring_line(sel_dist, base_r * 0.65, 1.4);
-        let sr_outer = ring_line(sel_dist, base_r * 1.15 * pulse, 1.15);
-        let sr_glow = exp(-abs(sel_dist - base_r * 0.65) / (base_r * 0.28)) * 0.16;
-        let sel_a = clamp(sr_inner * 0.88 + sr_outer * 0.54 + sr_glow, 0.0, 0.92);
+        let sr = ring_line(sel_dist, base_r * 0.85, 1.35);
+        let sel_a = sr * 0.82;
         if (sel_a > 0.001) {
             let sel_col = vec3<f32>(0.984, 0.749, 0.141); // theme::SELECTION amber-gold
             pm_rgb = sel_col * sel_a + pm_rgb * (1.0 - sel_a);
@@ -723,7 +720,6 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
     let is_below = elev_signed < 0.0;
     let is_sel = style > 2.5;
     let is_major = style > 1.5;
-    let time = u.cam_forward.w;
 
     // Above-ecliptic beams taper smoothly toward the ecliptic plane; below-ecliptic dashes stay crisp.
     let taper = select(mix(0.70, 1.04, t), 0.94, is_below);
@@ -731,7 +727,7 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
 
     // Anti-aliased Gaussian luminous core + restrained outer aura + crisp technical filament
     let core = exp(-u_t * u_t * 10.5);
-    let aura = exp(-u_t * u_t * 3.6) * 0.20;
+    let aura = exp(-u_t * u_t * 3.6) * select(0.20, 0.12, is_sel);
     let filament = exp(-u_t * u_t * 30.0);
     let edge_fade = 1.0 - smoothstep(0.80, 1.0, abs(u_raw));
 
@@ -743,7 +739,7 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
     let in_tick_span = step(tick_step * 0.35, world_h) * step(world_h, elev_abs - tick_step * 0.25);
     let tick_strength = select(
         0.0,
-        select(0.58, 0.80, is_sel),
+        select(0.58, 0.64, is_sel),
         !is_below && is_major && elev_abs >= 6.0,
     );
     let tick = tick_v * tick_u * in_tick_span * tick_strength;
@@ -757,26 +753,14 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
                 * (1.0 - smoothstep(0.74 - fw_d, 0.74 + fw_d, dash_cell));
     let dash_mask = select(1.0, dash_on, is_below);
 
-    // Animated upward travelling scan-pulse for the selected target
-    let scan_t = fract(time * 0.72);
-    let scan_d = abs(t - scan_t);
-    let scan_pulse = select(0.0, exp(-scan_d * scan_d * 52.0), is_sel);
-    let scan_shimmer = select(0.0, 0.10 * (0.5 + 0.5 * sin(t * 15.0 - time * 5.0)), is_sel);
-
     // Subtle base seating where above-ecliptic beams meet their ecliptic foot anchor
     let base_flare = select(exp(-t * 16.0) * 0.11, 0.0, is_below);
 
-    let beam_profile = (core * (1.0 + scan_pulse * 0.45)
-        + aura * (1.0 + scan_pulse * 0.45 + scan_shimmer)) * edge_fade;
+    let beam_profile = (core + aura) * edge_fade;
     let total_shape = clamp(beam_profile + tick * (1.0 - core * 0.45), 0.0, 1.0);
     let v_alpha = mix(alpha_bot, alpha_top, pow(t, 0.80)) + base_flare * alpha_bot;
     let top_soft = smoothstep(1.0, 0.94, t);
-    let alpha = clamp(
-        total_shape * v_alpha * dash_mask * top_soft
-            + scan_pulse * core * edge_fade * dash_mask * 0.28,
-        0.0,
-        0.98,
-    );
+    let alpha = clamp(total_shape * v_alpha * dash_mask * top_soft, 0.0, 0.95);
     if (alpha < 0.008) {
         discard;
     }
@@ -795,13 +779,9 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
     );
     let hot_white = select(vec3<f32>(0.94, 0.98, 1.0), vec3<f32>(1.0, 0.97, 0.85), is_sel);
     var rgb = mix(aura_rgb, core_rgb, clamp(core * 1.15, 0.0, 1.0));
-    let fil_mix = clamp(
-        filament * select(0.42, 0.66, is_sel) + scan_pulse * core * 0.45,
-        0.0,
-        0.88,
-    );
+    let fil_mix = clamp(filament * select(0.42, 0.48, is_sel), 0.0, 0.72);
     rgb = mix(rgb, hot_white, fil_mix);
-    rgb = mix(rgb, hot_white, tick * 0.45);
+    rgb = mix(rgb, hot_white, tick * 0.40);
 
     return vec4<f32>(to_output_space(rgb, u.faction_tint.w), alpha);
 }
@@ -1020,14 +1000,12 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
     let to_eye = u.eye.xyz - v.world_pos;
     let V = normalize(to_eye);
 
-    let time = u.cam_forward.w;
     let kind = v.params.x;
     let highlight = v.params.y;
     let is_dormant = v.params.z < 0.05;
     let emissive_mul = select(max(v.params.z, 0.25), 0.0, is_dormant);
     let is_chevron = kind > 1.5;
     let is_selected = highlight > 0.75;
-    let sel_pulse = select(1.0, 0.95 + 0.07 * sin(time * 3.8), is_selected);
 
     // Precision architectural lighting rig (brushed steel-titanium with clean separation from deep space)
     let L_key = normalize(vec3<f32>(0.46, 0.78, 0.42));
@@ -1040,7 +1018,9 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
     let spec_sharp = pow(max(dot(N, H), 0.0), 32.0) * 0.56;
     let spec_broad = pow(max(dot(N, H), 0.0), 8.0) * 0.16;
     let spec = spec_sharp + spec_broad;
-    let fresnel = pow(1.0 - clamp(abs(dot(N, V)), 0.0, 1.0), 2.4);
+    let fresnel_base = 1.0 - clamp(abs(dot(N, V)), 0.0, 1.0);
+    let fresnel = pow(fresnel_base, 2.4);
+    let fresnel_grazing = pow(fresnel_base, 2.9);
 
     let hemi = mix(vec3<f32>(0.22, 0.27, 0.36), vec3<f32>(0.44, 0.53, 0.66), N.y * 0.5 + 0.5);
     let key_col = vec3<f32>(0.97, 0.99, 1.0) * 0.96;
@@ -1057,8 +1037,8 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
         let enamel_hi = mix(v.tint.rgb, vec3<f32>(0.92, 0.97, 1.0), 0.28);
         let base_chev = mix(v.tint.rgb * 0.58, enamel_hi, clamp(luma * 1.12, 0.28, 1.0));
         let edge_lift = mix(v.tint.rgb, vec3<f32>(0.95, 0.98, 1.0), 0.48);
-        rgb = base_chev * facet_shade * (0.94 + 0.24 * emissive) * emissive_mul * sel_pulse
-            + edge_lift * (spec_sharp * 0.52 + fresnel * (0.28 + 0.26 * highlight));
+        rgb = base_chev * facet_shade * (0.94 + 0.24 * emissive) * emissive_mul
+            + edge_lift * (spec_sharp * 0.52 + fresnel * (0.28 + 0.22 * highlight));
     } else if (is_dormant) {
         // Dormant / inactive gate: unpowered dark-slate steel ring with darkened graphite emitter groove
         let luma = dot(v.col.rgb, vec3<f32>(0.30, 0.59, 0.11));
@@ -1067,24 +1047,29 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
         let albedo = mix(slate_base, groove_col, emissive);
         let lit_hull = albedo * (hemi * 0.76 + key_col * ndl_key * 0.68 + fill_col * ndl_fill * 0.55 + cam_fill * 0.70)
             + vec3<f32>(0.62, 0.70, 0.82) * (spec_sharp * 0.34 + spec_broad * 0.20) * (1.0 - emissive * 0.6);
-        let rim_col = mix(vec3<f32>(0.42, 0.50, 0.64), v.tint.rgb, select(0.18, 0.85, highlight > 0.25));
-        let rim_strength = (0.24 + 0.38 * highlight) * sel_pulse;
-        rgb = lit_hull + rim_col * fresnel * rim_strength;
+        let rim_col = mix(vec3<f32>(0.42, 0.50, 0.64), v.tint.rgb, select(0.18, 0.92, highlight > 0.25));
+        let rim_f = select(fresnel, fresnel_grazing, is_selected);
+        let rim_strength = select(0.24 + 0.30 * highlight, 0.62, is_selected);
+        rgb = lit_hull + rim_col * rim_f * rim_strength;
     } else {
-        // Brushed metallic steel-titanium hull + crisp recessed emitter ring (serious architectural finish)
-        let hull_tint_mix = select(0.08, 0.22, highlight > 0.25);
+        // Brushed metallic steel-titanium hull + crisp recessed emitter collar (serious architectural finish).
+        // When selected, preserve the dark brushed metallic hull (minimal tint wash) and concentrate the
+        // amber-gold signal on a crisp grazing rim highlight + recessed emitter collar accent.
+        let hull_tint_mix = select(select(0.08, 0.12, highlight > 0.25), 0.04, is_selected);
         let albedo = mix(v.col.rgb, v.tint.rgb, hull_tint_mix);
+        let spec_tint_mix = select(0.24, 0.10, is_selected);
         let shaded_hull = albedo * (hemi + key_col * ndl_key + fill_col * ndl_fill + cam_fill)
-            + mix(vec3<f32>(0.84, 0.91, 0.98), v.tint.rgb, 0.24) * spec;
+            + mix(vec3<f32>(0.84, 0.91, 0.98), v.tint.rgb, spec_tint_mix) * spec;
 
-        // Crisp recessed inner emitter strip shifts cleanly into instance tint on select/hover
-        let accent_col = mix(v.col.rgb, v.tint.rgb, select(0.55, 0.86, highlight > 0.25));
-        let accent_lit = accent_col * (0.94 + 0.26 * ndl_key + 0.24 * spec_sharp) * emissive_mul * sel_pulse;
+        // Crisp recessed inner emitter collar shifts cleanly into instance tint on select/hover
+        let accent_col = mix(v.col.rgb, v.tint.rgb, select(0.55, 0.90, highlight > 0.25));
+        let accent_lit = accent_col * (0.94 + 0.26 * ndl_key + 0.24 * spec_sharp) * emissive_mul;
 
-        // Clean cool silver-blue/teal edge-rim definition separating geometry from #060910 deep space
-        let rim_col = mix(vec3<f32>(0.68, 0.80, 0.94), v.tint.rgb, select(0.48, 0.85, highlight > 0.25));
-        let rim_strength = (0.34 + 0.36 * highlight) * sel_pulse;
-        let rim_glow = rim_col * fresnel * rim_strength;
+        // Crisp grazing edge-rim definition separating geometry cleanly from deep space
+        let rim_col = mix(vec3<f32>(0.68, 0.80, 0.94), v.tint.rgb, select(0.48, 0.92, highlight > 0.25));
+        let rim_f = select(fresnel, fresnel_grazing, is_selected);
+        let rim_strength = select(0.34 + 0.26 * highlight, 0.66, is_selected);
+        let rim_glow = rim_col * rim_f * rim_strength;
 
         rgb = mix(shaded_hull, accent_lit, emissive) + rim_glow * (1.0 - emissive * 0.45);
     }
@@ -2062,7 +2047,7 @@ impl egui_wgpu::CallbackTrait for SceneCallback {
             Some(p) => (1.0, p),
             None => (0.0, Vec3::ZERO),
         };
-        let sel_ring_r = (self.params.distance * 0.045).clamp(2.5, 40.0);
+        let sel_ring_r = (self.params.distance * 0.028).clamp(2.2, 24.0);
         let [rr1, rr2, rr3] = radar_ring_radii(self.params.sector_radius);
 
         let uniforms = FrameUniforms {
@@ -2435,7 +2420,7 @@ mod tests {
                 elevation_km: -18.0,
                 _pad: 0.0,
             },
-            // Selected golden-amber beam with animated upward scan-pulse
+            // Selected calm slender amber-gold elevation beam
             StemInstance {
                 top_pos: [0.0, 32.0, 0.0],
                 width: 0.95,

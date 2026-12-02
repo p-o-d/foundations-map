@@ -15,9 +15,9 @@ use crate::renderer::atlas::{IconId, SuperCategory};
 use crate::theme;
 
 pub const HALF_NORMAL: f32 = 10.5;
-pub const HALF_SELECTED: f32 = 14.0;
+pub const HALF_SELECTED: f32 = 12.2;
 pub const STROKE_NORMAL: f32 = 1.6;
-pub const STROKE_SELECTED: f32 = 2.2;
+pub const STROKE_SELECTED: f32 = 1.9;
 
 pub const SELECTION_COLOR: Color32 = theme::SELECTION;
 const STATIC_FRAME_COLOR: Color32 = Color32::from_rgb(144, 158, 196);
@@ -195,32 +195,22 @@ fn draw_static_frame_tinted(
     }
 }
 
-/// Draw a sleek sci-fi tactical target reticle (precision corner brackets +
-/// subtle diagonal ticks + warm golden glow) around a selected 3D icon or gate.
+/// Draw a laconic tactical target reticle (4 razor-sharp minimal L-shaped
+/// corner brackets with crisp 1px dark outer backing, zero glow haze) around
+/// a selected 3D icon or gate.
 pub fn draw_selection_reticle(
     painter: &Painter,
     center: Pos2,
     half: f32,
     color: Color32,
-    pulse: f32,
+    _pulse: f32,
 ) {
-    let pad = half + 5.2 + pulse * 1.4;
-    let arm = (half * 0.44).clamp(4.5, 8.2);
+    let pad = half + 4.5;
+    let arm = (half * 0.42).clamp(4.5, 6.5);
+    let back_arm = arm + 0.7;
 
-    // Layered warm golden ambient glow + delicate inner framing ring (strictly
-    // inside the corner brackets so nothing crosses the bracket arms).
-    painter.circle_filled(center, pad + 3.2, theme::with_alpha(color, 18));
-    painter.circle_filled(center, half + 2.4, theme::with_alpha(color, 18));
-    painter.circle_stroke(
-        center,
-        half + 3.4 + pulse * 0.65,
-        Stroke::new(0.85, theme::with_alpha(color, 64)),
-    );
-
-    let bracket_stroke = Stroke::new(1.9, color);
-    let hi_col = theme::lerp_color(color, Color32::WHITE, 0.62);
-    let diag_stroke = Stroke::new(1.05, theme::with_alpha(hi_col, 185));
-    let diag_len = 2.6_f32;
+    let back_stroke = egui::epaint::PathStroke::new(3.7, theme::with_alpha(theme::BG_VOID, 160));
+    let bracket_stroke = egui::epaint::PathStroke::new(1.7, color);
 
     let corners = [
         (Pos2::new(center.x - pad, center.y - pad), 1.0_f32, 1.0_f32),
@@ -228,50 +218,37 @@ pub fn draw_selection_reticle(
         (Pos2::new(center.x + pad, center.y + pad), -1.0, -1.0),
         (Pos2::new(center.x - pad, center.y + pad), 1.0, -1.0),
     ];
-    for (c, dx, dy) in corners {
-        painter.line_segment([c, Pos2::new(c.x + dx * arm, c.y)], bracket_stroke);
-        painter.line_segment([c, Pos2::new(c.x, c.y + dy * arm)], bracket_stroke);
-        // Subtle outward diagonal tick from each bracket corner.
-        let out_start = Pos2::new(c.x - dx * 0.6, c.y - dy * 0.6);
-        let out_end = Pos2::new(c.x - dx * (0.6 + diag_len), c.y - dy * (0.6 + diag_len));
-        painter.line_segment([out_start, out_end], diag_stroke);
-    }
 
-    // Four delicate cardinal precision ticks outside the framing ring.
-    let card_stroke = Stroke::new(1.0, theme::with_alpha(color, 130));
-    let t0 = pad + 1.4;
-    let t1 = pad + 3.8;
-    for (ux, uy) in [(0.0_f32, -1.0_f32), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
-        painter.line_segment(
-            [
-                Pos2::new(center.x + ux * t0, center.y + uy * t0),
-                Pos2::new(center.x + ux * t1, center.y + uy * t1),
+    for (c, dx, dy) in corners {
+        painter.add(Shape::Path(egui::epaint::PathShape {
+            points: vec![
+                Pos2::new(c.x + dx * back_arm, c.y),
+                c,
+                Pos2::new(c.x, c.y + dy * back_arm),
             ],
-            card_stroke,
-        );
+            closed: false,
+            fill: Color32::TRANSPARENT,
+            stroke: back_stroke.clone(),
+        }));
+    }
+    for (c, dx, dy) in corners {
+        painter.add(Shape::Path(egui::epaint::PathShape {
+            points: vec![
+                Pos2::new(c.x + dx * arm, c.y),
+                c,
+                Pos2::new(c.x, c.y + dy * arm),
+            ],
+            closed: false,
+            fill: Color32::TRANSPARENT,
+            stroke: bracket_stroke.clone(),
+        }));
     }
 }
 
-/// Subtle bright outer ring + diagonal precision ticks when hovering a 3D target.
+/// Clean laconic hairline circle when hovering a 3D target.
 pub fn draw_hover_ring(painter: &Painter, center: Pos2, half: f32, color: Color32) {
-    let r = half + 4.3;
-    painter.circle_filled(center, r, theme::with_alpha(color, 18));
-    painter.circle_stroke(center, r, Stroke::new(1.2, theme::with_alpha(color, 178)));
-
-    let hi = theme::with_alpha(theme::lerp_color(color, Color32::WHITE, 0.52), 195);
-    let tick_stroke = Stroke::new(1.1, hi);
-    let d = FRAC_1_SQRT_2;
-    let r0 = r - 0.3;
-    let r1 = r + 2.3;
-    for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-        painter.line_segment(
-            [
-                Pos2::new(center.x + sx * d * r0, center.y + sy * d * r0),
-                Pos2::new(center.x + sx * d * r1, center.y + sy * d * r1),
-            ],
-            tick_stroke,
-        );
-    }
+    let r = half + 4.0;
+    painter.circle_stroke(center, r, Stroke::new(1.15, theme::with_alpha(color, 185)));
 }
 
 /// Soft dual-harmonic pulsing violet halo rings drawn behind Anomaly icons in
@@ -339,7 +316,7 @@ pub fn draw_docked_badge(
     let galley = painter.layout_no_wrap(text, font, fg);
     let pill_w = (galley.rect.width() + 6.0).max(13.5);
     let pill_h = 12.0;
-    let nudge = if selected { 6.0 } else { 1.0 };
+    let nudge = if selected { 4.5 } else { 1.0 };
     let anchor = Pos2::new(center.x + half + nudge, center.y - half - nudge);
     let rect = Rect::from_center_size(anchor, Vec2::new(pill_w, pill_h));
     let cr = CornerRadius::same(6);

@@ -190,13 +190,13 @@ impl SectorView3D {
             }
         }
 
-        // Smooth camera damping tick + gentle pulse for selection beacon / anomalies / 3D portals
+        // Smooth camera damping tick + gentle 50ms shimmer only when active portals or anomalies are present
         let has_anomalies = sector.is_some_and(|s| {
             s.static_objects
                 .iter()
                 .any(|o| matches!(o.kind, StaticObjectKind::Anomaly))
         });
-        let has_gates = settings.show_3d_gates
+        let has_active_gates = settings.show_3d_gates
             && sector.is_some_and(|s| {
                 s.static_objects.iter().any(|o| {
                     matches!(o.kind, StaticObjectKind::Gate | StaticObjectKind::Highway)
@@ -205,10 +205,7 @@ impl SectorView3D {
             });
         if camera.tick(dt) {
             ui.ctx().request_repaint();
-        } else if selected_obj.is_some() || selected_entity.is_some() || has_anomalies {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(33));
-        } else if has_gates {
+        } else if has_anomalies || has_active_gates {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
@@ -517,7 +514,6 @@ impl SectorView3D {
 
         // ── 6. Clipped 2D-Over-3D Tactical Overlays ───────────────────────
         let view_painter = ui.painter_at(view_rect);
-        let pulse = (time * 3.5).sin() * 0.5 + 0.5;
         let hud_guard_rect = prev_hud_rect.unwrap_or(hud_area_rect);
 
         // Projected radar range ring distance labels (e.g. 50 km, 100 km, 200 km)
@@ -548,7 +544,6 @@ impl SectorView3D {
                 selected_obj,
                 hovered,
                 settings.show_3d_gate_labels,
-                pulse,
                 compass_rect,
                 hud_guard_rect,
             );
@@ -570,7 +565,6 @@ impl SectorView3D {
                 selected_entity,
                 hovered,
                 settings,
-                pulse,
                 time,
             );
         }
@@ -1171,7 +1165,7 @@ fn build_stems_and_feet(
         };
 
         let (style, is_major, a_top, a_bot, fr, half_w_px) = if is_sel {
-            (3.0, true, 0.96, 0.62, foot_r_major * 1.45, 3.0)
+            (3.0, true, 0.92, 0.50, foot_r_major * 1.15, 2.35)
         } else if is_inactive_gate {
             (1.0, false, 0.50, 0.20, foot_r_minor * 1.12, 1.45)
         } else if is_gate || is_static_station {
@@ -1235,7 +1229,7 @@ fn build_stems_and_feet(
             };
 
             let (style, is_major, a_top, a_bot, fr, half_w_px) = if is_sel {
-                (3.0, true, 0.96, 0.62, foot_r_major * 1.45, 3.0)
+                (3.0, true, 0.92, 0.50, foot_r_major * 1.15, 2.35)
             } else if is_station {
                 (2.0, true, 0.78, 0.36, foot_r_major, 2.1)
             } else if !is_wreck
@@ -1504,7 +1498,6 @@ fn draw_icons_2d(
     selected_entity: Option<EntityId>,
     hovered: Option<ClickedTarget>,
     settings: &AppSettings,
-    pulse: f32,
     time: f32,
 ) {
     let mut items: Vec<ProjectedIcon> = Vec::with_capacity(256);
@@ -1621,7 +1614,7 @@ fn draw_icons_2d(
         let (half, stroke) = if item.selected {
             (icons::HALF_SELECTED, icons::STROKE_SELECTED)
         } else if item.hovered {
-            (icons::HALF_NORMAL + 1.5, icons::STROKE_NORMAL + 0.3)
+            (icons::HALF_NORMAL + 0.9, icons::STROKE_NORMAL + 0.2)
         } else {
             (icons::HALF_NORMAL, icons::STROKE_NORMAL)
         };
@@ -1639,13 +1632,7 @@ fn draw_icons_2d(
         }
 
         if item.selected {
-            icons::draw_selection_reticle(
-                painter,
-                item.screen,
-                half,
-                icons::SELECTION_COLOR,
-                pulse,
-            );
+            icons::draw_selection_reticle(painter, item.screen, half, icons::SELECTION_COLOR, 0.0);
         } else if item.hovered {
             icons::draw_hover_ring(painter, item.screen, half, frame_color);
         }
@@ -2316,17 +2303,15 @@ fn build_gates_3d(
             0.0
         };
         let scale_boost = if is_selected {
-            1.08
-        } else if is_hovered {
             1.04
+        } else if is_hovered {
+            1.02
         } else {
             1.0
         };
         let gate_r = gate_world_radius(obj.position, cam_eye, view_h, sector_radius) * scale_boost;
 
-        let base_col = if is_selected {
-            theme::SELECTION
-        } else if is_inactive {
+        let natural_col = if is_inactive {
             if is_hovered {
                 theme::TEXT_SECONDARY
             } else {
@@ -2346,17 +2331,31 @@ fn build_gates_3d(
                 cobalt
             }
         };
-        let tint_rgb = [
-            base_col.r() as f32 / 255.0,
-            base_col.g() as f32 / 255.0,
-            base_col.b() as f32 / 255.0,
-        ];
+        let ring_col = if is_selected {
+            theme::SELECTION
+        } else {
+            natural_col
+        };
+        let to_rgb = |c: Color32| {
+            [
+                c.r() as f32 / 255.0,
+                c.g() as f32 / 255.0,
+                c.b() as f32 / 255.0,
+            ]
+        };
+        let ring_tint_rgb = to_rgb(ring_col);
+        let portal_tint_rgb = to_rgb(natural_col);
+        let chev_tint_rgb = to_rgb(if is_selected {
+            theme::lerp_color(natural_col, theme::SELECTION, 0.38)
+        } else {
+            natural_col
+        });
         let emissive_mul = if is_inactive {
             0.0
         } else if is_selected {
-            1.22
-        } else if is_hovered {
             1.12
+        } else if is_hovered {
+            1.08
         } else {
             1.04
         };
@@ -2371,7 +2370,7 @@ fn build_gates_3d(
             highlight,
             basis_z: forward.to_array(),
             emissive_mul,
-            tint: [tint_rgb[0], tint_rgb[1], tint_rgb[2], 1.0],
+            tint: [ring_tint_rgb[0], ring_tint_rgb[1], ring_tint_rgb[2], 1.0],
         };
         if is_superhighway {
             superhighways.push(ring_inst);
@@ -2389,9 +2388,9 @@ fn build_gates_3d(
         let chev_scale = gate_r * 0.56;
         let chev_offset = gate_r * 1.56;
         let chev_emissive = if is_selected {
-            1.22
-        } else if is_hovered {
             1.14
+        } else if is_hovered {
+            1.12
         } else {
             1.08
         };
@@ -2413,7 +2412,7 @@ fn build_gates_3d(
                 highlight,
                 basis_z: cz.to_array(),
                 emissive_mul: chev_emissive,
-                tint: [tint_rgb[0], tint_rgb[1], tint_rgb[2], 1.0],
+                tint: [chev_tint_rgb[0], chev_tint_rgb[1], chev_tint_rgb[2], 1.0],
             });
         } else {
             // Two opposing 3D chevrons (inward + outward) for bidirectional Jumpgate
@@ -2427,7 +2426,7 @@ fn build_gates_3d(
                 highlight,
                 basis_z: forward.to_array(),
                 emissive_mul: chev_emissive,
-                tint: [tint_rgb[0], tint_rgb[1], tint_rgb[2], 1.0],
+                tint: [chev_tint_rgb[0], chev_tint_rgb[1], chev_tint_rgb[2], 1.0],
             });
             let out_pos = obj.position - forward * chev_offset;
             chevrons.push(GateMeshInstance {
@@ -2439,7 +2438,7 @@ fn build_gates_3d(
                 highlight,
                 basis_z: (-forward).to_array(),
                 emissive_mul: chev_emissive,
-                tint: [tint_rgb[0], tint_rgb[1], tint_rgb[2], 1.0],
+                tint: [chev_tint_rgb[0], chev_tint_rgb[1], chev_tint_rgb[2], 1.0],
             });
         }
 
@@ -2463,13 +2462,13 @@ fn build_gates_3d(
             basis_y: up.to_array(),
             phase: portal_phase,
             tint: [
-                tint_rgb[0],
-                tint_rgb[1],
-                tint_rgb[2],
+                portal_tint_rgb[0],
+                portal_tint_rgb[1],
+                portal_tint_rgb[2],
                 if is_selected {
-                    0.88
-                } else if is_hovered {
                     0.82
+                } else if is_hovered {
+                    0.80
                 } else {
                     0.78
                 },
@@ -2492,13 +2491,13 @@ fn build_gates_3d(
             basis_y: (-forward).to_array(),
             phase: lane_dir_phase,
             tint: [
-                tint_rgb[0],
-                tint_rgb[1],
-                tint_rgb[2],
+                portal_tint_rgb[0],
+                portal_tint_rgb[1],
+                portal_tint_rgb[2],
                 if is_selected {
-                    0.78
+                    0.66
                 } else if is_hovered {
-                    0.68
+                    0.64
                 } else {
                     0.56
                 },
@@ -2526,7 +2525,6 @@ fn draw_gate_overlays_2d(
     selected_obj: Option<ObjectId>,
     hovered: Option<ClickedTarget>,
     show_labels: bool,
-    pulse: f32,
     compass_rect: Rect,
     hud_guard_rect: Rect,
 ) {
@@ -2577,9 +2575,9 @@ fn draw_gate_overlays_2d(
         let dist = (obj.position - cam_eye).length().max(1.0);
         let world_per_px = dist * fov_factor / safe_vh;
         let scale_boost = if is_selected {
-            1.08
-        } else if is_hovered {
             1.04
+        } else if is_hovered {
+            1.02
         } else {
             1.0
         };
@@ -2594,15 +2592,9 @@ fn draw_gate_overlays_2d(
         ));
 
         if is_selected {
-            icons::draw_selection_reticle(
-                painter,
-                s_center,
-                ring_px + 3.5,
-                theme::SELECTION,
-                pulse,
-            );
+            icons::draw_selection_reticle(painter, s_center, ring_px + 1.5, theme::SELECTION, 0.0);
         } else if is_hovered {
-            icons::draw_hover_ring(painter, s_center, ring_px + 3.0, tag_col);
+            icons::draw_hover_ring(painter, s_center, ring_px + 2.0, tag_col);
         }
 
         // Queue destination tag for anti-overlap layout
