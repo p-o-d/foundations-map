@@ -10,7 +10,9 @@ use rayon::prelude::*;
 
 use map_domain::ids::{ClusterId, FactionId, ObjectId, SectorId};
 use map_domain::objects::{StaticObject, StaticObjectKind};
-use map_domain::universe::{Cluster, Connection, GateType, Sector, Universe};
+use map_domain::universe::{
+    Cluster, Connection, GateConnectionLink, GateType, Sector, Universe, WareGroupMeta,
+};
 
 #[derive(Debug)]
 pub enum ParseError {
@@ -68,6 +70,7 @@ pub fn parse_galaxy_from_game(game_dir: &Path, locale: u32) -> Result<Universe, 
 
     let mut cluster_positions: HashMap<String, (f32, f32)> = HashMap::new();
     let mut sector_placements: HashMap<String, (String, f32, f32)> = HashMap::new();
+    let mut all_galaxy_strs: Vec<String> = Vec::new();
     let mut all_clusters_strs: Vec<String> = Vec::new();
     let mut all_zones_strs: Vec<String> = Vec::new();
     let mut all_sectors_strs: Vec<String> = Vec::new();
@@ -78,6 +81,7 @@ pub fn parse_galaxy_from_game(game_dir: &Path, locale: u32) -> Result<Universe, 
             if let Ok(positions) = parse_cluster_positions_xml(&s) {
                 cluster_positions.extend(positions);
             }
+            all_galaxy_strs.push(s);
         } else if path.ends_with("clusters.xml") {
             if let Ok(placements) = parse_sector_placements_xml(&s) {
                 sector_placements.extend(placements);
@@ -100,6 +104,7 @@ pub fn parse_galaxy_from_game(game_dir: &Path, locale: u32) -> Result<Universe, 
     let multi_paths: std::collections::HashSet<String> = [
         "libraries/mapdefaults.xml",
         "libraries/wares.xml",
+        "libraries/waregroups.xml",
         "libraries/jobs.xml",
         "index/macros.xml",
         "libraries/factions.xml",
@@ -127,26 +132,38 @@ pub fn parse_galaxy_from_game(game_dir: &Path, locale: u32) -> Result<Universe, 
     }
     let translations = parse_translations_xml(&translations_str)?;
 
-    // Ware id → display name (e.g. "energycells" → "Energy Cells"). Non-fatal:
-    // missing or unparseable wares.xml leaves `ware_names` empty, UI falls back
-    // to raw ids. Multi-archive read for DLC extensions; first occurrence wins
-    // (same convention as factions / colors).
+    // Ware id → display name (e.g. "energycells" → "Energy Cells"), factory name,
+    // and ware-group membership (`group="..."`). Non-fatal: missing or unparseable
+    // wares.xml leaves maps empty and UI falls back cleanly.
     let mut ware_names: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     let mut ware_factory_names: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
+    let mut ware_to_group: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     for data in multi.get("libraries/wares.xml").into_iter().flatten() {
-        for (k, v) in parse_ware_names_xml(&data, &translations) {
+        for (k, v) in parse_ware_names_xml(data, &translations) {
             ware_names.entry(k).or_insert(v);
         }
-        for (k, v) in parse_ware_factory_names_xml(&data, &translations) {
+        for (k, v) in parse_ware_factory_names_xml(data, &translations) {
             ware_factory_names.entry(k).or_insert(v);
+        }
+        for (k, v) in parse_ware_to_group_xml(data) {
+            ware_to_group.entry(k).or_insert(v);
+        }
+    }
+    let mut ware_groups: std::collections::HashMap<String, WareGroupMeta> =
+        std::collections::HashMap::new();
+    for data in multi.get("libraries/waregroups.xml").into_iter().flatten() {
+        for (k, v) in parse_ware_groups_xml(data, &translations) {
+            ware_groups.entry(k).or_insert(v);
         }
     }
     eprintln!(
-        "[map] Ware names: {}, factory names: {}",
+        "[map] Ware names: {}, factory names: {}, ware groups: {}",
         ware_names.len(),
-        ware_factory_names.len()
+        ware_factory_names.len(),
+        ware_groups.len()
     );
 
     // Job id → display name (e.g. "Builder Ship"). NPC ships prefix their
@@ -338,41 +355,12 @@ pub fn parse_galaxy_from_game(game_dir: &Path, locale: u32) -> Result<Universe, 
     }
     eprintln!("[map] Clusters built: {}", clusters.len());
 
-    let mut gate_pairs: Vec<(String, String)> = Vec::new();
-    for zs in &all_zones_strs {
-        gate_pairs.extend(parse_gate_connections_xml(zs, &sector_placements));
-    }
-    // Each zones.xml typically lists the same gate pair from both sides, so
-    // we dedupe by normalised (low, high) sector-id pair to get one Standard
-    // connection per gate. Superhighway connections are loaded separately
-    // below and intentionally kept directional (one-way highways exist).
-    let mut seen_pairs: std::collections::HashSet<(SectorId, SectorId)> =
-        std::collections::HashSet::new();
-    let mut connections: Vec<Connection> = Vec::new();
-    for (a, b) in gate_pairs {
-        let Some(&from) = macro_to_id.get(&a) else {
-            continue;
-        };
-        let Some(&to) = macro_to_id.get(&b) else {
-            continue;
-        };
-        if from == to {
-            continue;
-        }
-        let key = if from.0 <= to.0 {
-            (from, to)
-        } else {
-            (to, from)
-        };
-        if !seen_pairs.insert(key) {
-            continue;
-        }
-        connections.push(Connection {
-            from,
-            to,
-            gate_type: GateType::Standard,
-        });
-    }
+    let sector_macro_to_id: HashMap<String, SectorId> = macro_to_id
+        .iter()
+        .map(|(k, v)| (k.to_lowercase(), *v))
+        .collect();
+    let sector_names_by_id: HashMap<SectorId, String> =
+        sectors.iter().map(|s| (s.id, s.name.clone())).collect();
 
     // Zone sector-relative positions (metres), keyed by zone macro. Gate/object
     // offsets in zones.xml are zone-relative; adding these yields true sector positions.
@@ -382,14 +370,25 @@ pub fn parse_galaxy_from_game(game_dir: &Path, locale: u32) -> Result<Universe, 
     }
     eprintln!("[map] Zone positions: {}", zone_positions.len());
 
-    // Parse gate positions and populate sectors.
+    // Authoritative gate-to-gate links from galaxy.xml (base + all DLC <diff><add> files):
+    // ((from_sector_lc, from_gate_conn_lc), (to_sector_lc, to_gate_conn_lc)).
+    let mut galaxy_links: Vec<((String, String), (String, String))> = Vec::new();
+    for gs in &all_galaxy_strs {
+        galaxy_links.extend(parse_galaxy_gate_links_xml(gs));
+    }
+    let mut gate_dest_map: HashMap<(String, String), (String, String)> =
+        HashMap::with_capacity(galaxy_links.len() * 2);
+    for (a, b) in &galaxy_links {
+        gate_dest_map.insert(a.clone(), b.clone());
+        gate_dest_map.insert(b.clone(), a.clone());
+    }
+    eprintln!("[map] Galaxy gate links: {}", galaxy_links.len());
+
+    // Parse gate positions & static <state active="false"/> flags from zones.xml.
     // Keys from parse_gate_positions_xml come from zones.xml zone names; id_to_macro keys come
     // from clusters.xml. DLC sectors may differ in casing — normalise both to lowercase.
-    let mut gate_positions: HashMap<String, Vec<(f32, f32, f32, String, (f32, f32, f32))>> =
-        HashMap::new();
-    // Dedupe within each sector keyed on destination name — multiple DLC zones.xml
-    // files often re-declare the same gate, and we don't want it listed twice in
-    // the 3D static-objects section.
+    let mut gate_positions: HashMap<String, Vec<ParsedGate>> = HashMap::new();
+    // Dedupe within each sector keyed on lowercased gate connection name.
     let mut seen_gates: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
     for zs in &all_zones_strs {
         for (k, v) in parse_gate_positions_xml(zs, &zone_positions) {
@@ -397,13 +396,14 @@ pub fn parse_galaxy_from_game(game_dir: &Path, locale: u32) -> Result<Universe, 
             let seen = seen_gates.entry(key.clone()).or_default();
             let list = gate_positions.entry(key).or_default();
             for entry in v {
-                if seen.insert(entry.3.clone()) {
+                if seen.insert(entry.conn_name.to_lowercase()) {
                     list.push(entry);
                 }
             }
         }
     }
-    // cluster_num → first sector display name for that cluster, used to label gates.
+    // cluster_num → first sector display name for that cluster, fallback only when a gate
+    // isn't in galaxy_links.
     let mut cluster_num_to_name: HashMap<u32, String> = HashMap::new();
     for sector in &sectors {
         if let Some(sector_macro) = id_to_macro.get(&sector.id) {
@@ -421,37 +421,161 @@ pub fn parse_galaxy_from_game(game_dir: &Path, locale: u32) -> Result<Universe, 
         }
     }
 
+    let mut static_gate_active: HashMap<(SectorId, String), bool> = HashMap::new();
+    let mut gate_object_keys: HashMap<ObjectId, (SectorId, String)> = HashMap::new();
     let mut gate_obj_counter = 0u32;
+    let has_galaxy_links = !galaxy_links.is_empty();
     for sector in &mut sectors {
-        if let Some(gates) = id_to_macro
-            .get(&sector.id)
-            .and_then(|m| gate_positions.get(&m.to_lowercase()))
-        {
-            for (x, y, z, dest_name, rot) in gates {
+        let Some(sec_macro_lc) = id_to_macro.get(&sector.id).map(|m| m.to_lowercase()) else {
+            continue;
+        };
+        if let Some(gates) = gate_positions.get(&sec_macro_lc) {
+            for gate in gates {
                 gate_obj_counter += 1;
-                let dest_cluster_name = parse_gate_cluster_nums(dest_name)
-                    .and_then(|(_, to_n)| cluster_num_to_name.get(&to_n).cloned());
-                let gate_name = dest_cluster_name
-                    .as_ref()
-                    .map(|s| format!("Gate → {}", s))
-                    .unwrap_or_else(|| dest_name.clone());
-                let dest_for_details = dest_cluster_name.unwrap_or_else(|| dest_name.clone());
+                let obj_id = ObjectId(10_000 + gate_obj_counter);
+                let gate_lc = gate.conn_name.to_lowercase();
+                let linked_dest = gate_dest_map.get(&(sec_macro_lc.clone(), gate_lc.clone()));
+                let is_linked = linked_dest.is_some();
+                // Static active formula: active unless <state active="false"/> OR unlinked
+                // in galaxy.xml (when galaxy links were present).
+                let static_active = gate.static_active_attr && (is_linked || !has_galaxy_links);
+                static_gate_active.insert((sector.id, gate_lc.clone()), static_active);
+                gate_object_keys.insert(obj_id, (sector.id, gate_lc));
+
+                let resolved_dest_name = linked_dest
+                    .and_then(|(dest_sec_lc, _)| sector_macro_to_id.get(dest_sec_lc))
+                    .and_then(|dest_id| sector_names_by_id.get(dest_id))
+                    .cloned()
+                    .or_else(|| {
+                        if has_galaxy_links && !is_linked {
+                            None
+                        } else {
+                            parse_gate_cluster_nums(&gate.conn_name)
+                                .and_then(|(_, to_n)| cluster_num_to_name.get(&to_n).cloned())
+                        }
+                    });
+
+                let (gate_name, mut details) = if let Some(dest) = resolved_dest_name {
+                    (
+                        format!("Gate → {}", dest),
+                        vec![
+                            ("Type".to_string(), "Standard gate".to_string()),
+                            ("Destination".to_string(), dest),
+                        ],
+                    )
+                } else {
+                    (
+                        "Inactive Gate".to_string(),
+                        vec![("Type".to_string(), "Standard gate".to_string())],
+                    )
+                };
+                if !static_active {
+                    details.push(("Status".to_string(), "Inactive".to_string()));
+                }
                 sector.static_objects.push(StaticObject {
-                    id: ObjectId(10_000 + gate_obj_counter),
+                    id: obj_id,
                     kind: StaticObjectKind::Gate,
-                    position: Vec3::new(*x, *y, *z),
+                    position: Vec3::new(gate.x, gate.y, gate.z),
                     faction: None,
                     name: gate_name,
-                    rotation: Some(*rot),
-                    details: vec![
-                        ("Type".to_string(), "Standard gate".to_string()),
-                        ("Destination".to_string(), dest_for_details),
-                    ],
+                    rotation: Some(gate.rot),
+                    details,
                 });
             }
         }
     }
     eprintln!("[map] Gate objects loaded: {}", gate_obj_counter);
+
+    // Assemble Standard jumpgate Connections from authoritative galaxy.xml links
+    // (exact sector-to-sector pairs + static active flags). Fall back to
+    // zones.xml cluster-number pairing only if galaxy_links is empty.
+    let mut connections: Vec<Connection> = Vec::new();
+    let mut gate_connections: Vec<GateConnectionLink> = Vec::new();
+    if has_galaxy_links {
+        let mut pair_to_idx: HashMap<(SectorId, SectorId), usize> = HashMap::new();
+        for ((sec_a, gate_a), (sec_b, gate_b)) in &galaxy_links {
+            let (Some(&from), Some(&to)) =
+                (sector_macro_to_id.get(sec_a), sector_macro_to_id.get(sec_b))
+            else {
+                continue;
+            };
+            if from == to {
+                continue;
+            }
+            let from_active = static_gate_active
+                .get(&(from, gate_a.clone()))
+                .copied()
+                .unwrap_or(true);
+            let to_active = static_gate_active
+                .get(&(to, gate_b.clone()))
+                .copied()
+                .unwrap_or(true);
+            let link_active = from_active && to_active;
+            let key = if from.0 <= to.0 {
+                (from, to)
+            } else {
+                (to, from)
+            };
+            let conn_idx = match pair_to_idx.get(&key) {
+                Some(&idx) => {
+                    if link_active {
+                        connections[idx].active = true;
+                    }
+                    idx
+                }
+                None => {
+                    let idx = connections.len();
+                    connections.push(Connection {
+                        from,
+                        to,
+                        gate_type: GateType::Standard,
+                        active: link_active,
+                    });
+                    pair_to_idx.insert(key, idx);
+                    idx
+                }
+            };
+            gate_connections.push(GateConnectionLink {
+                from,
+                from_gate: gate_a.clone(),
+                to,
+                to_gate: gate_b.clone(),
+                connection_index: conn_idx,
+            });
+        }
+    } else {
+        let mut gate_pairs: Vec<(String, String)> = Vec::new();
+        for zs in &all_zones_strs {
+            gate_pairs.extend(parse_gate_connections_xml(zs, &sector_placements));
+        }
+        let mut seen_pairs: std::collections::HashSet<(SectorId, SectorId)> =
+            std::collections::HashSet::new();
+        for (a, b) in gate_pairs {
+            let Some(&from) = sector_macro_to_id.get(&a.to_lowercase()) else {
+                continue;
+            };
+            let Some(&to) = sector_macro_to_id.get(&b.to_lowercase()) else {
+                continue;
+            };
+            if from == to {
+                continue;
+            }
+            let key = if from.0 <= to.0 {
+                (from, to)
+            } else {
+                (to, from)
+            };
+            if !seen_pairs.insert(key) {
+                continue;
+            }
+            connections.push(Connection {
+                from,
+                to,
+                gate_type: GateType::Standard,
+                active: true,
+            });
+        }
+    }
 
     // Parse non-gate static objects (stations, resource zones, anomalies) from zones.xml.
     let mut non_gate_objects: HashMap<
@@ -497,10 +621,6 @@ pub fn parse_galaxy_from_game(game_dir: &Path, locale: u32) -> Result<Universe, 
     // Parse fixed objects from god.xml (main + all DLC extensions).
     // Uses the merged multi-archive read since extensions supply additional god.xml entries.
     let mut god_counter = 0u32;
-    let sector_macro_to_id: HashMap<String, SectorId> = macro_to_id
-        .iter()
-        .map(|(k, v)| (k.to_lowercase(), *v))
-        .collect();
     for god_data in multi.get("libraries/god.xml").into_iter().flatten() {
         let god_str = String::from_utf8_lossy(&god_data);
         for (sec_lower, x, y, z, kind, name, mac) in parse_god_xml(&god_str) {
@@ -558,6 +678,7 @@ pub fn parse_galaxy_from_game(game_dir: &Path, locale: u32) -> Result<Universe, 
                 from: fid,
                 to: tid,
                 gate_type: GateType::Superhighway,
+                active: true,
             });
         }
     }
@@ -647,6 +768,12 @@ pub fn parse_galaxy_from_game(game_dir: &Path, locale: u32) -> Result<Universe, 
         macro_identifications,
         zone_positions,
         sector_resources,
+        ware_groups,
+        ware_to_group,
+        static_gate_active,
+        gate_object_keys,
+        gate_connections,
+        route_revision: 0,
     };
 
     // Assign sequential FactionIds and populate the faction table.
@@ -1072,18 +1199,117 @@ fn parse_gate_connections_xml(
     connections
 }
 
-/// zones.xml: sector_macro_name → list of gate positions (x, y, z in km, dest_connection_name).
+/// One jumpgate parsed from a `zones.xml` zone macro.
+#[derive(Debug, Clone, PartialEq)]
+struct ParsedGate {
+    x: f32,
+    y: f32,
+    z: f32,
+    conn_name: String,
+    rot: (f32, f32, f32),
+    /// `false` if `<state active="false" />` (or `active="0"`) was nested under
+    /// `<macro><properties>` for this gate connection.
+    static_active_attr: bool,
+}
+
+/// Extract `(sector_macro_lowercase, gate_conn_name_lowercase)` from a `galaxy.xml`
+/// gate destination path such as:
+/// `"../Cluster_01_connection/Cluster_01_Sector001_connection/Zone003_Cluster_01_Sector001_connection/connection_ClusterGate001To004"`.
+fn parse_galaxy_gate_path(path: &str) -> Option<(String, String)> {
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let gate_conn = segments.last()?.to_lowercase();
+    if gate_conn.is_empty() || gate_conn == ".." {
+        return None;
+    }
+
+    // Prefer an explicit sector connection segment: `Cluster_XX_SectorYYY_connection`.
+    for &seg in segments.iter().rev().skip(1) {
+        let low = seg.to_lowercase();
+        if low.starts_with("cluster_")
+            && low.contains("_sector")
+            && let Some(stem) = low.strip_suffix("_connection")
+        {
+            return Some((format!("{stem}_macro"), gate_conn));
+        }
+    }
+
+    // Fallback: extract from zone segment `Zone003_Cluster_01_Sector001_connection`.
+    for &seg in segments.iter().rev().skip(1) {
+        let low = seg.to_lowercase();
+        if let Some(start) = low.find("cluster_")
+            && low[start..].contains("_sector")
+            && let Some(stem) = low[start..].strip_suffix("_connection")
+        {
+            return Some((format!("{stem}_macro"), gate_conn));
+        }
+    }
+
+    None
+}
+
+/// Parse all authoritative gate-to-gate links (`<connection ref="destination" path="...">`
+/// containing `<macro connection="destination" path="..."/>`) from a `galaxy.xml` file
+/// (works for both base `<macro class="galaxy">` and DLC `<diff><add>` files).
 ///
-/// Gate connections are named `connection_ClusterGate{N}To{M}`.
-/// Their `<offset><position x y z />` is in metres; we divide by 1000 to get km.
-fn parse_gate_positions_xml(
-    xml: &str,
-    zone_positions: &HashMap<String, (f32, f32, f32)>,
-) -> HashMap<String, Vec<(f32, f32, f32, String, (f32, f32, f32))>> {
+/// Returns `((from_sector_macro_lc, from_gate_conn_lc), (to_sector_macro_lc, to_gate_conn_lc))`.
+fn parse_galaxy_gate_links_xml(xml: &str) -> Vec<((String, String), (String, String))> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
 
-    let mut result: HashMap<String, Vec<(f32, f32, f32, String, (f32, f32, f32))>> = HashMap::new();
+    let mut out = Vec::new();
+    let mut current_from: Option<(String, String)> = None;
+    let mut buf = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Eof) => break,
+            Ok(Event::Start(ref e)) if e.name().as_ref() == b"connection" => {
+                if attr_value(e, b"ref").as_deref() == Some("destination") {
+                    current_from = attr_value(e, b"path")
+                        .as_deref()
+                        .and_then(parse_galaxy_gate_path);
+                }
+            }
+            Ok(Event::Empty(ref e)) | Ok(Event::Start(ref e))
+                if e.name().as_ref() == b"macro" && current_from.is_some() =>
+            {
+                if attr_value(e, b"connection").as_deref() == Some("destination")
+                    && let Some(to) = attr_value(e, b"path")
+                        .as_deref()
+                        .and_then(parse_galaxy_gate_path)
+                    && let Some(from) = current_from.clone()
+                {
+                    out.push((from, to));
+                }
+            }
+            Ok(Event::End(ref e)) if e.name().as_ref() == b"connection" => {
+                current_from = None;
+            }
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    out
+}
+
+/// zones.xml: sector_macro_name → list of gates (`ParsedGate`) with sector-relative
+/// positions (km), Euler rotations (deg), connection names, and static active flags.
+///
+/// Matches `<connection ref="gates">` (which captures all 323 gates including
+/// dormant/dead-end gates like `connection_ClusterGate50To` and `ClusterGateInactive`)
+/// as well as legacy `connection_ClusterGate*To*` connections without `ref="gates"`.
+/// Also inspects `<properties><state active="false" /></properties>` nested inside the
+/// gate `<macro>` to detect statically inactive story/DLC gates.
+fn parse_gate_positions_xml(
+    xml: &str,
+    zone_positions: &HashMap<String, (f32, f32, f32)>,
+) -> HashMap<String, Vec<ParsedGate>> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut result: HashMap<String, Vec<ParsedGate>> = HashMap::new();
     let mut current_sector: Option<String> = None;
     // Sector-relative position of the zone currently being parsed (metres). Gate
     // offsets are zone-relative; add this to recover the true sector position.
@@ -1093,6 +1319,7 @@ fn parse_gate_positions_xml(
     let mut gate_dest: Option<String> = None;
     let mut gate_pos: (f32, f32, f32) = (0.0, 0.0, 0.0);
     let mut gate_rot: (f32, f32, f32) = (0.0, 0.0, 0.0);
+    let mut gate_static_active = true;
     // First `<offset>` under a gate connection wins — animated-gate prop macros
     // nest their own offsets, which must not overwrite the gate's position.
     let mut gate_pos_set = false;
@@ -1121,20 +1348,35 @@ fn parse_gate_positions_xml(
                     }
                 }
                 b"connection" if current_sector.is_some() => {
+                    let conn_ref = attr_value(e, b"ref").unwrap_or_default();
                     let conn_name = attr_value(e, b"name").unwrap_or_default();
-                    if parse_gate_cluster_nums(&conn_name).is_some() {
+                    if conn_ref == "gates" || parse_gate_cluster_nums(&conn_name).is_some() {
                         in_gate_conn = true;
                         gate_pos = (0.0, 0.0, 0.0);
                         gate_rot = (0.0, 0.0, 0.0);
+                        gate_static_active = true;
                         gate_pos_set = false;
                         gate_dest = Some(conn_name);
                     }
                 }
                 b"offset" if in_gate_conn => in_offset = true,
+                b"state" if in_gate_conn => {
+                    if let Some(active) = attr_value(e, b"active")
+                        && (active.eq_ignore_ascii_case("false") || active == "0")
+                    {
+                        gate_static_active = false;
+                    }
+                }
                 _ => {}
             },
             Ok(Event::Empty(ref e)) => {
-                if in_offset && !gate_pos_set {
+                if in_gate_conn && e.name().as_ref() == b"state" {
+                    if let Some(active) = attr_value(e, b"active")
+                        && (active.eq_ignore_ascii_case("false") || active == "0")
+                    {
+                        gate_static_active = false;
+                    }
+                } else if in_offset && !gate_pos_set {
                     match e.name().as_ref() {
                         b"position" => {
                             gate_pos.0 = attr_value(e, b"x")
@@ -1178,14 +1420,15 @@ fn parse_gate_positions_xml(
                     }
                 }
                 b"connection" if in_gate_conn => {
-                    if let (Some(sector), Some(dest)) = (&current_sector, gate_dest.take()) {
-                        result.entry(sector.clone()).or_default().push((
-                            (gate_pos.0 + current_zone_off.0) / 1000.0,
-                            (gate_pos.1 + current_zone_off.1) / 1000.0,
-                            (gate_pos.2 + current_zone_off.2) / 1000.0,
-                            dest,
-                            gate_rot,
-                        ));
+                    if let (Some(sector), Some(conn_name)) = (&current_sector, gate_dest.take()) {
+                        result.entry(sector.clone()).or_default().push(ParsedGate {
+                            x: (gate_pos.0 + current_zone_off.0) / 1000.0,
+                            y: (gate_pos.1 + current_zone_off.1) / 1000.0,
+                            z: (gate_pos.2 + current_zone_off.2) / 1000.0,
+                            conn_name,
+                            rot: gate_rot,
+                            static_active_attr: gate_static_active,
+                        });
                     }
                     in_gate_conn = false;
                 }
@@ -1747,14 +1990,15 @@ fn parse_non_gate_objects_xml(
 }
 
 /// `connection_ClusterGate001To004` → `(1, 4)`
-/// `connection_ClusterGate031To601b` → `(31, 601)`. A cluster token may carry a
-/// trailing letter (`601b`) when a sector has more than one gate to the same
-/// destination cluster — the letter just disambiguates the gate, so parse the
-/// leading digits and ignore it. Dropping such gates is why multi-gate sectors
-/// (e.g. Heretic's End → 3 gates) previously showed too few.
+/// `connection_ClusterGate031To601b` → `(31, 601)`
+/// `connection_ClusterGate009to015` → `(9, 15)` (case-insensitive `to`).
+/// A cluster token may carry a trailing letter (`601b`) when a sector has more
+/// than one gate to the same destination cluster — parse the leading digits and
+/// ignore the suffix.
 fn parse_gate_cluster_nums(name: &str) -> Option<(u32, u32)> {
-    let inner = name.strip_prefix("connection_ClusterGate")?;
-    let sep = inner.find("To")?;
+    let lower = name.to_lowercase();
+    let inner = lower.strip_prefix("connection_clustergate")?;
+    let sep = inner.find("to")?;
     let from = leading_digits_u32(&inner[..sep])?;
     let to = leading_digits_u32(&inner[sep + 2..])?;
     Some((from, to))
@@ -2035,6 +2279,12 @@ fn parse_galaxy_str(xml_str: &str) -> Result<Universe, ParseError> {
         macro_identifications: HashMap::new(),
         zone_positions: HashMap::new(),
         sector_resources: HashMap::new(),
+        ware_groups: HashMap::new(),
+        ware_to_group: HashMap::new(),
+        static_gate_active: HashMap::new(),
+        gate_object_keys: HashMap::new(),
+        gate_connections: Vec::new(),
+        route_revision: 0,
     })
 }
 
@@ -2242,6 +2492,79 @@ pub fn parse_ware_factory_names_xml(
                     continue;
                 };
                 out.insert(id.to_lowercase(), display);
+            }
+            Ok(Event::Eof) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    out
+}
+
+/// Parse `libraries/wares.xml` `group=` attribute into `ware_id (lowercase) → group_id (lowercase)`
+/// (e.g. `"microchips" → "hightech"`, `"energycells" → "energy"`).
+pub fn parse_ware_to_group_xml(xml: &[u8]) -> HashMap<String, String> {
+    let mut reader = Reader::from_reader(xml);
+    reader.config_mut().trim_text(true);
+    let mut out: HashMap<String, String> = HashMap::new();
+    let mut buf = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) if e.name().as_ref() == b"ware" => {
+                if let (Some(id), Some(group)) = (attr_value(e, b"id"), attr_value(e, b"group"))
+                    && !group.is_empty()
+                {
+                    out.insert(id.to_lowercase(), group.to_lowercase());
+                }
+            }
+            Ok(Event::Eof) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    out
+}
+
+/// Parse `libraries/waregroups.xml` into `group_id (lowercase) → WareGroupMeta`
+/// (`priority` + resolved `factoryname`). Used to name multi-ware complexes
+/// using X4's group-priority rules (e.g. `hightech=11` beats `energy=1`).
+pub fn parse_ware_groups_xml(
+    xml: &[u8],
+    translations: &HashMap<(u32, u32), String>,
+) -> HashMap<String, WareGroupMeta> {
+    let mut reader = Reader::from_reader(xml);
+    reader.config_mut().trim_text(true);
+    let mut out: HashMap<String, WareGroupMeta> = HashMap::new();
+    let mut buf = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) if e.name().as_ref() == b"group" => {
+                let Some(id) = attr_value(e, b"id") else {
+                    continue;
+                };
+                let priority = attr_value(e, b"priority")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let raw_name = attr_value(e, b"factoryname")
+                    .or_else(|| attr_value(e, b"name"))
+                    .unwrap_or_default();
+                let factory_name = if let Some((pid, tid)) = parse_page_text_ref(&raw_name) {
+                    translations
+                        .get(&(pid, tid))
+                        .map(|raw| resolve_display_name(raw, translations))
+                        .unwrap_or_default()
+                } else {
+                    raw_name
+                };
+                out.insert(
+                    id.to_lowercase(),
+                    WareGroupMeta {
+                        priority,
+                        factory_name,
+                    },
+                );
             }
             Ok(Event::Eof) => break,
             _ => {}
@@ -2510,5 +2833,134 @@ mod tests {
             map.get(&(10000, 500)).map(String::as_str),
             Some("Some Lore Snippet")
         );
+    }
+
+    #[test]
+    fn parse_gate_cluster_nums_is_case_insensitive_for_to() {
+        assert_eq!(
+            super::parse_gate_cluster_nums("connection_ClusterGate001To004"),
+            Some((1, 4))
+        );
+        assert_eq!(
+            super::parse_gate_cluster_nums("connection_ClusterGate031To601b"),
+            Some((31, 601))
+        );
+        assert_eq!(
+            super::parse_gate_cluster_nums("connection_ClusterGate009to015"),
+            Some((9, 15))
+        );
+        assert_eq!(
+            super::parse_gate_cluster_nums("connection_ClusterGate604to048"),
+            Some((604, 48))
+        );
+        assert_eq!(
+            super::parse_gate_cluster_nums("connection_ClusterGate50To"),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_galaxy_gate_links_extracts_exact_sector_and_gate_pairs() {
+        let xml = r#"<diff><add sel="/macros/macro[@name='xu_ep2_universe_macro']/connections">
+          <connection name="ClusterGate001To004" ref="destination" path="../Cluster_01_connection/Cluster_01_Sector001_connection/Zone003_Cluster_01_Sector001_connection/connection_ClusterGate001To004">
+            <macro connection="destination" path="../../../../../Cluster_04_connection/Cluster_04_Sector002_connection/Zone001_Cluster_04_Sector002_connection/connection_ClusterGate004To001" />
+          </connection>
+          <connection name="ClusterGate048To604" ref="destination" path="../Cluster_48_connection/Cluster_48_Sector001_connection/Zone002_Cluster_48_Sector001_connection/connection_ClusterGate048To604">
+            <macro connection="destination" path="../../../../../Cluster_604_connection/Cluster_604_Sector001_connection/Zone001_Cluster_604_Sector001_connection/connection_ClusterGate604to048" />
+          </connection>
+        </add></diff>"#;
+        let links = super::parse_galaxy_gate_links_xml(xml);
+        assert_eq!(links.len(), 2);
+        assert_eq!(
+            links[0],
+            (
+                (
+                    "cluster_01_sector001_macro".to_string(),
+                    "connection_clustergate001to004".to_string()
+                ),
+                (
+                    "cluster_04_sector002_macro".to_string(),
+                    "connection_clustergate004to001".to_string()
+                )
+            )
+        );
+        assert_eq!(
+            links[1],
+            (
+                (
+                    "cluster_48_sector001_macro".to_string(),
+                    "connection_clustergate048to604".to_string()
+                ),
+                (
+                    "cluster_604_sector001_macro".to_string(),
+                    "connection_clustergate604to048".to_string()
+                )
+            )
+        );
+    }
+
+    #[test]
+    fn parse_gate_positions_captures_inactive_state_and_dead_end_gates() {
+        let xml = r#"<macros>
+          <macro name="Zone001_Cluster_31_Sector001_macro" class="zone">
+            <connections>
+              <connection name="connection_ClusterGate031To601b" ref="gates">
+                <offset><position x="10000" y="0" z="-20000" /></offset>
+                <macro ref="props_gates_anc_gate_anim_macro" connection="space">
+                  <properties><state active="false" /></properties>
+                </macro>
+              </connection>
+              <connection name="connection_ClusterGate50To" ref="gates">
+                <offset><position x="-5000" y="0" z="5000" /></offset>
+                <macro ref="props_gates_anc_gate_macro" connection="space" />
+              </connection>
+              <connection name="ClusterGateInactive" ref="gates">
+                <offset><position x="0" y="1000" z="0" /></offset>
+                <macro ref="props_gates_anc_gate_macro" connection="space" />
+              </connection>
+              <connection name="connection_ClusterGate009to015" ref="gates">
+                <offset><position x="3000" y="0" z="4000" /></offset>
+                <macro ref="props_gates_anc_gate_macro" connection="space" />
+              </connection>
+            </connections>
+          </macro>
+        </macros>"#;
+        let zp = HashMap::new();
+        let map = super::parse_gate_positions_xml(xml, &zp);
+        let gates = &map["Cluster_31_Sector001_macro"];
+        assert_eq!(gates.len(), 4);
+        assert_eq!(gates[0].conn_name, "connection_ClusterGate031To601b");
+        assert!(
+            !gates[0].static_active_attr,
+            "state active=false must be captured"
+        );
+        assert_eq!(gates[1].conn_name, "connection_ClusterGate50To");
+        assert!(gates[1].static_active_attr);
+        assert_eq!(gates[2].conn_name, "ClusterGateInactive");
+        assert_eq!(gates[3].conn_name, "connection_ClusterGate009to015");
+    }
+
+    #[test]
+    fn parse_ware_groups_and_ware_to_group() {
+        let wg_xml = br#"<groups>
+            <group id="hightech" name="{20205,100}" factoryname="{20205,101}" priority="11"/>
+            <group id="energy" name="{20205,200}" factoryname="{20205,201}" priority="1"/>
+        </groups>"#;
+        let mut t: HashMap<(u32, u32), String> = HashMap::new();
+        t.insert((20205, 101), "High Tech Factory".into());
+        t.insert((20205, 201), "Energy Complex".into());
+        let groups = super::parse_ware_groups_xml(wg_xml, &t);
+        assert_eq!(groups["hightech"].priority, 11);
+        assert_eq!(groups["hightech"].factory_name, "High Tech Factory");
+        assert_eq!(groups["energy"].priority, 1);
+        assert_eq!(groups["energy"].factory_name, "Energy Complex");
+
+        let wares_xml = br#"<wares>
+            <ware id="microchips" group="hightech"/>
+            <ware id="energycells" group="energy"/>
+        </wares>"#;
+        let w2g = super::parse_ware_to_group_xml(wares_xml);
+        assert_eq!(w2g.get("microchips").map(String::as_str), Some("hightech"));
+        assert_eq!(w2g.get("energycells").map(String::as_str), Some("energy"));
     }
 }

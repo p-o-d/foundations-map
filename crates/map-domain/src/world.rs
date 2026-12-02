@@ -20,6 +20,17 @@ pub struct PositionUpdate {
     pub sector: SectorId,
 }
 
+/// Live savegame gate activation delta for one `<component class="gate">`.
+///
+/// X4 writes `<object active="0"/>` or `<object active="1"/>` only when a gate's
+/// runtime state differs from its static `zones.xml` default. `has_connected`
+/// tracks whether the gate carries a live `<connected .../>` link in the save.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveGateState {
+    pub explicit_active: Option<bool>,
+    pub has_connected: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct World {
     pub names: HashMap<EntityId, String>,
@@ -38,11 +49,11 @@ pub struct World {
     /// a compound form `{p,t} ({p,t})`, or a literal string (player-renamed ships).
     /// Resolved at display time so it picks up the current locale.
     pub display_name_refs: HashMap<EntityId, String>,
-    /// Per-station production-module macro (lowercase). Captured from the
-    /// first `<entry macro="prod_*"/>` inside `<construction><sequence>`.
-    /// Resolved at display time so the station shows e.g. "Microchip
-    /// Production" instead of the generic basename "Factory".
-    pub production_modules: HashMap<EntityId, String>,
+    /// All distinct production-module macros (lowercase, in construction order)
+    /// captured from `<entry macro="prod_*"/>` inside `<construction><sequence>`.
+    /// Resolved at display time via `waregroups.xml` priority and `wares.xml`
+    /// `factoryname` so single-ware factories and multi-ware complexes match X4.
+    pub production_modules: HashMap<EntityId, Vec<String>>,
     /// Stations carrying a wharf build-module (builds S/M ships). Drives the
     /// "Wharfs" map filter.
     pub wharf_stations: HashSet<EntityId>,
@@ -52,6 +63,10 @@ pub struct World {
     /// Trading stations (station macro contains `tradestation`). Drives the
     /// "Trade stations" map filter.
     pub trade_stations: HashSet<EntityId>,
+    /// Stations carrying `defence_*` modules in their construction sequence.
+    /// Used as a naming fallback ("Defence Platform") when no explicit name,
+    /// build module, trade macro, or production module applies.
+    pub defence_stations: HashSet<EntityId>,
     /// Per-entity `nameindex` attribute from the save (e.g. 1, 2, …). The game
     /// renders this as a trailing roman numeral on generated names ("… I").
     /// Absent for entities the game didn't number.
@@ -63,6 +78,9 @@ pub struct World {
     /// Entities flagged `state="wreck"` in the save — destroyed hulls. Rendered
     /// with a hatched ("zebra") fill instead of a solid faction colour.
     pub wreck_entities: HashSet<EntityId>,
+    /// Live gate state deltas parsed from the savegame, keyed by
+    /// `(sector_macro_lowercase, gate_connection_name_lowercase)`.
+    pub gate_states: HashMap<(String, String), LiveGateState>,
 }
 
 impl World {
@@ -293,10 +311,10 @@ mod tests {
     fn production_modules_round_trip() {
         let mut w = World::new();
         w.production_modules
-            .insert(0x100, "prod_gen_microchips_macro".into());
+            .insert(0x100, vec!["prod_gen_microchips_macro".into()]);
         assert_eq!(
-            w.production_modules.get(&0x100).map(String::as_str),
-            Some("prod_gen_microchips_macro")
+            w.production_modules.get(&0x100).map(Vec::as_slice),
+            Some(&["prod_gen_microchips_macro".to_string()][..])
         );
     }
 

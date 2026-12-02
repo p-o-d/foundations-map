@@ -65,33 +65,46 @@ pub fn parse_save(
     let t_stage3 = Instant::now();
     let bytes = Arc::new(scan_out.bytes);
     let chunks = scan_out.chunks;
-    let entity_lists: Vec<Vec<types::EntityRecord>> = chunks
+    let chunk_results: Vec<types::SectorChunkResult> = chunks
         .par_iter()
         .map(|chunk| {
             let slice = &bytes[chunk.byte_range.clone()];
-            sector_chunk::parse_sector_chunk(slice, &chunk.sector_macro)
+            sector_chunk::parse_sector_chunk_full(slice, &chunk.sector_macro)
         })
         .collect();
     let stage3_ms = t_stage3.elapsed().as_millis();
 
-    let chunk_count = entity_lists.len();
+    let chunk_count = chunk_results.len();
+    let mut entity_lists: Vec<Vec<types::EntityRecord>> = Vec::with_capacity(chunk_count);
+    let mut gate_lists: Vec<Vec<types::GateRecord>> = Vec::with_capacity(chunk_count);
+    for cr in chunk_results {
+        entity_lists.push(cr.entities);
+        gate_lists.push(cr.gates);
+    }
     let entity_count: usize = entity_lists.iter().map(Vec::len).sum();
 
     // Stage 4: merge.
     let t_stage4 = Instant::now();
-    let world = merge::merge(
+    let mut world = merge::merge(
         entity_lists,
         sector_macros,
         zone_positions,
         faction_strings,
         next_faction_id,
     );
+    merge::merge_gates(&mut world, gate_lists);
     let stage4_ms = t_stage4.elapsed().as_millis();
 
     let total_ms = t_total.elapsed().as_millis();
     eprintln!(
-        "[parse] stage1+2={}ms stage3={}ms stage4={}ms total={}ms chunks={} entities={}",
-        stage12_ms, stage3_ms, stage4_ms, total_ms, chunk_count, entity_count
+        "[parse] stage1+2={}ms stage3={}ms stage4={}ms total={}ms chunks={} entities={} gates={}",
+        stage12_ms,
+        stage3_ms,
+        stage4_ms,
+        total_ms,
+        chunk_count,
+        entity_count,
+        world.gate_states.len()
     );
     eprintln!(
         "[parse] wharfs={} shipyards={} trade_stations={}",

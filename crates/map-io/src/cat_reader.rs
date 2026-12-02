@@ -6,26 +6,26 @@ use rayon::prelude::*;
 
 /// Read *every* archive copy of each wanted path in a single parallel pass.
 ///
-/// Returns, per matched path, the bytes from each archive that holds it, in load
-/// order (main `01..08` before DLC `ext_*`). Used for files that DLCs override or
-/// extend and must all be merged (mapdefaults, god, factions, …). Each cat index
-/// is line-scanned exactly once to compute byte offsets, but bytes are only read
-/// (and allocated) for paths in `wanted` — far cheaper than indexing all ~330k
-/// archive entries to fetch a few.
+/// Follows X4 VFS precedence within each archive root (base game `01..09.cat`
+/// and each extension's `ext_01..ext_NN.cat`): higher-numbered `.cat` archives
+/// in the same root replace earlier copies of the same internal path, while
+/// copies across different roots (base + each DLC extension) are all kept in
+/// load order so DLC diffs and extensions merge properly.
 pub fn read_all_files(
     game_dir: &Path,
     wanted: &std::collections::HashSet<String>,
 ) -> HashMap<String, Vec<Vec<u8>>> {
-    // Per-archive (in load order): matched (path, bytes) pairs.
-    let per_archive: Vec<Vec<(String, Vec<u8>)>> = archive_sources(game_dir)
+    // Per-archive (in load order): (archive_root, matched (path, bytes) pairs).
+    let per_archive: Vec<(PathBuf, Vec<(String, Vec<u8>)>)> = archive_sources(game_dir)
         .par_iter()
         .map(|(cat_path, dat_path)| {
+            let root = cat_path.parent().unwrap_or(game_dir).to_path_buf();
             let mut out: Vec<(String, Vec<u8>)> = Vec::new();
             let Ok(content) = std::fs::read_to_string(cat_path) else {
-                return out;
+                return (root, out);
             };
             let Ok(mut dat) = std::fs::File::open(dat_path) else {
-                return out;
+                return (root, out);
             };
             let mut offset: u64 = 0;
             for line in content.lines() {
@@ -40,14 +40,24 @@ pub fn read_all_files(
                 }
                 offset += size;
             }
-            out
+            (root, out)
         })
         .collect();
 
+    // Deduplicate within each (archive_root, internal_path): later (higher-numbered)
+    // cat in the same root replaces earlier copies, preserving load order.
     let mut result: HashMap<String, Vec<Vec<u8>>> = HashMap::new();
-    for archive in per_archive {
+    let mut slot_index: HashMap<(PathBuf, String), usize> = HashMap::new();
+    for (root, archive) in per_archive {
         for (path, bytes) in archive {
-            result.entry(path).or_default().push(bytes);
+            let list = result.entry(path.clone()).or_default();
+            let key = (root.clone(), path);
+            if let Some(&idx) = slot_index.get(&key) {
+                list[idx] = bytes;
+            } else {
+                slot_index.insert(key, list.len());
+                list.push(bytes);
+            }
         }
     }
     result
@@ -64,7 +74,9 @@ pub fn read_files(
 ) -> HashMap<String, Vec<u8>> {
     read_all_files(game_dir, wanted)
         .into_iter()
-        .filter_map(|(path, mut copies)| (!copies.is_empty()).then(|| (path, copies.swap_remove(0))))
+        .filter_map(|(path, mut copies)| {
+            (!copies.is_empty()).then(|| (path, copies.swap_remove(0)))
+        })
         .collect()
 }
 
@@ -178,9 +190,16 @@ fn search_cat(cat_path: &Path, dat_path: &Path, target: &str) -> Option<Vec<u8>>
 
 /// Enumerate all (path, data) pairs across main and DLC cats whose internal path
 /// starts with `prefix` and ends with `suffix`. Both prefix and suffix can be empty.
+///
+/// Follows X4 VFS precedence per archive root: if both `02.cat` and `06.cat`
+/// contain the same internal path (e.g. `maps/xu_ep2_universe/zones.xml`), the
+/// higher-numbered archive replaces the earlier one, while distinct extension
+/// roots keep their own diff/extension copies.
 pub fn list_files_matching(game_dir: &Path, prefix: &str, suffix: &str) -> Vec<(String, Vec<u8>)> {
-    let mut results = Vec::new();
+    let mut results: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut slot_index: HashMap<(PathBuf, String), usize> = HashMap::new();
     for (cat_path, dat_path) in archive_sources(game_dir) {
+        let root = cat_path.parent().unwrap_or(game_dir).to_path_buf();
         let Ok(content) = std::fs::read_to_string(&cat_path) else {
             continue;
         };
@@ -192,10 +211,17 @@ pub fn list_files_matching(game_dir: &Path, prefix: &str, suffix: &str) -> Vec<(
             let Some((path, size)) = parse_cat_line(line) else {
                 continue;
             };
-            if path.starts_with(prefix) && path.ends_with(suffix) {
-                if dat.seek(SeekFrom::Start(offset)).is_ok() {
-                    let mut buf = vec![0u8; size as usize];
-                    if dat.read_exact(&mut buf).is_ok() {
+            if path.starts_with(prefix)
+                && path.ends_with(suffix)
+                && dat.seek(SeekFrom::Start(offset)).is_ok()
+            {
+                let mut buf = vec![0u8; size as usize];
+                if dat.read_exact(&mut buf).is_ok() {
+                    let key = (root.clone(), path.to_string());
+                    if let Some(&idx) = slot_index.get(&key) {
+                        results[idx].1 = buf;
+                    } else {
+                        slot_index.insert(key, results.len());
                         results.push((path.to_string(), buf));
                     }
                 }
@@ -204,4 +230,49 @@ pub fn list_files_matching(game_dir: &Path, prefix: &str, suffix: &str) -> Vec<(
         }
     }
     results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_files_matching_prefers_higher_cat_within_same_root_and_keeps_dlc_copies() {
+        let dir = std::env::temp_dir().join(format!("foundations_cat_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dlc_dir = dir.join("extensions/dlc_test");
+        std::fs::create_dir_all(&dlc_dir).unwrap();
+
+        let v1 = b"old-zones-v1";
+        let v2 = b"patched-zones-v2";
+        let dlc = b"dlc-zones-diff";
+
+        std::fs::write(
+            dir.join("01.cat"),
+            format!("maps/xu_ep2_universe/zones.xml {} 0 0\n", v1.len()),
+        )
+        .unwrap();
+        std::fs::write(dir.join("01.dat"), v1).unwrap();
+
+        std::fs::write(
+            dir.join("02.cat"),
+            format!("maps/xu_ep2_universe/zones.xml {} 0 0\n", v2.len()),
+        )
+        .unwrap();
+        std::fs::write(dir.join("02.dat"), v2).unwrap();
+
+        std::fs::write(
+            dlc_dir.join("ext_01.cat"),
+            format!("maps/xu_ep2_universe/zones.xml {} 0 0\n", dlc.len()),
+        )
+        .unwrap();
+        std::fs::write(dlc_dir.join("ext_01.dat"), dlc).unwrap();
+
+        let matched = list_files_matching(&dir, "maps/xu_ep2_universe/", ".xml");
+        assert_eq!(matched.len(), 2, "base patched + 1 DLC copy");
+        assert_eq!(matched[0].1, v2, "02.cat must override 01.cat");
+        assert_eq!(matched[1].1, dlc, "DLC copy must be preserved");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

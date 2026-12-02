@@ -4,21 +4,29 @@
 //! `Vec<EntityRecord>` with ships and stations. No shared state.
 
 use glam::Vec3;
-use map_domain::world::{LiveObjectKind, TradeOffer};
+use map_domain::world::{LiveGateState, LiveObjectKind, TradeOffer};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
-use super::types::EntityRecord;
+use super::types::{EntityRecord, GateRecord, SectorChunkResult};
 
-/// Parse one sector subtree. Failures inside a single chunk are swallowed
-/// (return whatever was parsed before the error) — Stage 2 already validated
-/// the chunk boundaries, and a single bad sector should not abort the whole
-/// parse.
+/// Parse one sector subtree, returning only live ships/stations. Thin wrapper
+/// over [`parse_sector_chunk_full`] for callers/tests that only inspect entities.
 pub fn parse_sector_chunk(slice: &[u8], sector_macro: &str) -> Vec<EntityRecord> {
+    parse_sector_chunk_full(slice, sector_macro).entities
+}
+
+/// Parse one sector subtree for both live entities (ships/stations) AND live
+/// jumpgate state deltas (`<component class="gate">`). Failures inside a single
+/// chunk are swallowed (return whatever was parsed before the error) — Stage 2
+/// already validated the chunk boundaries, and a single bad sector should not
+/// abort the whole parse.
+pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkResult {
     let mut reader = Reader::from_reader(slice);
     reader.config_mut().trim_text(true);
 
     let mut out: Vec<EntityRecord> = Vec::new();
+    let mut gates: Vec<GateRecord> = Vec::new();
     let mut buf: Vec<u8> = Vec::new();
 
     let mut comp_depth: u32 = 0;
@@ -26,6 +34,11 @@ pub fn parse_sector_chunk(slice: &[u8], sector_macro: &str) -> Vec<EntityRecord>
     // One frame per *open* component (zone, station, ship, …) regardless of class.
     // Lets us sum the full offset chain and find the enclosing zone for an entity.
     let mut comp_stack: Vec<CompFrame> = Vec::new();
+    // Tracks open `<connection connection="...">` attributes so a nested
+    // `<component class="gate">` knows its zone gate connection name.
+    let mut conn_stack: Vec<Option<String>> = Vec::new();
+    // Active `<component class="gate">` currently being parsed, if any.
+    let mut pending_gate: Option<PendingGate> = None;
     // Depth at which we are currently inside an <offset> element; None otherwise.
     let mut offset_depth: Option<u32> = None;
     // True while inside an `<offers>` element. `<trade>` elements inside this
@@ -37,9 +50,17 @@ pub fn parse_sector_chunk(slice: &[u8], sector_macro: &str) -> Vec<EntityRecord>
 
     loop {
         match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) if e.name().as_ref() == b"connection" => {
+                let conn_name = attr_str(e, b"connection").map(|s| s.to_lowercase());
+                conn_stack.push(conn_name);
+            }
+            Ok(Event::End(ref e)) if e.name().as_ref() == b"connection" => {
+                conn_stack.pop();
+            }
             Ok(Event::Start(ref e)) if e.name().as_ref() == b"component" => {
                 comp_depth += 1;
-                let zone_macro = if attr_str(e, b"class").as_deref() == Some("zone") {
+                let class_attr = attr_str(e, b"class");
+                let zone_macro = if class_attr.as_deref() == Some("zone") {
                     attr_str(e, b"macro").map(|m| m.to_lowercase())
                 } else {
                     None
@@ -48,6 +69,18 @@ pub fn parse_sector_chunk(slice: &[u8], sector_macro: &str) -> Vec<EntityRecord>
                     offset: None,
                     zone_macro,
                 });
+                if class_attr.as_deref() == Some("gate") && pending_gate.is_none() {
+                    if let Some(gate_conn) = conn_stack.last().and_then(|c| c.clone())
+                        && !gate_conn.is_empty()
+                    {
+                        pending_gate = Some(PendingGate {
+                            open_depth: comp_depth,
+                            gate_conn,
+                            explicit_active: None,
+                            has_connected: false,
+                        });
+                    }
+                }
                 if let Some(p) = build_pending(e, comp_depth, stack.last().map(|sp| sp.id)) {
                     stack.push(p);
                 }
@@ -68,6 +101,19 @@ pub fn parse_sector_chunk(slice: &[u8], sector_macro: &str) -> Vec<EntityRecord>
                 }
             }
             Ok(Event::End(ref e)) if e.name().as_ref() == b"component" => {
+                if let Some(pg) = pending_gate.as_ref()
+                    && pg.open_depth == comp_depth
+                {
+                    let pg = pending_gate.take().unwrap();
+                    gates.push(GateRecord {
+                        sector_macro: sector_macro.to_string(),
+                        gate_conn: pg.gate_conn,
+                        state: LiveGateState {
+                            explicit_active: pg.explicit_active,
+                            has_connected: pg.has_connected,
+                        },
+                    });
+                }
                 if let Some(top) = stack.last() {
                     if top.open_depth == comp_depth {
                         let mut p = stack.pop().unwrap();
@@ -101,10 +147,13 @@ pub fn parse_sector_chunk(slice: &[u8], sector_macro: &str) -> Vec<EntityRecord>
                             zone_macro,
                             trade_offers: std::mem::take(&mut p.trade_offers),
                             display_name_ref: p.display_name_ref.take(),
-                            production_module_macro: p.production_module_macro.take(),
+                            production_module_macros: std::mem::take(
+                                &mut p.production_module_macros,
+                            ),
                             is_wharf: p.is_wharf,
                             is_shipyard: p.is_shipyard,
                             is_trade: p.is_trade,
+                            is_defence: p.is_defence,
                             name_index: p.name_index,
                             job: p.job.take(),
                             is_wreck: p.is_wreck,
@@ -114,9 +163,22 @@ pub fn parse_sector_chunk(slice: &[u8], sector_macro: &str) -> Vec<EntityRecord>
                 comp_stack.pop();
                 comp_depth = comp_depth.saturating_sub(1);
             }
-            // A self-closing build-module `<component .../>`: detect only, do not
+            // A self-closing build-module or gate `<component .../>`: detect only, do not
             // touch the depth/zone stacks (there is no matching End event).
             Ok(Event::Empty(ref e)) if e.name().as_ref() == b"component" => {
+                if attr_str(e, b"class").as_deref() == Some("gate")
+                    && let Some(gate_conn) = conn_stack.last().and_then(|c| c.clone())
+                    && !gate_conn.is_empty()
+                {
+                    gates.push(GateRecord {
+                        sector_macro: sector_macro.to_string(),
+                        gate_conn,
+                        state: LiveGateState {
+                            explicit_active: None,
+                            has_connected: false,
+                        },
+                    });
+                }
                 if let Some(kind) = attr_str(e, b"macro").as_deref().and_then(build_module_kind) {
                     if let Some(station) = stack
                         .iter_mut()
@@ -128,6 +190,25 @@ pub fn parse_sector_chunk(slice: &[u8], sector_macro: &str) -> Vec<EntityRecord>
                             BuildKind::Shipyard => station.is_shipyard = true,
                         }
                     }
+                }
+            }
+            Ok(Event::Empty(ref e)) | Ok(Event::Start(ref e)) if e.name().as_ref() == b"object" => {
+                if let Some(pg) = pending_gate.as_mut()
+                    && pg.open_depth == comp_depth
+                    && let Some(active_str) = attr_str(e, b"active")
+                {
+                    match active_str.as_str() {
+                        "1" | "true" => pg.explicit_active = Some(true),
+                        "0" | "false" => pg.explicit_active = Some(false),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::Empty(ref e)) | Ok(Event::Start(ref e))
+                if e.name().as_ref() == b"connected" =>
+            {
+                if let Some(pg) = pending_gate.as_mut() {
+                    pg.has_connected = true;
                 }
             }
             Ok(Event::Start(ref e)) if e.name().as_ref() == b"offset" => {
@@ -167,11 +248,22 @@ pub fn parse_sector_chunk(slice: &[u8], sector_macro: &str) -> Vec<EntityRecord>
             {
                 if let Some(macro_val) = attr_str(e, b"macro") {
                     let macro_lc = macro_val.to_lowercase();
-                    if macro_lc.starts_with("prod_") {
-                        if let Some(top) = stack.last_mut() {
-                            if top.production_module_macro.is_none() {
-                                top.production_module_macro = Some(macro_lc);
+                    if let Some(station) = stack
+                        .iter_mut()
+                        .rev()
+                        .find(|p| p.kind == LiveObjectKind::Station)
+                    {
+                        if macro_lc.starts_with("prod_") {
+                            if !station.production_module_macros.contains(&macro_lc) {
+                                station.production_module_macros.push(macro_lc);
                             }
+                        } else if let Some(bk) = build_module_kind(&macro_lc) {
+                            match bk {
+                                BuildKind::Wharf => station.is_wharf = true,
+                                BuildKind::Shipyard => station.is_shipyard = true,
+                            }
+                        } else if macro_lc.starts_with("defence_") {
+                            station.is_defence = true;
                         }
                     }
                 }
@@ -219,7 +311,17 @@ pub fn parse_sector_chunk(slice: &[u8], sector_macro: &str) -> Vec<EntityRecord>
         }
         buf.clear();
     }
-    out
+    SectorChunkResult {
+        entities: out,
+        gates,
+    }
+}
+
+struct PendingGate {
+    open_depth: u32,
+    gate_conn: String,
+    explicit_active: Option<bool>,
+    has_connected: bool,
 }
 
 struct Pending {
@@ -232,10 +334,11 @@ struct Pending {
     owner: Option<String>,
     trade_offers: Vec<TradeOffer>,
     display_name_ref: Option<String>,
-    production_module_macro: Option<String>,
+    production_module_macros: Vec<String>,
     is_wharf: bool,
     is_shipyard: bool,
     is_trade: bool,
+    is_defence: bool,
     name_index: Option<u32>,
     job: Option<String>,
     is_wreck: bool,
@@ -333,10 +436,11 @@ fn build_pending(e: &BytesStart<'_>, depth: u32, parent_id: Option<u32>) -> Opti
         owner,
         trade_offers: Vec::new(),
         display_name_ref,
-        production_module_macro: None,
+        production_module_macros: Vec::new(),
         is_wharf,
         is_shipyard,
         is_trade,
+        is_defence: false,
         name_index,
         job: None,
         is_wreck,
@@ -724,15 +828,17 @@ mod tests {
     }
 
     #[test]
-    fn captures_first_prod_module_in_station_construction() {
+    fn captures_all_distinct_prod_modules_in_station_construction() {
         let chunk: &[u8] = br#"<component class="sector" macro="m">
   <component class="station" macro="station_gen_factory_base_01_macro" id="[0x100]">
     <offset><position x="0" y="0" z="0"/></offset>
     <construction>
       <sequence>
         <entry id="[0x1]" index="1" macro="pier_spl_harbor_01_macro"/>
-        <entry id="[0x2]" index="2" macro="prod_gen_microchips_macro"/>
-        <entry id="[0x3]" index="3" macro="prod_gen_energycells_macro"/>
+        <entry id="[0x2]" index="2" macro="prod_gen_energycells_macro"/>
+        <entry id="[0x3]" index="3" macro="prod_gen_microchips_macro"/>
+        <entry id="[0x4]" index="4" macro="prod_gen_energycells_macro"/>
+        <entry id="[0x5]" index="5" macro="defence_arg_disc_01_macro"/>
       </sequence>
     </construction>
   </component>
@@ -740,9 +846,32 @@ mod tests {
         let out = parse_sector_chunk(chunk, "m");
         let st = out.iter().find(|r| r.id == 0x100).unwrap();
         assert_eq!(
-            st.production_module_macro.as_deref(),
-            Some("prod_gen_microchips_macro")
+            st.production_module_macros,
+            vec![
+                "prod_gen_energycells_macro".to_string(),
+                "prod_gen_microchips_macro".to_string()
+            ]
         );
+        assert!(st.is_defence);
+    }
+
+    #[test]
+    fn detects_under_construction_build_modules_in_sequence() {
+        let chunk: &[u8] = br#"<component class="sector" macro="m">
+  <component class="station" macro="station_gen_factory_base_01_macro" owner="player" id="[0x100]">
+    <offset><position x="0" y="0" z="0"/></offset>
+    <construction>
+      <sequence>
+        <entry id="[0x1]" macro="prod_gen_energycells_macro"/>
+        <entry id="[0x2]" macro="buildmodule_gen_ships_l_macro"/>
+      </sequence>
+    </construction>
+  </component>
+</component>"#;
+        let out = parse_sector_chunk(chunk, "m");
+        let st = out.iter().find(|r| r.id == 0x100).unwrap();
+        assert!(st.is_shipyard);
+        assert!(!st.is_wharf);
     }
 
     #[test]
@@ -757,7 +886,76 @@ mod tests {
 </component>"#;
         let out = parse_sector_chunk(chunk, "m");
         let st = out.iter().find(|r| r.id == 0x100).unwrap();
-        assert_eq!(st.production_module_macro, None);
+        assert!(st.production_module_macros.is_empty());
+    }
+
+    #[test]
+    fn parses_live_gate_activation_deltas_and_connection_presence() {
+        let chunk: &[u8] = br#"<component class="sector" macro="cluster_31_sector001_macro">
+  <component class="zone" macro="zone001_cluster_31_sector001_macro">
+    <connections>
+      <connection connection="connection_ClusterGate031To601b">
+        <component class="gate" macro="props_gates_anc_gate_anim_macro" connection="space" id="[0x10]">
+          <offset default="1"/>
+          <object active="1"/>
+          <connections><connection connection="clustergate031to601b" id="[0x11]"><connected connection="[0x20]"/></connection></connections>
+        </component>
+      </connection>
+      <connection connection="connection_clustergate008to704">
+        <component class="gate" macro="props_gates_anc_gate_macro" connection="space" id="[0x12]">
+          <offset default="1"/>
+          <object active="0"/>
+          <connections><connection connection="clustergate008to704" id="[0x13]"><connected connection="[0x21]"/></connection></connections>
+        </component>
+      </connection>
+      <connection connection="connection_clustergate411to425">
+        <component class="gate" macro="props_gates_anc_gate_anim_macro" connection="space" id="[0x14]">
+          <offset default="1"/>
+          <connections><connection connection="clustergate411to425" id="[0x15]"><connected connection="[0x22]"/></connection></connections>
+        </component>
+      </connection>
+      <connection connection="connection_clustergate721to">
+        <component class="gate" macro="props_gates_anc_gate_macro" connection="space" id="[0x16]">
+          <offset default="1"/>
+        </component>
+      </connection>
+    </connections>
+  </component>
+</component>"#;
+        let res = parse_sector_chunk_full(chunk, "cluster_31_sector001_macro");
+        assert_eq!(res.gates.len(), 4);
+
+        let activated = res
+            .gates
+            .iter()
+            .find(|g| g.gate_conn == "connection_clustergate031to601b")
+            .unwrap();
+        assert_eq!(activated.state.explicit_active, Some(true));
+        assert!(activated.state.has_connected);
+
+        let deactivated = res
+            .gates
+            .iter()
+            .find(|g| g.gate_conn == "connection_clustergate008to704")
+            .unwrap();
+        assert_eq!(deactivated.state.explicit_active, Some(false));
+        assert!(deactivated.state.has_connected);
+
+        let inherited = res
+            .gates
+            .iter()
+            .find(|g| g.gate_conn == "connection_clustergate411to425")
+            .unwrap();
+        assert_eq!(inherited.state.explicit_active, None);
+        assert!(inherited.state.has_connected);
+
+        let unlinked = res
+            .gates
+            .iter()
+            .find(|g| g.gate_conn == "connection_clustergate721to")
+            .unwrap();
+        assert_eq!(unlinked.state.explicit_active, None);
+        assert!(!unlinked.state.has_connected);
     }
 
     #[test]

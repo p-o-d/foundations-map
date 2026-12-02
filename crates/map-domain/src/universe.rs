@@ -1,6 +1,8 @@
-use crate::ids::{ClusterId, FactionId, SectorId};
-use crate::objects::StaticObject;
+use crate::ids::{ClusterId, FactionId, ObjectId, SectorId};
+use crate::objects::{StaticObject, StaticObjectKind};
+use crate::world::LiveGateState;
 use glam::Vec2;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
 pub struct FactionMeta {
@@ -10,6 +12,27 @@ pub struct FactionMeta {
     /// Plant I"). Empty when the faction has no shortname.
     pub short_name: String,
     pub color: [u8; 4],
+}
+
+/// Ware-group naming priority and complex name from `libraries/waregroups.xml`
+/// (e.g. `hightech`: priority 11, factory_name `"High Tech Factory"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WareGroupMeta {
+    pub priority: u32,
+    pub factory_name: String,
+}
+
+/// Authoritative endpoint metadata for a jumpgate `Connection`, linking two
+/// `(SectorId, gate_connection_name_lowercase)` endpoints to their entry in
+/// `Universe.connections`. Lets savegame gate-state deltas update connection
+/// active flags deterministically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateConnectionLink {
+    pub from: SectorId,
+    pub from_gate: String,
+    pub to: SectorId,
+    pub to_gate: String,
+    pub connection_index: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -23,6 +46,10 @@ pub struct Connection {
     pub from: SectorId,
     pub to: SectorId,
     pub gate_type: GateType,
+    /// Whether this route is currently active/traversable. Superhighways are
+    /// always active; jumpgates are active iff both endpoint gates are active
+    /// (combining static `zones.xml`/`galaxy.xml` defaults with live save deltas).
+    pub active: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -102,6 +129,25 @@ pub struct Universe {
     /// sectors with no yields.
     pub sector_resources:
         std::collections::HashMap<SectorId, Vec<crate::resources::SectorResource>>,
+    /// Lowercase ware group id (e.g. "hightech") → priority + complex factory name,
+    /// parsed from `libraries/waregroups.xml`. Used to name multi-ware complexes
+    /// identically to X4 (where higher-priority groups override Energy Cells).
+    pub ware_groups: HashMap<String, WareGroupMeta>,
+    /// Lowercase ware id (e.g. "microchips") → lowercase ware group id
+    /// (e.g. "hightech"), parsed from `libraries/wares.xml` `group=` attribute.
+    pub ware_to_group: HashMap<String, String>,
+    /// Static default activation per `(SectorId, gate_connection_name_lowercase)`:
+    /// `true` iff the gate does not have `<state active="false"/>` in `zones.xml`
+    /// AND is linked in `galaxy.xml`. Preserved so save reloads reset cleanly.
+    pub static_gate_active: HashMap<(SectorId, String), bool>,
+    /// Maps each gate `StaticObject.id` → `(SectorId, gate_connection_name_lowercase)`
+    /// so savegame gate-state deltas can toggle `"Status" = "Inactive"` in-place.
+    pub gate_object_keys: HashMap<ObjectId, (SectorId, String)>,
+    /// Authoritative endpoint links for jumpgate `connections`.
+    pub gate_connections: Vec<GateConnectionLink>,
+    /// Monotonically incremented whenever connection active states change (e.g.
+    /// after applying savegame gate overrides) so 2D route caches invalidate.
+    pub route_revision: u64,
 }
 
 impl Universe {
@@ -121,6 +167,84 @@ impl Universe {
             .iter()
             .map(|c| if c.from == id { c.to } else { c.from })
             .collect()
+    }
+
+    /// Apply live savegame gate-state deltas onto both `Sector.static_objects`
+    /// (`("Status", "Inactive")` detail convention) and `Universe.connections`
+    /// (`Connection.active`).
+    ///
+    /// Always starts from `static_gate_active` defaults so reloading a different
+    /// save resets previously overridden gates cleanly.
+    pub fn apply_gate_overrides(&mut self, live_states: &HashMap<(String, String), LiveGateState>) {
+        // Reverse map: SectorId -> lowercase sector macro.
+        let id_to_macro: HashMap<SectorId, String> = self
+            .sector_macros
+            .iter()
+            .map(|(m, &id)| (id, m.clone()))
+            .collect();
+
+        // Compute effective active state for every known gate.
+        let mut effective: HashMap<(SectorId, String), bool> =
+            HashMap::with_capacity(self.static_gate_active.len());
+        for (&(sec_id, ref gate_conn), &static_active) in &self.static_gate_active {
+            let active = if let Some(sec_macro) = id_to_macro.get(&sec_id)
+                && let Some(live) = live_states.get(&(sec_macro.clone(), gate_conn.clone()))
+            {
+                let mut a = live.explicit_active.unwrap_or(static_active);
+                if !live.has_connected {
+                    a = false;
+                }
+                a
+            } else {
+                static_active
+            };
+            effective.insert((sec_id, gate_conn.clone()), active);
+        }
+
+        // Update StaticObject.details ("Status" = "Inactive") on every tracked gate.
+        for sector in &mut self.sectors {
+            for obj in &mut sector.static_objects {
+                if obj.kind != StaticObjectKind::Gate {
+                    continue;
+                }
+                let Some(key) = self.gate_object_keys.get(&obj.id) else {
+                    continue;
+                };
+                let is_active = effective.get(key).copied().unwrap_or(true);
+                obj.details
+                    .retain(|(k, _)| !k.eq_ignore_ascii_case("Status"));
+                if !is_active {
+                    obj.details
+                        .push(("Status".to_string(), "Inactive".to_string()));
+                }
+            }
+        }
+
+        // Recompute Connection.active for all jumpgate connections: active iff
+        // at least one gate pair for that connection has BOTH endpoints active.
+        for link in &self.gate_connections {
+            if let Some(conn) = self.connections.get_mut(link.connection_index) {
+                conn.active = false;
+            }
+        }
+        for link in &self.gate_connections {
+            let from_active = effective
+                .get(&(link.from, link.from_gate.clone()))
+                .copied()
+                .unwrap_or(true);
+            let to_active = effective
+                .get(&(link.to, link.to_gate.clone()))
+                .copied()
+                .unwrap_or(true);
+            if from_active
+                && to_active
+                && let Some(conn) = self.connections.get_mut(link.connection_index)
+            {
+                conn.active = true;
+            }
+        }
+
+        self.route_revision = self.route_revision.wrapping_add(1);
     }
 }
 
@@ -146,6 +270,12 @@ mod tests {
             macro_identifications: HashMap::new(),
             zone_positions: HashMap::new(),
             sector_resources: HashMap::new(),
+            ware_groups: HashMap::new(),
+            ware_to_group: HashMap::new(),
+            static_gate_active: HashMap::new(),
+            gate_object_keys: HashMap::new(),
+            gate_connections: Vec::new(),
+            route_revision: 0,
             sectors: vec![
                 Sector {
                     id: a,
@@ -173,6 +303,7 @@ mod tests {
                 from: a,
                 to: b,
                 gate_type: GateType::Standard,
+                active: true,
             }],
         }
     }
@@ -259,5 +390,111 @@ mod tests {
             Some("{20101,30804}")
         );
         assert!(u.macro_identifications.get("missing").is_none());
+    }
+
+    #[test]
+    fn apply_gate_overrides_handles_story_activation_deactivation_and_reset() {
+        let mut u = make_universe();
+        let a = SectorId(1);
+        let b = SectorId(2);
+        u.sector_macros
+            .insert("cluster_01_sector001_macro".into(), a);
+        u.sector_macros
+            .insert("cluster_02_sector001_macro".into(), b);
+
+        // Static default: both gates statically inactive (like Boron story gates).
+        let g_ab = "connection_clustergate001to002".to_string();
+        let g_ba = "connection_clustergate002to001".to_string();
+        u.static_gate_active.insert((a, g_ab.clone()), false);
+        u.static_gate_active.insert((b, g_ba.clone()), false);
+        u.gate_object_keys.insert(ObjectId(101), (a, g_ab.clone()));
+        u.gate_object_keys.insert(ObjectId(102), (b, g_ba.clone()));
+        u.sectors[0].static_objects.push(StaticObject {
+            id: ObjectId(101),
+            kind: StaticObjectKind::Gate,
+            position: glam::Vec3::ZERO,
+            faction: None,
+            name: "Gate → Hatikvah's Choice I".into(),
+            rotation: None,
+            details: vec![("Status".into(), "Inactive".into())],
+        });
+        u.sectors[1].static_objects.push(StaticObject {
+            id: ObjectId(102),
+            kind: StaticObjectKind::Gate,
+            position: glam::Vec3::ZERO,
+            faction: None,
+            name: "Gate → Argon Prime".into(),
+            rotation: None,
+            details: vec![("Status".into(), "Inactive".into())],
+        });
+        u.connections[0].active = false;
+        u.gate_connections.push(GateConnectionLink {
+            from: a,
+            from_gate: g_ab.clone(),
+            to: b,
+            to_gate: g_ba.clone(),
+            connection_index: 0,
+        });
+
+        // 1. Live save activates both endpoints -> gate objects & connection become active.
+        let mut live = HashMap::new();
+        live.insert(
+            ("cluster_01_sector001_macro".into(), g_ab.clone()),
+            LiveGateState {
+                explicit_active: Some(true),
+                has_connected: true,
+            },
+        );
+        live.insert(
+            ("cluster_02_sector001_macro".into(), g_ba.clone()),
+            LiveGateState {
+                explicit_active: Some(true),
+                has_connected: true,
+            },
+        );
+        u.apply_gate_overrides(&live);
+        assert!(u.connections[0].active);
+        assert!(!u.sectors[0].static_objects[0].is_inactive());
+        assert!(!u.sectors[1].static_objects[0].is_inactive());
+        assert_eq!(u.route_revision, 1);
+
+        // 2. Live save omits <object active=.../> on one side -> stays statically inactive,
+        //    so connection becomes inactive.
+        live.insert(
+            ("cluster_02_sector001_macro".into(), g_ba.clone()),
+            LiveGateState {
+                explicit_active: None,
+                has_connected: true,
+            },
+        );
+        u.apply_gate_overrides(&live);
+        assert!(!u.connections[0].active);
+        assert!(!u.sectors[0].static_objects[0].is_inactive());
+        assert!(u.sectors[1].static_objects[0].is_inactive());
+        assert_eq!(u.route_revision, 2);
+
+        // 3. Reloading empty live overrides resets cleanly back to static defaults.
+        u.apply_gate_overrides(&HashMap::new());
+        assert!(!u.connections[0].active);
+        assert!(u.sectors[0].static_objects[0].is_inactive());
+        assert!(u.sectors[1].static_objects[0].is_inactive());
+        assert_eq!(u.route_revision, 3);
+
+        // 4. Unconnected gate (has_connected == false) is forced inactive even if
+        //    explicit_active == Some(true) or static_active == true.
+        u.static_gate_active.insert((a, g_ab.clone()), true);
+        u.static_gate_active.insert((b, g_ba.clone()), true);
+        live.clear();
+        live.insert(
+            ("cluster_01_sector001_macro".into(), g_ab.clone()),
+            LiveGateState {
+                explicit_active: None,
+                has_connected: false,
+            },
+        );
+        u.apply_gate_overrides(&live);
+        assert!(!u.connections[0].active);
+        assert!(u.sectors[0].static_objects[0].is_inactive());
+        assert!(!u.sectors[1].static_objects[0].is_inactive());
     }
 }

@@ -129,18 +129,7 @@ impl App {
             .as_ref()
             .map(|(m, _)| m.player_location_name.as_str())
             .filter(|s| !s.is_empty())?;
-        let loc_lc = loc.to_lowercase();
-        self.universe
-            .sectors
-            .iter()
-            .find(|s| s.name.to_lowercase() == loc_lc)
-            .or_else(|| {
-                self.universe
-                    .sectors
-                    .iter()
-                    .find(|s| loc_lc.contains(&s.name.to_lowercase()))
-            })
-            .map(|s| s.id)
+        find_player_sector_id(loc, &self.universe)
     }
 
     /// Collect framing points for `sector_id` (static objects + live stations).
@@ -221,6 +210,7 @@ impl eframe::App for App {
                     faction_overrides,
                 } => {
                     crate::apply_faction_overrides(&mut self.universe, &faction_overrides);
+                    self.universe.apply_gate_overrides(&world.gate_states);
                     self.snapshot = Some((meta, world));
                     self.snapshot_error = None;
                     self.snapshot_loading = false;
@@ -616,5 +606,59 @@ impl eframe::App for App {
                     }
                 }
             });
+    }
+}
+
+/// Resolve a raw `SnapshotMeta.player_location_name` (which is typically an X4
+/// translation reference like `"{20004,310011}"`) against `universe.translations`
+/// and match it to a `SectorId`.
+pub(crate) fn find_player_sector_id(raw_loc: &str, universe: &Universe) -> Option<SectorId> {
+    if raw_loc.trim().is_empty() {
+        return None;
+    }
+    let resolved = crate::colors::resolve_location_name(raw_loc, universe);
+    let loc_lc = resolved.to_lowercase();
+    universe
+        .sectors
+        .iter()
+        .find(|s| s.name.to_lowercase() == loc_lc)
+        .or_else(|| {
+            universe
+                .sectors
+                .iter()
+                .find(|s| !s.name.is_empty() && loc_lc.contains(&s.name.to_lowercase()))
+        })
+        .map(|s| s.id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use map_domain::universe::Sector;
+
+    #[test]
+    fn find_player_sector_id_resolves_translation_ref() {
+        let mut u = Universe::default();
+        u.translations
+            .insert((20004, 310011), "Heretic's End".into());
+        u.sectors.push(Sector {
+            id: SectorId(31),
+            name: "Heretic's End".into(),
+            faction: None,
+            map_position: glam::Vec2::ZERO,
+            static_objects: vec![],
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+        });
+        assert_eq!(
+            find_player_sector_id("{20004,310011}", &u),
+            Some(SectorId(31))
+        );
+        assert_eq!(
+            find_player_sector_id("Heretic's End", &u),
+            Some(SectorId(31))
+        );
+        assert_eq!(find_player_sector_id("", &u), None);
     }
 }

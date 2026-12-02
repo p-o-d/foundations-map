@@ -23,6 +23,19 @@ pub struct StaticObject {
     pub details: Vec<(String, String)>,
 }
 
+impl StaticObject {
+    /// Returns `true` when this static object is marked inactive/dormant via
+    /// its `"Status"` detail entry (shared convention with 3D gate rendering).
+    pub fn is_inactive(&self) -> bool {
+        self.details.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("Status")
+                && (v.eq_ignore_ascii_case("Inactive")
+                    || v.eq_ignore_ascii_case("Dormant")
+                    || v.eq_ignore_ascii_case("Disabled"))
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
