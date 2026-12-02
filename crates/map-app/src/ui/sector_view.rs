@@ -13,7 +13,8 @@ use crate::renderer::atlas::{
 };
 use crate::renderer::camera::{OrbitCamera, content_bounds};
 use crate::renderer::gpu::{
-    FootInstance, HaloInstance, SceneCallback, SceneParams, StemInstance, radar_ring_radii,
+    FootInstance, GateMeshInstance, HaloInstance, PortalInstance, SceneCallback, SceneParams,
+    StemInstance, radar_ring_radii,
 };
 use crate::renderer::icons;
 use crate::settings::AppSettings;
@@ -178,17 +179,26 @@ impl SectorView3D {
             }
         }
 
-        // Smooth camera damping tick + gentle pulse for selection beacon / anomalies
+        // Smooth camera damping tick + gentle pulse for selection beacon / anomalies / 3D portals
         let has_anomalies = sector.is_some_and(|s| {
             s.static_objects
                 .iter()
                 .any(|o| matches!(o.kind, StaticObjectKind::Anomaly))
         });
+        let has_gates = settings.show_3d_gates
+            && sector.is_some_and(|s| {
+                s.static_objects
+                    .iter()
+                    .any(|o| matches!(o.kind, StaticObjectKind::Gate | StaticObjectKind::Highway))
+            });
         if camera.tick(dt) {
             ui.ctx().request_repaint();
         } else if selected_obj.is_some() || selected_entity.is_some() || has_anomalies {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(33));
+        } else if has_gates {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
         }
 
         // ── 1. Sleek Responsive 3D Viewport Header Bar ────────────────────
@@ -393,7 +403,7 @@ impl SectorView3D {
             });
 
         // ── 4. Hover Hit Testing (strictly excluding HUD & compass chrome)
-        // Computed before GPU stem upload so hovered stems illuminate smoothly on the same frame.
+        // Computed before GPU stem/gate upload so hovered elements illuminate on the same frame.
         let hovered = canvas_resp
             .hover_pos()
             .filter(|pos| !in_prev_chrome(*pos))
@@ -405,6 +415,7 @@ impl SectorView3D {
                         vp,
                         cam_eye,
                         cam_forward,
+                        sector_radius,
                         sec,
                         world,
                         selected_obj,
@@ -418,7 +429,7 @@ impl SectorView3D {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
-        // ── 5. Build GPU Volumetric Stems, Foot Anchors, & Landmark Halos ─
+        // ── 5. Build GPU Stems, Foot Anchors, Landmark Halos, & Real 3D Gates ─
         let (stems, feet) = if let Some(sec) = sector {
             build_stems_and_feet(
                 sec,
@@ -438,6 +449,22 @@ impl SectorView3D {
         let halos = sector
             .map(|sec| build_halos(sec, sector_radius))
             .unwrap_or_default();
+        let (jumpgate_instances, superhighway_instances, chevron_instances, portals) = if settings
+            .show_3d_gates
+            && let Some(sec) = sector
+        {
+            build_gates_3d(
+                sec,
+                sector_center,
+                sector_radius,
+                cam_eye,
+                view_rect.height(),
+                selected_obj,
+                hovered,
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        };
 
         let ppp = ui.ctx().pixels_per_point();
         let viewport_px = [
@@ -466,6 +493,10 @@ impl SectorView3D {
                     stems,
                     feet,
                     halos,
+                    jumpgate_instances,
+                    superhighway_instances,
+                    chevron_instances,
+                    portals,
                     viewport_px,
                 },
             },
@@ -490,23 +521,22 @@ impl SectorView3D {
             );
         }
 
-        // Gates & Superhighways (with glow arcs, directional chevrons & anti-overlap tags)
+        // 2D Gate hover/selection reticles & anti-overlap destination pill tags
         if settings.show_3d_gates
             && let Some(sec) = sector
         {
-            draw_gates_2d(
+            draw_gate_overlays_2d(
                 &view_painter,
                 view_rect,
                 vp,
                 cam_eye,
-                sector_center,
+                sector_radius,
                 sec,
                 universe,
                 selected_obj,
                 hovered,
                 settings.show_3d_gate_labels,
                 pulse,
-                time,
                 compass_rect,
                 hud_guard_rect,
             );
@@ -677,6 +707,7 @@ impl SectorView3D {
                     vp,
                     cam_eye,
                     cam_forward,
+                    sector_radius,
                     sec,
                     world,
                     selected_obj,
@@ -710,6 +741,7 @@ impl SectorView3D {
                     vp,
                     cam_eye,
                     cam_forward,
+                    sector_radius,
                     sec,
                     world,
                     selected_obj,
@@ -1638,6 +1670,7 @@ fn pick_target(
     vp: Mat4,
     cam_eye: Vec3,
     cam_forward: Vec3,
+    sector_radius: f32,
     sector: &Sector,
     world: Option<&World>,
     selected_obj: Option<ObjectId>,
@@ -1651,14 +1684,17 @@ fn pick_target(
         target: ClickedTarget,
     }
     let mut best: Option<HitCandidate> = None;
+    let fov_factor = 2.0 * 30.0_f32.to_radians().tan();
+    let safe_vh = rect.height().max(1.0);
 
     let consider = |sp: Pos2,
+                    hit_radius_px: f32,
                     rank: u8,
                     cam_depth: f32,
                     target: ClickedTarget,
                     best: &mut Option<HitCandidate>| {
         let d = sp.distance(ptr);
-        if d >= 22.0 {
+        if d >= hit_radius_px {
             return;
         }
         let wins = best.as_ref().is_none_or(|b| {
@@ -1698,7 +1734,23 @@ fn pick_target(
             } else {
                 0
             };
-            consider(sp, rank, depth, ClickedTarget::Static(obj.id), &mut best);
+            let hit_r = if is_gate {
+                let dist = (obj.position - cam_eye).length().max(1.0);
+                let world_per_px = dist * fov_factor / safe_vh;
+                let gate_px = gate_world_radius(obj.position, cam_eye, safe_vh, sector_radius)
+                    / world_per_px.max(1e-4);
+                (gate_px * 1.35).clamp(22.0, 54.0)
+            } else {
+                22.0
+            };
+            consider(
+                sp,
+                hit_r,
+                rank,
+                depth,
+                ClickedTarget::Static(obj.id),
+                &mut best,
+            );
         }
     }
     if let Some(world) = world {
@@ -1732,7 +1784,7 @@ fn pick_target(
                 } else {
                     0
                 };
-                consider(sp, rank, depth, ClickedTarget::Entity(eid), &mut best);
+                consider(sp, 22.0, rank, depth, ClickedTarget::Entity(eid), &mut best);
             }
         }
     }
@@ -2010,9 +2062,7 @@ fn draw_hover_card(
         }
     };
 
-    let Some(anchor) = anchor_pos else {
-        return None;
-    };
+    let anchor = anchor_pos?;
     if lines.is_empty() {
         return None;
     }
@@ -2163,28 +2213,266 @@ fn resolve_tag_rects(tags: &[(Pos2, f32, Vec2)], view_rect: Rect, obstacles: &[R
     results
 }
 
+/// Compute a gate's orthonormal 3D basis `(right, up, forward)` in X4
+/// left-handed world space so the portal ring lies in the XY plane facing
+/// horizontally inward toward `sector_center`.
+fn gate_orthonormal_basis(pos: Vec3, sector_center: Vec3) -> (Vec3, Vec3, Vec3) {
+    let mut forward = sector_center - pos;
+    forward.y = 0.0;
+    if forward.length_squared() < 1e-6 {
+        forward = Vec3::Z;
+    } else {
+        forward = forward.normalize();
+    }
+    let up = Vec3::Y;
+    let right = up.cross(forward).normalize_or_zero();
+    (right, up, forward)
+}
+
+/// Hybrid world-space radius (in km) for a 3D sculpted gate so it looks
+/// architectural and substantial both at sector overview and zoomed close up.
+fn gate_world_radius(pos: Vec3, cam_eye: Vec3, view_h: f32, sector_radius: f32) -> f32 {
+    let fov_factor = 2.0 * 30.0_f32.to_radians().tan();
+    let dist_to_cam = (pos - cam_eye).length().max(1.0);
+    let max_r = (sector_radius * 0.14).max(4.0);
+    (dist_to_cam * fov_factor / view_h.max(1.0) * 14.5).clamp(2.8, max_r)
+}
+
+type Gate3DBatch = (
+    Vec<GateMeshInstance>,
+    Vec<GateMeshInstance>,
+    Vec<GateMeshInstance>,
+    Vec<PortalInstance>,
+);
+
+/// Build GPU instanced 3D sculpted Jumpgates, twin-ring Superhighway
+/// accelerators, 3D directional transit chevrons, swirling event-horizon
+/// portal vortex discs, and horizontal 3D approach-lane ribbons.
 #[allow(clippy::too_many_arguments)]
-fn draw_gates_2d(
+fn build_gates_3d(
+    sector: &Sector,
+    sector_center: Vec3,
+    sector_radius: f32,
+    cam_eye: Vec3,
+    view_h: f32,
+    selected_obj: Option<ObjectId>,
+    hovered: Option<ClickedTarget>,
+) -> Gate3DBatch {
+    let mut jumpgates = Vec::new();
+    let mut superhighways = Vec::new();
+    let mut chevrons = Vec::new();
+    let mut portals = Vec::new();
+
+    for (idx, obj) in sector.static_objects.iter().enumerate() {
+        if !matches!(obj.kind, StaticObjectKind::Gate | StaticObjectKind::Highway) {
+            continue;
+        }
+        let (right, up, forward) = gate_orthonormal_basis(obj.position, sector_center);
+        let is_superhighway = matches!(obj.kind, StaticObjectKind::Highway);
+        let is_outbound = is_superhighway
+            && obj
+                .details
+                .iter()
+                .any(|(k, v)| k == "Direction" && v == "Outbound");
+        let is_selected = selected_obj == Some(obj.id);
+        let is_hovered = hovered == Some(ClickedTarget::Static(obj.id));
+
+        let highlight = if is_selected {
+            1.0
+        } else if is_hovered {
+            0.5
+        } else {
+            0.0
+        };
+        let scale_boost = if is_selected {
+            1.08
+        } else if is_hovered {
+            1.04
+        } else {
+            1.0
+        };
+        let gate_r = gate_world_radius(obj.position, cam_eye, view_h, sector_radius) * scale_boost;
+
+        let base_col = if is_selected {
+            theme::SELECTION
+        } else if is_superhighway {
+            if is_hovered {
+                theme::lerp_color(theme::GATE_GREEN, Color32::WHITE, 0.35)
+            } else {
+                theme::GATE_GREEN
+            }
+        } else {
+            let cobalt = theme::lerp_color(theme::GATE_BLUE, theme::ACCENT, 0.28);
+            if is_hovered {
+                theme::lerp_color(cobalt, Color32::WHITE, 0.35)
+            } else {
+                cobalt
+            }
+        };
+        let tint_rgb = [
+            base_col.r() as f32 / 255.0,
+            base_col.g() as f32 / 255.0,
+            base_col.b() as f32 / 255.0,
+        ];
+        let emissive_mul = if is_selected {
+            1.12
+        } else if is_hovered {
+            1.06
+        } else {
+            1.0
+        };
+
+        // 1. Main sculpted 3D Jumpgate ring or twin-ring Superhighway accelerator
+        let ring_inst = GateMeshInstance {
+            pos: obj.position.to_array(),
+            scale: gate_r,
+            basis_x: right.to_array(),
+            kind: if is_superhighway { 1.0 } else { 0.0 },
+            basis_y: up.to_array(),
+            highlight,
+            basis_z: forward.to_array(),
+            emissive_mul,
+            tint: [tint_rgb[0], tint_rgb[1], tint_rgb[2], 1.0],
+        };
+        if is_superhighway {
+            superhighways.push(ring_inst);
+        } else {
+            jumpgates.push(ring_inst);
+        }
+
+        // 2. Sculpted 3D transit chevron(s) indicating bidirectional vs directional flow
+        let chev_scale = gate_r * 0.44;
+        let chev_offset = gate_r * 1.48;
+        if is_superhighway {
+            // Single directional 3D chevron positioned on the outer approach side:
+            // Outbound points -forward (exiting sector), Inbound points +forward (entering sector)
+            let chev_pos = obj.position - forward * chev_offset;
+            let (cx, cz) = if is_outbound {
+                (-right, -forward)
+            } else {
+                (right, forward)
+            };
+            chevrons.push(GateMeshInstance {
+                pos: chev_pos.to_array(),
+                scale: chev_scale,
+                basis_x: cx.to_array(),
+                kind: 2.0,
+                basis_y: up.to_array(),
+                highlight,
+                basis_z: cz.to_array(),
+                emissive_mul,
+                tint: [tint_rgb[0], tint_rgb[1], tint_rgb[2], 1.0],
+            });
+        } else {
+            // Two opposing 3D chevrons (inward + outward) for bidirectional Jumpgate
+            let in_pos = obj.position + forward * chev_offset;
+            chevrons.push(GateMeshInstance {
+                pos: in_pos.to_array(),
+                scale: chev_scale,
+                basis_x: right.to_array(),
+                kind: 2.0,
+                basis_y: up.to_array(),
+                highlight,
+                basis_z: forward.to_array(),
+                emissive_mul,
+                tint: [tint_rgb[0], tint_rgb[1], tint_rgb[2], 1.0],
+            });
+            let out_pos = obj.position - forward * chev_offset;
+            chevrons.push(GateMeshInstance {
+                pos: out_pos.to_array(),
+                scale: chev_scale,
+                basis_x: (-right).to_array(),
+                kind: 2.0,
+                basis_y: up.to_array(),
+                highlight,
+                basis_z: (-forward).to_array(),
+                emissive_mul,
+                tint: [tint_rgb[0], tint_rgb[1], tint_rgb[2], 1.0],
+            });
+        }
+
+        // 3. Swirling 3D event-horizon portal vortex disc seated inside the ring opening
+        let phase_seed = (idx as f32 * 0.37) % 1.0;
+        let portal_phase = if is_superhighway {
+            if is_outbound {
+                1.0 + phase_seed
+            } else {
+                -(1.0 + phase_seed)
+            }
+        } else {
+            phase_seed
+        };
+        portals.push(PortalInstance {
+            pos: obj.position.to_array(),
+            radius: gate_r * 0.80,
+            basis_x: right.to_array(),
+            kind: if is_superhighway { 1.0 } else { 0.0 },
+            basis_y: up.to_array(),
+            phase: portal_phase,
+            tint: [
+                tint_rgb[0],
+                tint_rgb[1],
+                tint_rgb[2],
+                if is_selected { 0.78 } else { 0.66 },
+            ],
+            highlight,
+            _pad: [0.0; 3],
+        });
+
+        // 4. Subtle 3D horizontal approach-lane ribbon extending outward toward sector boundary
+        let lane_dir_phase = if is_superhighway {
+            if is_outbound { 1.0 } else { -1.0 }
+        } else {
+            0.0
+        };
+        portals.push(PortalInstance {
+            pos: obj.position.to_array(),
+            radius: gate_r,
+            basis_x: right.to_array(),
+            kind: 2.0,
+            basis_y: (-forward).to_array(),
+            phase: lane_dir_phase,
+            tint: [
+                tint_rgb[0],
+                tint_rgb[1],
+                tint_rgb[2],
+                if is_selected {
+                    0.58
+                } else if is_hovered {
+                    0.48
+                } else {
+                    0.36
+                },
+            ],
+            highlight,
+            _pad: [0.0; 3],
+        });
+    }
+
+    (jumpgates, superhighways, chevrons, portals)
+}
+
+/// Draw crisp 2D overlays over the GPU-rendered 3D gates & superhighways:
+/// hover ring, golden selection reticle, and anti-overlap destination pill tags
+/// with leader ticks.
+#[allow(clippy::too_many_arguments)]
+fn draw_gate_overlays_2d(
     painter: &egui::Painter,
     view_rect: Rect,
     vp: Mat4,
     cam_eye: Vec3,
-    content_center: Vec3,
+    sector_radius: f32,
     sector: &Sector,
     universe: &Universe,
     selected_obj: Option<ObjectId>,
     hovered: Option<ClickedTarget>,
     show_labels: bool,
     pulse: f32,
-    time: f32,
     compass_rect: Rect,
     hud_guard_rect: Rect,
 ) {
     let fov_factor = 2.0 * 30.0_f32.to_radians().tan();
-
-    const RING_PX: f32 = 9.5;
-    const ARROW_PX: f32 = 17.5;
-    const SEGMENTS: usize = 32;
+    let safe_vh = view_rect.height().max(1.0);
 
     let mut pending_tags: Vec<GateTagPlacement> = Vec::new();
     let mut obstacles: Vec<Rect> = vec![compass_rect.expand(6.0), hud_guard_rect.expand(6.0)];
@@ -2193,14 +2481,9 @@ fn draw_gates_2d(
         if !matches!(obj.kind, StaticObjectKind::Gate | StaticObjectKind::Highway) {
             continue;
         }
-
-        let mut dir = content_center - obj.position;
-        dir.y = 0.0;
-        if dir.length() < 0.001 {
-            dir = Vec3::Z;
-        } else {
-            dir = dir.normalize();
-        }
+        let Some(s_center) = project_point(vp, view_rect, obj.position, 2.0) else {
+            continue;
+        };
 
         let is_superhighway = matches!(obj.kind, StaticObjectKind::Highway);
         let is_outbound = is_superhighway
@@ -2211,52 +2494,34 @@ fn draw_gates_2d(
         let is_selected = selected_obj == Some(obj.id);
         let is_hovered = hovered == Some(ClickedTarget::Static(obj.id));
 
-        let (ring_col, arrow_col) = if is_selected {
-            (theme::SELECTION, theme::SELECTION)
+        let tag_col = if is_selected {
+            theme::SELECTION
         } else if is_superhighway {
-            let c = if is_hovered {
+            if is_hovered {
                 theme::lerp_color(theme::GATE_GREEN, Color32::WHITE, 0.35)
             } else {
                 theme::GATE_GREEN
-            };
-            (c, c)
+            }
+        } else if is_hovered {
+            theme::lerp_color(theme::GATE_BLUE, Color32::WHITE, 0.35)
         } else {
-            let c = if is_hovered {
-                theme::lerp_color(theme::GATE_BLUE, Color32::WHITE, 0.35)
-            } else {
-                theme::GATE_BLUE
-            };
-            (c, theme::lerp_color(c, theme::ACCENT, 0.50))
+            theme::GATE_BLUE
         };
 
         let dist = (obj.position - cam_eye).length().max(1.0);
-        let world_per_px = dist * fov_factor / view_rect.height().max(1.0);
-        let ring_px = if is_selected { RING_PX + 2.5 } else { RING_PX };
-        let radius = ring_px * world_per_px;
-        let arrow_len = ARROW_PX * world_per_px;
-
-        let axis_side = dir.cross(Vec3::Y).normalize_or_zero();
-        let axis_up = Vec3::Y;
-
-        let project_ring = |r_scale: f32| -> Option<Vec<Pos2>> {
-            let mut pts = Vec::with_capacity(SEGMENTS);
-            for i in 0..SEGMENTS {
-                let t = (i as f32 / SEGMENTS as f32) * std::f32::consts::TAU;
-                let p =
-                    obj.position + (radius * r_scale) * (t.cos() * axis_side + t.sin() * axis_up);
-                pts.push(project_point(vp, view_rect, p, 2.0)?);
-            }
-            Some(pts)
+        let world_per_px = dist * fov_factor / safe_vh;
+        let scale_boost = if is_selected {
+            1.08
+        } else if is_hovered {
+            1.04
+        } else {
+            1.0
         };
+        let gate_world_r =
+            gate_world_radius(obj.position, cam_eye, safe_vh, sector_radius) * scale_boost;
+        let ring_px = (gate_world_r / world_per_px.max(1e-4)).clamp(11.0, 52.0);
 
-        let Some(pts) = project_ring(1.0) else {
-            continue;
-        };
-        let Some(s_center) = project_point(vp, view_rect, obj.position, 2.0) else {
-            continue;
-        };
-
-        // Reserve portal ring area so neighbouring gate tags never cover this ring
+        // Reserve the 3D gate's projected footprint so neighbouring gate tags never cover it
         obstacles.push(Rect::from_center_size(
             s_center,
             Vec2::splat((ring_px + 6.0) * 2.0),
@@ -2266,139 +2531,12 @@ fn draw_gates_2d(
             icons::draw_selection_reticle(
                 painter,
                 s_center,
-                ring_px + 2.5,
+                ring_px + 3.0,
                 theme::SELECTION,
                 pulse,
             );
         } else if is_hovered {
-            icons::draw_hover_ring(painter, s_center, ring_px + 2.0, ring_col);
-        }
-
-        // Soft outer luminous portal glow ring
-        if let Some(outer_pts) = project_ring(1.28) {
-            painter.add(egui::Shape::Path(egui::epaint::PathShape {
-                points: outer_pts,
-                closed: true,
-                fill: Color32::TRANSPARENT,
-                stroke: egui::epaint::PathStroke::new(
-                    if is_selected { 3.2 } else { 2.4 },
-                    theme::with_alpha(ring_col, if is_selected { 80 } else { 52 }),
-                ),
-            }));
-        }
-
-        // Main portal ring with subtle luminous interior fill
-        painter.add(egui::Shape::Path(egui::epaint::PathShape {
-            points: pts,
-            closed: true,
-            fill: theme::with_alpha(ring_col, if is_selected { 60 } else { 34 }),
-            stroke: egui::epaint::PathStroke::new(
-                if is_selected { 2.2 } else { 1.75 },
-                theme::with_alpha(ring_col, 242),
-            ),
-        }));
-
-        // Inner energy core ring
-        if let Some(inner_pts) = project_ring(0.64) {
-            painter.add(egui::Shape::Path(egui::epaint::PathShape {
-                points: inner_pts,
-                closed: true,
-                fill: Color32::TRANSPARENT,
-                stroke: egui::epaint::PathStroke::new(0.9, theme::with_alpha(arrow_col, 115)),
-            }));
-        }
-
-        // Upgraded directional glow beam + sleek energy chevrons
-        let beam_glow = Stroke::new(
-            if is_selected { 4.2 } else { 3.4 },
-            theme::with_alpha(arrow_col, 55),
-        );
-        let arrow_stroke = Stroke::new(if is_selected { 1.9 } else { 1.45 }, arrow_col);
-        if is_superhighway {
-            let outer = obj.position - dir * arrow_len;
-            if let Some(s_outer) = project_point(vp, view_rect, outer, 2.0) {
-                painter.line_segment([s_center, s_outer], beam_glow);
-                painter.line_segment([s_center, s_outer], arrow_stroke);
-                let (tail, tip) = if is_outbound {
-                    (s_center, s_outer)
-                } else {
-                    (s_outer, s_center)
-                };
-                // Dual directional flow chevrons along the superhighway vector
-                let phase = (time * 0.9).fract();
-                let seg = tip - tail;
-                if seg.length() > 4.0 {
-                    let u1 = 0.45 + 0.14 * phase;
-                    let u2 = 0.88 + 0.10 * phase;
-                    draw_chevron(
-                        painter,
-                        tail + seg * u1.min(1.0),
-                        seg.normalized(),
-                        4.2,
-                        theme::with_alpha(arrow_col, 175),
-                        1.5,
-                    );
-                    draw_chevron(
-                        painter,
-                        tail + seg * u2.min(1.05),
-                        seg.normalized(),
-                        5.2,
-                        arrow_col,
-                        if is_selected { 2.0 } else { 1.7 },
-                    );
-                }
-            }
-        } else {
-            let tip_inward = obj.position + dir * arrow_len;
-            let tip_outward = obj.position - dir * arrow_len;
-            if let Some(s_inward) = project_point(vp, view_rect, tip_inward, 2.0) {
-                painter.line_segment([s_center, s_inward], beam_glow);
-                painter.line_segment([s_center, s_inward], arrow_stroke);
-                let seg = s_inward - s_center;
-                if seg.length() > 3.0 {
-                    let d = seg.normalized();
-                    draw_chevron(
-                        painter,
-                        s_inward,
-                        d,
-                        5.0,
-                        arrow_col,
-                        if is_selected { 2.0 } else { 1.65 },
-                    );
-                    draw_chevron(
-                        painter,
-                        s_center + seg * 0.62,
-                        d,
-                        3.8,
-                        theme::with_alpha(arrow_col, 150),
-                        1.3,
-                    );
-                }
-            }
-            if let Some(s_outward) = project_point(vp, view_rect, tip_outward, 2.0) {
-                painter.line_segment([s_center, s_outward], beam_glow);
-                painter.line_segment([s_center, s_outward], arrow_stroke);
-                let seg = s_outward - s_center;
-                if seg.length() > 3.0 {
-                    let d = seg.normalized();
-                    draw_chevron(
-                        painter,
-                        s_outward,
-                        d,
-                        5.0,
-                        arrow_col,
-                        if is_selected { 2.0 } else { 1.65 },
-                    );
-                    draw_chevron(
-                        painter,
-                        s_center + seg * 0.62,
-                        d,
-                        3.8,
-                        theme::with_alpha(arrow_col, 150),
-                        1.3,
-                    );
-                }
-            }
+            icons::draw_hover_ring(painter, s_center, ring_px + 2.5, tag_col);
         }
 
         // Queue destination tag for anti-overlap layout
@@ -2418,7 +2556,7 @@ fn draw_gates_2d(
                 .unwrap_or_else(|| obj.name.clone());
             if !label.is_empty() && view_rect.contains(s_center) {
                 let font = FontId::proportional(10.0);
-                let galley = painter.layout_no_wrap(label, font, ring_col);
+                let galley = painter.layout_no_wrap(label, font, tag_col);
                 let sz = galley.rect.size() + Vec2::new(10.0, 4.0);
                 let priority = if is_selected {
                     2
@@ -2432,7 +2570,7 @@ fn draw_gates_2d(
                     ring_px,
                     size: sz,
                     galley,
-                    color: ring_col,
+                    color: tag_col,
                     priority,
                 });
             }
@@ -2488,23 +2626,6 @@ fn draw_gates_2d(
         );
         painter.galley(tag_rect.min + Vec2::new(5.0, 2.0), tag.galley, tag.color);
     }
-}
-
-/// Draw a sleek directional V-chevron centered on `tip` pointing along `dir`.
-fn draw_chevron(
-    painter: &egui::Painter,
-    tip: Pos2,
-    dir: Vec2,
-    size: f32,
-    color: Color32,
-    width: f32,
-) {
-    let perp = Vec2::new(-dir.y, dir.x);
-    let wing_l = tip - dir * size + perp * (size * 0.72);
-    let wing_r = tip - dir * size - perp * (size * 0.72);
-    let stroke = Stroke::new(width, color);
-    painter.line_segment([wing_l, tip], stroke);
-    painter.line_segment([wing_r, tip], stroke);
 }
 
 #[cfg(test)]
@@ -2676,5 +2797,92 @@ mod tests {
         );
         assert_eq!(halos[1].kind, 1.0);
         assert_eq!(halos[2].kind, 1.0);
+    }
+
+    #[test]
+    fn build_gates_3d_emits_sculpted_rings_portals_lanes_and_directional_chevrons() {
+        let sector = Sector {
+            id: SectorId(1),
+            name: "Argon Prime".into(),
+            faction: None,
+            map_position: glam::Vec2::ZERO,
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+            static_objects: vec![
+                StaticObject {
+                    id: ObjectId(10),
+                    kind: StaticObjectKind::Gate,
+                    position: Vec3::new(100.0, 0.0, 0.0),
+                    faction: None,
+                    name: "East Gate".into(),
+                    rotation: None,
+                    details: vec![],
+                },
+                StaticObject {
+                    id: ObjectId(11),
+                    kind: StaticObjectKind::Highway,
+                    position: Vec3::new(-100.0, 4.0, 0.0),
+                    faction: None,
+                    name: "West Superhighway Out".into(),
+                    rotation: None,
+                    details: vec![("Direction".into(), "Outbound".into())],
+                },
+                StaticObject {
+                    id: ObjectId(12),
+                    kind: StaticObjectKind::Highway,
+                    position: Vec3::new(0.0, -4.0, -100.0),
+                    faction: None,
+                    name: "South Superhighway In".into(),
+                    rotation: None,
+                    details: vec![("Direction".into(), "Inbound".into())],
+                },
+            ],
+        };
+        let (jg, sh, chev, portals) = build_gates_3d(
+            &sector,
+            Vec3::ZERO,
+            140.0,
+            Vec3::new(0.0, 120.0, -240.0),
+            800.0,
+            Some(ObjectId(10)),
+            Some(ClickedTarget::Static(ObjectId(11))),
+        );
+        // 1 jumpgate, 2 superhighways
+        assert_eq!(jg.len(), 1);
+        assert_eq!(sh.len(), 2);
+        // Jumpgate gets 2 opposing chevrons; each superhighway gets 1 directional chevron -> 4 total
+        assert_eq!(chev.len(), 4);
+        // Each gate/superhighway emits 1 portal vortex disc + 1 approach-lane ribbon -> 6 total
+        assert_eq!(portals.len(), 6);
+
+        // Selected jumpgate is highlighted and faces inward (-X)
+        assert_eq!(jg[0].highlight, 1.0);
+        assert!((jg[0].basis_z[0] - (-1.0)).abs() < 1e-4);
+        // Jumpgate chevrons oppose each other (+forward and -forward)
+        let dot_opposing = chev[0].basis_z[0] * chev[1].basis_z[0]
+            + chev[0].basis_z[1] * chev[1].basis_z[1]
+            + chev[0].basis_z[2] * chev[1].basis_z[2];
+        assert!(
+            (dot_opposing - (-1.0)).abs() < 1e-4,
+            "jumpgate chevrons must oppose each other"
+        );
+
+        // Outbound superhighway at (-100, 4, 0): forward = +X, so Outbound chevron points -X (-forward)
+        assert_eq!(sh[0].highlight, 0.5);
+        assert!((chev[2].basis_z[0] - (-1.0)).abs() < 1e-4);
+        // Inbound superhighway at (0, -4, -100): forward = +Z, so Inbound chevron points +Z (+forward)
+        assert!((chev[3].basis_z[2] - 1.0).abs() < 1e-4);
+
+        // Portal kinds: [jumpgate vortex (0), lane (2), sh aperture (1), outbound lane (2), sh aperture (1), inbound lane (2)]
+        assert_eq!(portals[0].kind, 0.0);
+        assert_eq!(portals[1].kind, 2.0);
+        assert_eq!(portals[1].phase, 0.0);
+        assert_eq!(portals[2].kind, 1.0);
+        assert_eq!(portals[3].kind, 2.0);
+        assert!(portals[3].phase > 0.5);
+        assert_eq!(portals[4].kind, 1.0);
+        assert_eq!(portals[5].kind, 2.0);
+        assert!(portals[5].phase < -0.5);
     }
 }
