@@ -18,26 +18,22 @@ pub fn parse_macros_index(xml: &[u8]) -> HashMap<String, String> {
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Empty(ref e)) | Ok(Event::Start(ref e)) if e.name().as_ref() == b"entry" => {
+            Ok(Event::Empty(ref e)) | Ok(Event::Start(ref e)) if e.name().as_ref() == "entry" => {
                 let mut name: Option<String> = None;
                 let mut value: Option<String> = None;
                 for attr in e.attributes().flatten() {
                     match attr.key.as_ref() {
-                        b"name" => {
-                            name = std::str::from_utf8(&attr.value)
-                                .ok()
-                                .map(|s| s.to_lowercase());
+                        "name" => {
+                            name = Some(attr.value.to_lowercase());
                         }
-                        b"value" => {
-                            value = std::str::from_utf8(&attr.value).ok().map(|s| {
-                                let slashed = s.replace('\\', "/");
-                                // DLC entries prefix the path with
-                                // `extensions/<dlc_name>/`, but the file inside
-                                // the DLC's cat archive is stored without that
-                                // prefix. Strip it so cat lookup finds the file.
-                                let stripped = strip_extensions_dlc_prefix(&slashed);
-                                format!("{stripped}.xml")
-                            });
+                        "value" => {
+                            let slashed = attr.value.replace('\\', "/");
+                            // DLC entries prefix the path with
+                            // `extensions/<dlc_name>/`, but the file inside
+                            // the DLC's cat archive is stored without that
+                            // prefix. Strip it so cat lookup finds the file.
+                            let stripped = strip_extensions_dlc_prefix(&slashed);
+                            value = Some(format!("{stripped}.xml"));
                         }
                         _ => {}
                     }

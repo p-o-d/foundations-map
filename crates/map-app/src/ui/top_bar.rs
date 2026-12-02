@@ -936,7 +936,7 @@ impl TopBar {
             let popup_pos = Pos2::new(pop_x, search_rect.bottom() + 6.0);
             let max_scroll_h = (screen.bottom() - popup_pos.y - 28.0).clamp(160.0, 380.0);
 
-            let area_resp = egui::Area::new(egui::Id::new("omni-search-popover"))
+            let area_resp = egui::Area::new(egui::Id::unique("omni-search-popover"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(popup_pos)
                 .show(ui.ctx(), |ui| {
@@ -1076,7 +1076,7 @@ impl TopBar {
                 settings_btn_rect.bottom() + 8.0,
             );
             let mut locale_combo_open = false;
-            let area = egui::Area::new(egui::Id::new("settings-popover"))
+            let area = egui::Area::new(egui::Id::unique("settings-popover"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(pos)
                 .show(ui.ctx(), |ui| {
@@ -1193,7 +1193,7 @@ impl TopBar {
                 ),
                 shortcuts_btn_rect.bottom() + 8.0,
             );
-            let area = egui::Area::new(egui::Id::new("shortcuts-popover"))
+            let area = egui::Area::new(egui::Id::unique("shortcuts-popover"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(pos)
                 .show(ui.ctx(), |ui| {

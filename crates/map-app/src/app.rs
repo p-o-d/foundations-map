@@ -248,7 +248,7 @@ impl eframe::App for App {
                     .inner_margin(Margin::symmetric(12, 6))
                     .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE)),
             )
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 let meta = self.snapshot.as_ref().map(|(m, _)| m);
                 let world = self.snapshot.as_ref().map(|(_, w)| w);
                 let has_selected_sector = self.view_mode.selected_sector().is_some();
@@ -446,7 +446,7 @@ impl eframe::App for App {
                         .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
                         .inner_margin(Margin::symmetric(12, 8)),
                 )
-                .show_inside(ui, |ui| {
+                .show(ui, |ui| {
                     let selected = self.view_mode.selected_sector();
                     let sector = selected.and_then(|id| self.universe.sector(id));
                     let resp = self.sector_panel.show(
@@ -523,7 +523,7 @@ impl eframe::App for App {
         // ── 4. Central Viewport (2D Universe Map OR 3D Sector Holotable) ──
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::BG_VOID))
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 let selected = self.view_mode.selected_sector();
 
                 match self.view_mode.clone() {

@@ -16,11 +16,11 @@ pub fn parse_macro_identification(xml: &[u8]) -> Option<String> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Empty(ref e)) | Ok(Event::Start(ref e))
-                if e.name().as_ref() == b"identification" =>
+                if e.name().as_ref() == "identification" =>
             {
                 for attr in e.attributes().flatten() {
-                    if attr.key.as_ref() == b"name" {
-                        return std::str::from_utf8(&attr.value).ok().map(str::to_string);
+                    if attr.key.as_ref() == "name" {
+                        return Some(attr.value.into_owned());
                     }
                 }
                 return None;

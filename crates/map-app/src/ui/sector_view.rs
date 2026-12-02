@@ -627,7 +627,7 @@ impl SectorView3D {
         let compass_resp = ui
             .interact(
                 compass_rect,
-                ui.id().with("sector_3d_compass"),
+                ui.scope_id().with("sector_3d_compass"),
                 Sense::click_and_drag(),
             )
             .on_hover_text("3D Orientation Compass — click to align North-Up");
@@ -653,7 +653,7 @@ impl SectorView3D {
             if let Some(prev_r) = self.last_hud_rect {
                 let bg_resp = ui.interact(
                     prev_r,
-                    ui.id().with("sector_3d_hud_bg"),
+                    ui.scope_id().with("sector_3d_hud_bg"),
                     Sense::click_and_drag(),
                 );
                 chrome_interacted |= bg_resp.clicked() || bg_resp.dragged();

@@ -97,12 +97,17 @@ impl OrbitCamera {
     pub fn view_matrix(&self) -> Mat4 {
         // Left-handed to match X4's left-handed engine coords. Using *_rh here
         // mirror-flips the scene (parity flip) relative to the game.
-        Mat4::look_at_lh(self.eye(), self.target, Vec3::Y)
+        glam::camera::lh::view::look_at_mat4(self.eye(), self.target, Vec3::Y)
     }
 
     pub fn proj_matrix(&self, aspect: f32) -> Mat4 {
         let near = (self.distance * 0.0005).clamp(0.1, 20.0);
-        Mat4::perspective_lh(60f32.to_radians(), aspect.max(0.01), near, 2_000_000.0)
+        glam::camera::lh::proj::directx::perspective(
+            60f32.to_radians(),
+            aspect.max(0.01),
+            near,
+            2_000_000.0,
+        )
     }
 
     /// Infinite Reversed-Z left-handed projection for rock-solid GPU depth
@@ -110,7 +115,11 @@ impl OrbitCamera {
     /// `(ndc_x, ndc_y)` screen coordinates to `proj_matrix`.
     pub fn proj_matrix_reversed_z(&self, aspect: f32) -> Mat4 {
         let near = (self.distance * 0.0005).clamp(0.1, 20.0);
-        Mat4::perspective_infinite_reverse_lh(60f32.to_radians(), aspect.max(0.01), near)
+        glam::camera::lh::proj::directx::perspective_infinite_reverse(
+            60f32.to_radians(),
+            aspect.max(0.01),
+            near,
+        )
     }
 
     pub fn rotate(&mut self, dyaw: f32, dpitch: f32) {

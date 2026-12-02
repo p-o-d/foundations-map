@@ -32,11 +32,11 @@ fn handle_faction(e: &quick_xml::events::BytesStart<'_>, out: &mut HashMap<Strin
     let mut short_opt: Option<(u32, u32)> = None;
     for attr in e.attributes().filter_map(Result::ok) {
         let key = attr.key.as_ref();
-        let val = String::from_utf8_lossy(&attr.value).into_owned();
+        let val = attr.value.as_ref();
         match key {
-            b"id" => id_opt = Some(val.to_lowercase()),
-            b"name" => name_opt = parse_textref(&val),
-            b"shortname" => short_opt = parse_textref(&val),
+            "id" => id_opt = Some(val.to_lowercase()),
+            "name" => name_opt = parse_textref(val),
+            "shortname" => short_opt = parse_textref(val),
             _ => {}
         }
     }
@@ -66,9 +66,7 @@ pub fn parse_factions_xml(xml: &str) -> HashMap<String, FactionDef> {
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
-                if e.name().as_ref() == b"faction" =>
-            {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) if e.name().as_ref() == "faction" => {
                 handle_faction(e, &mut out);
             }
             Ok(Event::Eof) => break,
@@ -99,17 +97,17 @@ pub fn parse_colors_xml(xml: &str) -> (HashMap<String, [u8; 4]>, HashMap<String,
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => match e.name().as_ref() {
-                b"color" => {
-                    if let Some(id) = attr_str(e, b"id") {
-                        let r = attr_u8(e, b"r").unwrap_or(0);
-                        let g = attr_u8(e, b"g").unwrap_or(0);
-                        let b = attr_u8(e, b"b").unwrap_or(0);
-                        let a = attr_u8(e, b"a").unwrap_or(255);
+                "color" => {
+                    if let Some(id) = attr_str(e, "id") {
+                        let r = attr_u8(e, "r").unwrap_or(0);
+                        let g = attr_u8(e, "g").unwrap_or(0);
+                        let b = attr_u8(e, "b").unwrap_or(0);
+                        let a = attr_u8(e, "a").unwrap_or(255);
                         colors.insert(id, [r, g, b, a]);
                     }
                 }
-                b"mapping" => {
-                    if let (Some(id), Some(rf)) = (attr_str(e, b"id"), attr_str(e, b"ref")) {
+                "mapping" => {
+                    if let (Some(id), Some(rf)) = (attr_str(e, "id"), attr_str(e, "ref")) {
                         mappings.insert(id, rf);
                     }
                 }
@@ -138,14 +136,14 @@ pub fn resolve_faction_color(
     colors.get(color_id).copied()
 }
 
-fn attr_str(e: &quick_xml::events::BytesStart<'_>, name: &[u8]) -> Option<String> {
+fn attr_str(e: &quick_xml::events::BytesStart<'_>, name: &str) -> Option<String> {
     e.attributes()
         .filter_map(Result::ok)
         .find(|a| a.key.as_ref() == name)
-        .and_then(|a| String::from_utf8(a.value.into_owned()).ok())
+        .map(|a| a.value.into_owned())
 }
 
-fn attr_u8(e: &quick_xml::events::BytesStart<'_>, name: &[u8]) -> Option<u8> {
+fn attr_u8(e: &quick_xml::events::BytesStart<'_>, name: &str) -> Option<u8> {
     attr_str(e, name)?.parse().ok()
 }
 

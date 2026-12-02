@@ -1751,7 +1751,7 @@ mod tests {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 260.0))),
             ..Default::default()
         };
-        let output = ctx.run_ui(raw_input, |ui| {
+        let mut output = ctx.run_ui(raw_input, |ui| {
             let painter = ui.layer_painter(egui::LayerId::background());
             // Row 0: Normal 3D (draw_station_frame / draw_static_frame + draw_glyph)
             // Row 1: Selected 3D (reticle + frame + glyph + docked badge)
@@ -1827,6 +1827,7 @@ mod tests {
             }
         });
 
+        output.textures_delta.clear();
         let prims = ctx.tessellate(output.shapes, 2.0);
         let mut total_tris = 0usize;
 

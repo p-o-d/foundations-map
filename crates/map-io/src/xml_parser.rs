@@ -33,14 +33,10 @@ impl From<quick_xml::Error> for ParseError {
     }
 }
 
-fn attr_value(e: &quick_xml::events::BytesStart, name: &[u8]) -> Option<String> {
+fn attr_value(e: &quick_xml::events::BytesStart, name: &str) -> Option<String> {
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == name {
-            return Some(
-                std::str::from_utf8(attr.value.as_ref())
-                    .unwrap_or("")
-                    .to_string(),
-            );
+            return Some(attr.value.into_owned());
         }
     }
     None
@@ -841,51 +837,51 @@ fn parse_cluster_positions_xml(xml: &str) -> Result<HashMap<String, (f32, f32)>,
             Event::Eof => break,
 
             Event::Start(ref e) => match e.name().as_ref() {
-                b"macro" => {
-                    if attr_value(e, b"class").as_deref() == Some("galaxy") {
+                "macro" => {
+                    if attr_value(e, "class").as_deref() == Some("galaxy") {
                         in_galaxy = true;
                     }
                 }
                 // DLC galaxy.xml uses <diff><add sel="..."> wrapper instead of <macro class="galaxy">.
-                b"diff" | b"add" => in_galaxy = true,
-                b"connection" if in_galaxy => {
-                    if attr_value(e, b"ref").as_deref() == Some("clusters") {
+                "diff" | "add" => in_galaxy = true,
+                "connection" if in_galaxy => {
+                    if attr_value(e, "ref").as_deref() == Some("clusters") {
                         in_conn = true;
                         conn_pos = (0.0, 0.0);
                         conn_cluster_ref = None;
                     }
                 }
-                b"offset" if in_conn => in_offset = true,
+                "offset" if in_conn => in_offset = true,
                 _ => {}
             },
 
             Event::Empty(ref e) => match e.name().as_ref() {
-                b"position" if in_offset => {
-                    conn_pos.0 = attr_value(e, b"x")
+                "position" if in_offset => {
+                    conn_pos.0 = attr_value(e, "x")
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(0.0);
-                    conn_pos.1 = attr_value(e, b"z")
+                    conn_pos.1 = attr_value(e, "z")
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(0.0);
                 }
-                b"macro" if in_conn => {
+                "macro" if in_conn => {
                     // connection="galaxy" identifies the cluster ref in galaxy.xml
-                    if attr_value(e, b"connection").as_deref() == Some("galaxy") {
-                        conn_cluster_ref = attr_value(e, b"ref");
+                    if attr_value(e, "connection").as_deref() == Some("galaxy") {
+                        conn_cluster_ref = attr_value(e, "ref");
                     }
                 }
                 _ => {}
             },
 
             Event::End(ref e) => match e.name().as_ref() {
-                b"offset" => in_offset = false,
-                b"connection" if in_conn => {
+                "offset" => in_offset = false,
+                "connection" if in_conn => {
                     if let Some(cref) = conn_cluster_ref.take() {
                         positions.insert(cref, conn_pos);
                     }
                     in_conn = false;
                 }
-                b"macro" if in_galaxy => in_galaxy = false,
+                "macro" if in_galaxy => in_galaxy = false,
                 _ => {}
             },
 
@@ -924,47 +920,47 @@ fn parse_sector_placements_xml(
             Event::Eof => break,
 
             Event::Start(ref e) => match e.name().as_ref() {
-                b"macro" => {
-                    if attr_value(e, b"class").as_deref() == Some("cluster") {
-                        current_cluster = attr_value(e, b"name");
+                "macro" => {
+                    if attr_value(e, "class").as_deref() == Some("cluster") {
+                        current_cluster = attr_value(e, "name");
                         nested_macro_depth = 0;
                     } else if current_cluster.is_some() {
                         // Non-sector macro (e.g. highway macro) nested inside cluster
                         nested_macro_depth += 1;
                     }
                 }
-                b"connection" if current_cluster.is_some() => {
-                    if attr_value(e, b"ref").as_deref() == Some("sectors") {
+                "connection" if current_cluster.is_some() => {
+                    if attr_value(e, "ref").as_deref() == Some("sectors") {
                         in_sector_conn = true;
                         conn_pos = (0.0, 0.0);
                         conn_sector_ref = None;
                     }
                 }
-                b"offset" if in_sector_conn => in_offset = true,
+                "offset" if in_sector_conn => in_offset = true,
                 _ => {}
             },
 
             Event::Empty(ref e) => match e.name().as_ref() {
-                b"position" if in_offset => {
-                    conn_pos.0 = attr_value(e, b"x")
+                "position" if in_offset => {
+                    conn_pos.0 = attr_value(e, "x")
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(0.0);
-                    conn_pos.1 = attr_value(e, b"z")
+                    conn_pos.1 = attr_value(e, "z")
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(0.0);
                 }
-                b"macro" if in_sector_conn => {
+                "macro" if in_sector_conn => {
                     // connection="cluster" identifies the sector macro inside a cluster
-                    if attr_value(e, b"connection").as_deref() == Some("cluster") {
-                        conn_sector_ref = attr_value(e, b"ref");
+                    if attr_value(e, "connection").as_deref() == Some("cluster") {
+                        conn_sector_ref = attr_value(e, "ref");
                     }
                 }
                 _ => {}
             },
 
             Event::End(ref e) => match e.name().as_ref() {
-                b"offset" => in_offset = false,
-                b"connection" if in_sector_conn => {
+                "offset" => in_offset = false,
+                "connection" if in_sector_conn => {
                     if let (Some(sref), Some(cluster)) =
                         (conn_sector_ref.take(), current_cluster.as_deref())
                     {
@@ -972,7 +968,7 @@ fn parse_sector_placements_xml(
                     }
                     in_sector_conn = false;
                 }
-                b"macro" if current_cluster.is_some() => {
+                "macro" if current_cluster.is_some() => {
                     if nested_macro_depth == 0 {
                         // This End closes the cluster macro itself
                         current_cluster = None;
@@ -1007,12 +1003,12 @@ fn parse_sector_name_refs_xml(xml: &str) -> Result<HashMap<String, (u32, u32)>, 
             Event::Eof => break,
 
             Event::Start(ref e) | Event::Empty(ref e) => match e.name().as_ref() {
-                b"dataset" => {
-                    current_macro = attr_value(e, b"macro");
+                "dataset" => {
+                    current_macro = attr_value(e, "macro");
                 }
-                b"identification" => {
+                "identification" => {
                     if let (Some(macro_name), Some(name_attr)) =
-                        (&current_macro, attr_value(e, b"name"))
+                        (&current_macro, attr_value(e, "name"))
                     {
                         if let Some(ids) = parse_page_text_ref(&name_attr) {
                             name_refs.insert(macro_name.to_lowercase(), ids);
@@ -1023,7 +1019,7 @@ fn parse_sector_name_refs_xml(xml: &str) -> Result<HashMap<String, (u32, u32)>, 
             },
 
             Event::End(ref e) => {
-                if e.name().as_ref() == b"dataset" {
+                if e.name().as_ref() == "dataset" {
                     current_macro = None;
                 }
             }
@@ -1056,18 +1052,18 @@ fn parse_translations_xml(xml: &str) -> Result<HashMap<(u32, u32), String>, Pars
             Event::Eof => break,
 
             Event::Start(ref e) => match e.name().as_ref() {
-                b"page" => {
-                    current_page = attr_value(e, b"id").and_then(|s| s.parse().ok());
+                "page" => {
+                    current_page = attr_value(e, "id").and_then(|s| s.parse().ok());
                 }
-                b"t" => {
-                    current_text_id = attr_value(e, b"id").and_then(|s| s.parse().ok());
+                "t" => {
+                    current_text_id = attr_value(e, "id").and_then(|s| s.parse().ok());
                 }
                 _ => {}
             },
 
             Event::Text(e) => {
                 if let (Some(page_id), Some(text_id)) = (current_page, current_text_id) {
-                    let decoded = e.decode().unwrap_or_default();
+                    let decoded = e.xml10_content();
                     let content =
                         quick_xml::escape::unescape(&decoded).unwrap_or_else(|_| decoded.clone());
                     // Store the raw trimmed text for every page. Display-time
@@ -1082,8 +1078,8 @@ fn parse_translations_xml(xml: &str) -> Result<HashMap<(u32, u32), String>, Pars
             }
 
             Event::End(ref e) => match e.name().as_ref() {
-                b"page" => current_page = None,
-                b"t" => current_text_id = None,
+                "page" => current_page = None,
+                "t" => current_text_id = None,
                 _ => {}
             },
 
@@ -1132,16 +1128,16 @@ fn parse_gate_connections_xml(
         match reader.read_event_into(&mut buf) {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                b"macro" => {
-                    let class = attr_value(e, b"class").unwrap_or_default();
+                "macro" => {
+                    let class = attr_value(e, "class").unwrap_or_default();
                     if class == "zone" {
-                        let name = attr_value(e, b"name").unwrap_or_default();
+                        let name = attr_value(e, "name").unwrap_or_default();
                         current_sector = zone_name_to_sector_macro(&name);
                     }
                 }
-                b"connection" => {
+                "connection" => {
                     if let Some(ref src) = current_sector {
-                        if let Some(conn_name) = attr_value(e, b"name") {
+                        if let Some(conn_name) = attr_value(e, "name") {
                             if let Some((from_n, to_n)) = parse_gate_cluster_nums(&conn_name) {
                                 raw.push((src.clone(), from_n, to_n));
                             }
@@ -1151,7 +1147,7 @@ fn parse_gate_connections_xml(
                 _ => {}
             },
             Ok(Event::End(ref e)) => {
-                if e.name().as_ref() == b"macro" {
+                if e.name().as_ref() == "macro" {
                     current_sector = None;
                 }
             }
@@ -1263,18 +1259,18 @@ fn parse_galaxy_gate_links_xml(xml: &str) -> Vec<((String, String), (String, Str
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Eof) => break,
-            Ok(Event::Start(ref e)) if e.name().as_ref() == b"connection" => {
-                if attr_value(e, b"ref").as_deref() == Some("destination") {
-                    current_from = attr_value(e, b"path")
+            Ok(Event::Start(ref e)) if e.name().as_ref() == "connection" => {
+                if attr_value(e, "ref").as_deref() == Some("destination") {
+                    current_from = attr_value(e, "path")
                         .as_deref()
                         .and_then(parse_galaxy_gate_path);
                 }
             }
             Ok(Event::Empty(ref e)) | Ok(Event::Start(ref e))
-                if e.name().as_ref() == b"macro" && current_from.is_some() =>
+                if e.name().as_ref() == "macro" && current_from.is_some() =>
             {
-                if attr_value(e, b"connection").as_deref() == Some("destination")
-                    && let Some(to) = attr_value(e, b"path")
+                if attr_value(e, "connection").as_deref() == Some("destination")
+                    && let Some(to) = attr_value(e, "path")
                         .as_deref()
                         .and_then(parse_galaxy_gate_path)
                     && let Some(from) = current_from.clone()
@@ -1282,7 +1278,7 @@ fn parse_galaxy_gate_links_xml(xml: &str) -> Vec<((String, String), (String, Str
                     out.push((from, to));
                 }
             }
-            Ok(Event::End(ref e)) if e.name().as_ref() == b"connection" => {
+            Ok(Event::End(ref e)) if e.name().as_ref() == "connection" => {
                 current_from = None;
             }
             Err(_) => break,
@@ -1334,11 +1330,11 @@ fn parse_gate_positions_xml(
         match reader.read_event_into(&mut buf) {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                b"macro" => {
+                "macro" => {
                     macro_depth += 1;
-                    let class = attr_value(e, b"class").unwrap_or_default();
+                    let class = attr_value(e, "class").unwrap_or_default();
                     if class == "zone" {
-                        let name = attr_value(e, b"name").unwrap_or_default();
+                        let name = attr_value(e, "name").unwrap_or_default();
                         current_sector = zone_name_to_sector_macro(&name);
                         current_zone_off = zone_positions
                             .get(&name.to_lowercase())
@@ -1347,9 +1343,9 @@ fn parse_gate_positions_xml(
                         zone_macro_depth = Some(macro_depth);
                     }
                 }
-                b"connection" if current_sector.is_some() => {
-                    let conn_ref = attr_value(e, b"ref").unwrap_or_default();
-                    let conn_name = attr_value(e, b"name").unwrap_or_default();
+                "connection" if current_sector.is_some() => {
+                    let conn_ref = attr_value(e, "ref").unwrap_or_default();
+                    let conn_name = attr_value(e, "name").unwrap_or_default();
                     if conn_ref == "gates" || parse_gate_cluster_nums(&conn_name).is_some() {
                         in_gate_conn = true;
                         gate_pos = (0.0, 0.0, 0.0);
@@ -1359,9 +1355,9 @@ fn parse_gate_positions_xml(
                         gate_dest = Some(conn_name);
                     }
                 }
-                b"offset" if in_gate_conn => in_offset = true,
-                b"state" if in_gate_conn => {
-                    if let Some(active) = attr_value(e, b"active")
+                "offset" if in_gate_conn => in_offset = true,
+                "state" if in_gate_conn => {
+                    if let Some(active) = attr_value(e, "active")
                         && (active.eq_ignore_ascii_case("false") || active == "0")
                     {
                         gate_static_active = false;
@@ -1370,36 +1366,36 @@ fn parse_gate_positions_xml(
                 _ => {}
             },
             Ok(Event::Empty(ref e)) => {
-                if in_gate_conn && e.name().as_ref() == b"state" {
-                    if let Some(active) = attr_value(e, b"active")
+                if in_gate_conn && e.name().as_ref() == "state" {
+                    if let Some(active) = attr_value(e, "active")
                         && (active.eq_ignore_ascii_case("false") || active == "0")
                     {
                         gate_static_active = false;
                     }
                 } else if in_offset && !gate_pos_set {
                     match e.name().as_ref() {
-                        b"position" => {
-                            gate_pos.0 = attr_value(e, b"x")
+                        "position" => {
+                            gate_pos.0 = attr_value(e, "x")
                                 .and_then(|s| s.parse().ok())
                                 .unwrap_or(0.0);
-                            gate_pos.1 = attr_value(e, b"y")
+                            gate_pos.1 = attr_value(e, "y")
                                 .and_then(|s| s.parse().ok())
                                 .unwrap_or(0.0);
-                            gate_pos.2 = attr_value(e, b"z")
+                            gate_pos.2 = attr_value(e, "z")
                                 .and_then(|s| s.parse().ok())
                                 .unwrap_or(0.0);
                         }
-                        b"quaternion" => {
-                            let qx: f32 = attr_value(e, b"qx")
+                        "quaternion" => {
+                            let qx: f32 = attr_value(e, "qx")
                                 .and_then(|s| s.parse().ok())
                                 .unwrap_or(0.0);
-                            let qy: f32 = attr_value(e, b"qy")
+                            let qy: f32 = attr_value(e, "qy")
                                 .and_then(|s| s.parse().ok())
                                 .unwrap_or(0.0);
-                            let qz: f32 = attr_value(e, b"qz")
+                            let qz: f32 = attr_value(e, "qz")
                                 .and_then(|s| s.parse().ok())
                                 .unwrap_or(0.0);
-                            let qw: f32 = attr_value(e, b"qw")
+                            let qw: f32 = attr_value(e, "qw")
                                 .and_then(|s| s.parse().ok())
                                 .unwrap_or(1.0);
                             let q = glam::Quat::from_xyzw(qx, qy, qz, qw).normalize();
@@ -1411,7 +1407,7 @@ fn parse_gate_positions_xml(
                 }
             }
             Ok(Event::End(ref e)) => match e.name().as_ref() {
-                b"offset" => {
+                "offset" => {
                     in_offset = false;
                     // Lock the gate's position after its first offset closes so
                     // nested prop-macro offsets don't clobber it.
@@ -1419,7 +1415,7 @@ fn parse_gate_positions_xml(
                         gate_pos_set = true;
                     }
                 }
-                b"connection" if in_gate_conn => {
+                "connection" if in_gate_conn => {
                     if let (Some(sector), Some(conn_name)) = (&current_sector, gate_dest.take()) {
                         result.entry(sector.clone()).or_default().push(ParsedGate {
                             x: (gate_pos.0 + current_zone_off.0) / 1000.0,
@@ -1432,7 +1428,7 @@ fn parse_gate_positions_xml(
                     }
                     in_gate_conn = false;
                 }
-                b"macro" => {
+                "macro" => {
                     // Only the zone macro's own close clears the zone context.
                     // Inner `<macro>` (e.g. gate props) must not reset it.
                     if zone_macro_depth == Some(macro_depth) {
@@ -1508,8 +1504,8 @@ fn parse_sechighway_connections_xml(xml: &str) -> Vec<(String, String, String, S
         match reader.read_event_into(&mut buf) {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) => {
-                if e.name().as_ref() == b"connection" {
-                    let r = attr_value(e, b"ref").unwrap_or_default();
+                if e.name().as_ref() == "connection" {
+                    let r = attr_value(e, "ref").unwrap_or_default();
                     if r == "sechighways" {
                         in_sh = true;
                         entry_sec = None;
@@ -1526,8 +1522,8 @@ fn parse_sechighway_connections_xml(xml: &str) -> Vec<(String, String, String, S
                 }
             }
             Ok(Event::Empty(ref e)) => {
-                if in_sh && current_role.is_some() && e.name().as_ref() == b"macro" {
-                    if let Some(ref_attr) = attr_value(e, b"ref") {
+                if in_sh && current_role.is_some() && e.name().as_ref() == "macro" {
+                    if let Some(ref_attr) = attr_value(e, "ref") {
                         let zone_lower = ref_attr.to_lowercase();
                         if let Some(sec) = shcon_zone_to_sector_macro_lower(&zone_lower) {
                             match current_role {
@@ -1546,7 +1542,7 @@ fn parse_sechighway_connections_xml(xml: &str) -> Vec<(String, String, String, S
                 }
             }
             Ok(Event::End(ref e)) => {
-                if e.name().as_ref() == b"connection" {
+                if e.name().as_ref() == "connection" {
                     if current_role.is_some() {
                         current_role = None;
                     } else if in_sh {
@@ -1588,40 +1584,40 @@ fn parse_superhighway_zones_xml(xml: &str) -> Vec<(String, f32, f32, f32, String
         match reader.read_event_into(&mut buf) {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                b"macro" => {
-                    let class = attr_value(e, b"class").unwrap_or_default();
+                "macro" => {
+                    let class = attr_value(e, "class").unwrap_or_default();
                     if class == "sector" {
-                        current_sector = attr_value(e, b"name").map(|s| s.to_lowercase());
+                        current_sector = attr_value(e, "name").map(|s| s.to_lowercase());
                     }
                 }
-                b"connection" if current_sector.is_some() => {
+                "connection" if current_sector.is_some() => {
                     in_conn = true;
                     pos = (0.0, 0.0, 0.0);
                     zone_macro = None;
                 }
-                b"offset" if in_conn => in_offset = true,
+                "offset" if in_conn => in_offset = true,
                 _ => {}
             },
             Ok(Event::Empty(ref e)) => match e.name().as_ref() {
-                b"position" if in_offset => {
-                    pos.0 = attr_value(e, b"x")
+                "position" if in_offset => {
+                    pos.0 = attr_value(e, "x")
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(0.0);
-                    pos.1 = attr_value(e, b"y")
+                    pos.1 = attr_value(e, "y")
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(0.0);
-                    pos.2 = attr_value(e, b"z")
+                    pos.2 = attr_value(e, "z")
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(0.0);
                 }
-                b"macro" if in_conn => {
-                    zone_macro = attr_value(e, b"ref");
+                "macro" if in_conn => {
+                    zone_macro = attr_value(e, "ref");
                 }
                 _ => {}
             },
             Ok(Event::End(ref e)) => match e.name().as_ref() {
-                b"offset" => in_offset = false,
-                b"connection" if in_conn => {
+                "offset" => in_offset = false,
+                "connection" if in_conn => {
                     if let (Some(sec), Some(zm)) = (&current_sector, zone_macro.take()) {
                         // Only SHCon zones (superhighway connection points).
                         let zm_lower = zm.to_lowercase();
@@ -1650,7 +1646,7 @@ fn parse_superhighway_zones_xml(xml: &str) -> Vec<(String, f32, f32, f32, String
                     }
                     in_conn = false;
                 }
-                b"macro" => {
+                "macro" => {
                     current_sector = None;
                     in_conn = false;
                 }
@@ -1685,47 +1681,47 @@ fn parse_zone_positions_xml(xml: &str) -> HashMap<String, (f32, f32, f32)> {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                b"macro" => {
-                    if attr_value(e, b"class").as_deref() == Some("sector") {
+                "macro" => {
+                    if attr_value(e, "class").as_deref() == Some("sector") {
                         in_sector = true;
                     }
                 }
-                b"connection" if in_sector => {
-                    if attr_value(e, b"ref").as_deref() == Some("zones") {
+                "connection" if in_sector => {
+                    if attr_value(e, "ref").as_deref() == Some("zones") {
                         in_zone_conn = true;
                         pos = (0.0, 0.0, 0.0);
                         zone_macro = None;
                     }
                 }
-                b"offset" if in_zone_conn => in_offset = true,
+                "offset" if in_zone_conn => in_offset = true,
                 _ => {}
             },
             Ok(Event::Empty(ref e)) => match e.name().as_ref() {
-                b"position" if in_offset => {
-                    pos.0 = attr_value(e, b"x")
+                "position" if in_offset => {
+                    pos.0 = attr_value(e, "x")
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(0.0);
-                    pos.1 = attr_value(e, b"y")
+                    pos.1 = attr_value(e, "y")
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(0.0);
-                    pos.2 = attr_value(e, b"z")
+                    pos.2 = attr_value(e, "z")
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(0.0);
                 }
-                b"macro" if in_zone_conn => {
-                    zone_macro = attr_value(e, b"ref");
+                "macro" if in_zone_conn => {
+                    zone_macro = attr_value(e, "ref");
                 }
                 _ => {}
             },
             Ok(Event::End(ref e)) => match e.name().as_ref() {
-                b"offset" => in_offset = false,
-                b"connection" if in_zone_conn => {
+                "offset" => in_offset = false,
+                "connection" if in_zone_conn => {
                     if let Some(zm) = zone_macro.take() {
                         result.insert(zm.to_lowercase(), pos);
                     }
                     in_zone_conn = false;
                 }
-                b"macro" if in_sector => {
+                "macro" if in_sector => {
                     // Closing the sector macro (zone macros emit Empty `<macro ref/>`,
                     // so a Start/End `macro` pair here is the sector wrapper).
                     in_sector = false;
@@ -1757,7 +1753,7 @@ fn parse_god_xml(xml: &str) -> Vec<(String, f32, f32, f32, StaticObjectKind, Str
         match reader.read_event_into(&mut buf) {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) => {
-                if e.name().as_ref() == b"object" && attr_value(e, b"id").is_some() {
+                if e.name().as_ref() == "object" && attr_value(e, "id").is_some() {
                     in_obj = true;
                     loc_sec = None;
                     obj_pos = None;
@@ -1765,34 +1761,34 @@ fn parse_god_xml(xml: &str) -> Vec<(String, f32, f32, f32, StaticObjectKind, Str
                 }
             }
             Ok(Event::Empty(ref e)) if in_obj => match e.name().as_ref() {
-                b"location" => {
-                    let cls = attr_value(e, b"class").unwrap_or_default();
-                    let mac = attr_value(e, b"macro").unwrap_or_default();
+                "location" => {
+                    let cls = attr_value(e, "class").unwrap_or_default();
+                    let mac = attr_value(e, "macro").unwrap_or_default();
                     loc_sec = if cls == "sector" {
                         Some(mac.to_lowercase())
                     } else {
                         zone_macro_to_sector_lower(&mac)
                     };
                 }
-                b"position" => {
-                    let x: f32 = attr_value(e, b"x")
+                "position" => {
+                    let x: f32 = attr_value(e, "x")
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(0.0);
-                    let y: f32 = attr_value(e, b"y")
+                    let y: f32 = attr_value(e, "y")
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(0.0);
-                    let z: f32 = attr_value(e, b"z")
+                    let z: f32 = attr_value(e, "z")
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(0.0);
                     obj_pos = Some((x / 1000.0, y / 1000.0, z / 1000.0));
                 }
-                b"object" => {
-                    obj_mac = attr_value(e, b"macro");
+                "object" => {
+                    obj_mac = attr_value(e, "macro");
                 }
                 _ => {}
             },
             Ok(Event::End(ref e)) => {
-                if e.name().as_ref() == b"object" && in_obj {
+                if e.name().as_ref() == "object" && in_obj {
                     if let (Some(sec), Some((x, y, z)), Some(mac)) =
                         (loc_sec.take(), obj_pos.take(), obj_mac.take())
                     {
@@ -1829,14 +1825,14 @@ fn parse_resource_areas_xml(
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Eof) => break,
-            Ok(Event::Start(ref e)) if e.name().as_ref() == b"dataset" => {
-                current_macro = attr_value(e, b"macro").map(|m| m.to_lowercase());
+            Ok(Event::Start(ref e)) if e.name().as_ref() == "dataset" => {
+                current_macro = attr_value(e, "macro").map(|m| m.to_lowercase());
             }
-            Ok(Event::End(ref e)) if e.name().as_ref() == b"dataset" => {
+            Ok(Event::End(ref e)) if e.name().as_ref() == "dataset" => {
                 current_macro = None;
             }
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
-                if e.name().as_ref() == b"resourcearea" =>
+                if e.name().as_ref() == "resourcearea" =>
             {
                 if let Some(macro_lc) = &current_macro {
                     if let Some(area) = parse_resource_area(e) {
@@ -1856,13 +1852,13 @@ fn parse_resource_area(
     e: &quick_xml::events::BytesStart<'_>,
 ) -> Option<map_domain::resources::SectorResource> {
     use map_domain::resources::{ResourceTier, SectorResource};
-    let r = attr_value(e, b"ref")?;
+    let r = attr_value(e, "ref")?;
     let parts: Vec<&str> = r.split('_').collect();
     if parts.len() != 5 || parts[0] != "sphere" {
         return None;
     }
     let tier = ResourceTier::parse(parts[3])?;
-    let amount = attr_value(e, b"amount")
+    let amount = attr_value(e, "amount")
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(1);
     Some(SectorResource {
@@ -1917,10 +1913,10 @@ fn parse_non_gate_objects_xml(
         match reader.read_event_into(&mut buf) {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                b"macro" => {
-                    let class = attr_value(e, b"class").unwrap_or_default();
+                "macro" => {
+                    let class = attr_value(e, "class").unwrap_or_default();
                     if class == "zone" {
-                        let name = attr_value(e, b"name").unwrap_or_default();
+                        let name = attr_value(e, "name").unwrap_or_default();
                         current_sector = zone_name_to_sector_macro(&name);
                         current_zone_off = zone_positions
                             .get(&name.to_lowercase())
@@ -1928,9 +1924,9 @@ fn parse_non_gate_objects_xml(
                             .unwrap_or((0.0, 0.0, 0.0));
                     }
                 }
-                b"connection" if current_sector.is_some() => {
-                    let conn_ref = attr_value(e, b"ref").unwrap_or_default();
-                    let conn_name = attr_value(e, b"name").unwrap_or_default();
+                "connection" if current_sector.is_some() => {
+                    let conn_ref = attr_value(e, "ref").unwrap_or_default();
+                    let conn_name = attr_value(e, "name").unwrap_or_default();
                     let is_gate =
                         conn_ref == "gates" || parse_gate_cluster_nums(&conn_name).is_some();
                     if !is_gate && !conn_ref.ends_with("_gate") && !conn_ref.is_empty() {
@@ -1939,29 +1935,29 @@ fn parse_non_gate_objects_xml(
                         obj_macro = None;
                     }
                 }
-                b"offset" if in_object_conn => in_offset = true,
+                "offset" if in_object_conn => in_offset = true,
                 _ => {}
             },
             Ok(Event::Empty(ref e)) => match e.name().as_ref() {
-                b"position" if in_offset => {
-                    obj_pos.0 = attr_value(e, b"x")
+                "position" if in_offset => {
+                    obj_pos.0 = attr_value(e, "x")
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(0.0);
-                    obj_pos.1 = attr_value(e, b"y")
+                    obj_pos.1 = attr_value(e, "y")
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(0.0);
-                    obj_pos.2 = attr_value(e, b"z")
+                    obj_pos.2 = attr_value(e, "z")
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(0.0);
                 }
-                b"macro" if in_object_conn => {
-                    obj_macro = attr_value(e, b"ref");
+                "macro" if in_object_conn => {
+                    obj_macro = attr_value(e, "ref");
                 }
                 _ => {}
             },
             Ok(Event::End(ref e)) => match e.name().as_ref() {
-                b"offset" => in_offset = false,
-                b"connection" if in_object_conn => {
+                "offset" => in_offset = false,
+                "connection" if in_object_conn => {
                     if let (Some(sector), Some(macro_ref)) = (&current_sector, obj_macro.take()) {
                         let kind = classify_static_object(&macro_ref);
                         let name = macro_to_display_name(&macro_ref);
@@ -1976,7 +1972,7 @@ fn parse_non_gate_objects_xml(
                     }
                     in_object_conn = false;
                 }
-                b"macro" => {
+                "macro" => {
                     current_sector = None;
                     in_object_conn = false;
                 }
@@ -2102,30 +2098,30 @@ fn parse_galaxy_str(xml_str: &str) -> Result<Universe, ParseError> {
             Event::Start(ref e) => {
                 let tag = e.name();
                 match tag.as_ref() {
-                    b"macro" => match attr_value(e, b"class").as_deref() {
+                    "macro" => match attr_value(e, "class").as_deref() {
                         Some("galaxy") => ctx = MacroCtx::Galaxy,
                         Some("cluster") => {
-                            ctx = MacroCtx::Cluster(attr_value(e, b"name").unwrap_or_default())
+                            ctx = MacroCtx::Cluster(attr_value(e, "name").unwrap_or_default())
                         }
                         Some("sector") => {
-                            ctx = MacroCtx::Sector(attr_value(e, b"name").unwrap_or_default())
+                            ctx = MacroCtx::Sector(attr_value(e, "name").unwrap_or_default())
                         }
                         Some(_) => ctx = MacroCtx::Other,
                         None => {}
                     },
-                    b"connection" => {
+                    "connection" => {
                         if ctx == MacroCtx::Galaxy {
                             in_galaxy_conn = true;
                             gconn_cluster_ref = None;
                             gconn_position = None;
                         }
                     }
-                    b"offset" => {
+                    "offset" => {
                         in_offset = true;
                     }
-                    b"identification" => {
+                    "identification" => {
                         if let MacroCtx::Sector(ref mname) = ctx {
-                            if let Some(name) = attr_value(e, b"name") {
+                            if let Some(name) = attr_value(e, "name") {
                                 sector_props
                                     .entry(mname.clone())
                                     .or_insert_with(|| (String::new(), None))
@@ -2133,9 +2129,9 @@ fn parse_galaxy_str(xml_str: &str) -> Result<Universe, ParseError> {
                             }
                         }
                     }
-                    b"owner" => {
+                    "owner" => {
                         if let MacroCtx::Sector(ref mname) = ctx {
-                            if let Some(faction) = attr_value(e, b"exact") {
+                            if let Some(faction) = attr_value(e, "exact") {
                                 sector_props
                                     .entry(mname.clone())
                                     .or_insert_with(|| (String::new(), None))
@@ -2150,9 +2146,9 @@ fn parse_galaxy_str(xml_str: &str) -> Result<Universe, ParseError> {
             Event::Empty(ref e) => {
                 let tag = e.name();
                 match tag.as_ref() {
-                    b"macro" => {
-                        let conn = attr_value(e, b"connection");
-                        let mref = attr_value(e, b"ref");
+                    "macro" => {
+                        let conn = attr_value(e, "connection");
+                        let mref = attr_value(e, "ref");
                         match conn.as_deref() {
                             Some("cluster") if in_galaxy_conn => {
                                 gconn_cluster_ref = mref;
@@ -2167,18 +2163,18 @@ fn parse_galaxy_str(xml_str: &str) -> Result<Universe, ParseError> {
                             _ => {}
                         }
                     }
-                    b"position" if in_offset && in_galaxy_conn => {
-                        let x: f32 = attr_value(e, b"x")
+                    "position" if in_offset && in_galaxy_conn => {
+                        let x: f32 = attr_value(e, "x")
                             .and_then(|s| s.parse().ok())
                             .unwrap_or(0.0);
-                        let z: f32 = attr_value(e, b"z")
+                        let z: f32 = attr_value(e, "z")
                             .and_then(|s| s.parse().ok())
                             .unwrap_or(0.0);
                         gconn_position = Some((x, z));
                     }
-                    b"identification" => {
+                    "identification" => {
                         if let MacroCtx::Sector(ref mname) = ctx {
-                            if let Some(name) = attr_value(e, b"name") {
+                            if let Some(name) = attr_value(e, "name") {
                                 sector_props
                                     .entry(mname.clone())
                                     .or_insert_with(|| (String::new(), None))
@@ -2186,9 +2182,9 @@ fn parse_galaxy_str(xml_str: &str) -> Result<Universe, ParseError> {
                             }
                         }
                     }
-                    b"owner" => {
+                    "owner" => {
                         if let MacroCtx::Sector(ref mname) = ctx {
-                            if let Some(faction) = attr_value(e, b"exact") {
+                            if let Some(faction) = attr_value(e, "exact") {
                                 sector_props
                                     .entry(mname.clone())
                                     .or_insert_with(|| (String::new(), None))
@@ -2203,10 +2199,10 @@ fn parse_galaxy_str(xml_str: &str) -> Result<Universe, ParseError> {
             Event::End(ref e) => {
                 let tag = e.name();
                 match tag.as_ref() {
-                    b"offset" => {
+                    "offset" => {
                         in_offset = false;
                     }
-                    b"connection" if in_galaxy_conn && ctx == MacroCtx::Galaxy => {
+                    "connection" if in_galaxy_conn && ctx == MacroCtx::Galaxy => {
                         if let (Some(cref), Some(pos)) =
                             (gconn_cluster_ref.take(), gconn_position.take())
                         {
@@ -2214,7 +2210,7 @@ fn parse_galaxy_str(xml_str: &str) -> Result<Universe, ParseError> {
                         }
                         in_galaxy_conn = false;
                     }
-                    b"macro" => {
+                    "macro" => {
                         ctx = MacroCtx::None;
                         in_galaxy_conn = false;
                     }
@@ -2319,13 +2315,13 @@ pub fn parse_sector_objects(path: &Path) -> Result<Vec<StaticObject>, ParseError
             Event::Start(ref e) => {
                 let tag = e.name();
                 match tag.as_ref() {
-                    b"macro" => {
-                        if attr_value(e, b"class").as_deref() == Some("zone") {
+                    "macro" => {
+                        if attr_value(e, "class").as_deref() == Some("zone") {
                             in_zone_macro = true;
                         }
                     }
-                    b"connection" if in_zone_macro => {
-                        if attr_value(e, b"ref").as_deref() == Some("object") {
+                    "connection" if in_zone_macro => {
+                        if attr_value(e, "ref").as_deref() == Some("object") {
                             in_object_conn = true;
                             pending_pos = None;
                             pending_name = None;
@@ -2333,7 +2329,7 @@ pub fn parse_sector_objects(path: &Path) -> Result<Vec<StaticObject>, ParseError
                             pending_kind = None;
                         }
                     }
-                    b"offset" if in_object_conn => {
+                    "offset" if in_object_conn => {
                         in_offset = true;
                     }
                     _ => {}
@@ -2343,26 +2339,26 @@ pub fn parse_sector_objects(path: &Path) -> Result<Vec<StaticObject>, ParseError
             Event::Empty(ref e) => {
                 let tag = e.name();
                 match tag.as_ref() {
-                    b"position" if in_offset && in_object_conn => {
-                        let x: f32 = attr_value(e, b"x")
+                    "position" if in_offset && in_object_conn => {
+                        let x: f32 = attr_value(e, "x")
                             .and_then(|s| s.parse().ok())
                             .unwrap_or(0.0);
-                        let y: f32 = attr_value(e, b"y")
+                        let y: f32 = attr_value(e, "y")
                             .and_then(|s| s.parse().ok())
                             .unwrap_or(0.0);
-                        let z: f32 = attr_value(e, b"z")
+                        let z: f32 = attr_value(e, "z")
                             .and_then(|s| s.parse().ok())
                             .unwrap_or(0.0);
                         pending_pos = Some(Vec3::new(x, y, z));
                     }
-                    b"identification" if in_object_conn => {
-                        pending_name = attr_value(e, b"name");
+                    "identification" if in_object_conn => {
+                        pending_name = attr_value(e, "name");
                     }
-                    b"owner" if in_object_conn => {
-                        pending_faction = attr_value(e, b"exact");
+                    "owner" if in_object_conn => {
+                        pending_faction = attr_value(e, "exact");
                     }
-                    b"type" if in_object_conn => {
-                        pending_kind = attr_value(e, b"class").map(|c| match c.as_str() {
+                    "type" if in_object_conn => {
+                        pending_kind = attr_value(e, "class").map(|c| match c.as_str() {
                             "station" => StaticObjectKind::Station,
                             "gate" => StaticObjectKind::Gate,
                             "resourcezone" => StaticObjectKind::ResourceZone,
@@ -2376,10 +2372,10 @@ pub fn parse_sector_objects(path: &Path) -> Result<Vec<StaticObject>, ParseError
             Event::End(ref e) => {
                 let tag = e.name();
                 match tag.as_ref() {
-                    b"offset" => {
+                    "offset" => {
                         in_offset = false;
                     }
-                    b"connection" if in_object_conn => {
+                    "connection" if in_object_conn => {
                         if let (Some(pos), Some(name), Some(kind)) =
                             (pending_pos.take(), pending_name.take(), pending_kind.take())
                         {
@@ -2402,7 +2398,7 @@ pub fn parse_sector_objects(path: &Path) -> Result<Vec<StaticObject>, ParseError
                         }
                         in_object_conn = false;
                     }
-                    b"macro" if in_zone_macro => {
+                    "macro" if in_zone_macro => {
                         in_zone_macro = false;
                     }
                     _ => {}
@@ -2432,12 +2428,12 @@ pub fn parse_ware_names_xml(
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) if e.name().as_ref() == b"ware" => {
-                let Some(id) = attr_value(e, b"id") else {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) if e.name().as_ref() == "ware" => {
+                let Some(id) = attr_value(e, "id") else {
                     continue;
                 };
                 let id_lc = id.to_lowercase();
-                let name_attr = attr_value(e, b"name").unwrap_or_default();
+                let name_attr = attr_value(e, "name").unwrap_or_default();
                 let display = if let Some((pid, tid)) = parse_page_text_ref(&name_attr) {
                     translations
                         .get(&(pid, tid))
@@ -2474,11 +2470,11 @@ pub fn parse_ware_factory_names_xml(
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) if e.name().as_ref() == b"ware" => {
-                let Some(id) = attr_value(e, b"id") else {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) if e.name().as_ref() == "ware" => {
+                let Some(id) = attr_value(e, "id") else {
                     continue;
                 };
-                let Some(fname) = attr_value(e, b"factoryname") else {
+                let Some(fname) = attr_value(e, "factoryname") else {
                     continue;
                 };
                 let display = if let Some((pid, tid)) = parse_page_text_ref(&fname) {
@@ -2511,8 +2507,8 @@ pub fn parse_ware_to_group_xml(xml: &[u8]) -> HashMap<String, String> {
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) if e.name().as_ref() == b"ware" => {
-                if let (Some(id), Some(group)) = (attr_value(e, b"id"), attr_value(e, b"group"))
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) if e.name().as_ref() == "ware" => {
+                if let (Some(id), Some(group)) = (attr_value(e, "id"), attr_value(e, "group"))
                     && !group.is_empty()
                 {
                     out.insert(id.to_lowercase(), group.to_lowercase());
@@ -2540,15 +2536,15 @@ pub fn parse_ware_groups_xml(
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) if e.name().as_ref() == b"group" => {
-                let Some(id) = attr_value(e, b"id") else {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) if e.name().as_ref() == "group" => {
+                let Some(id) = attr_value(e, "id") else {
                     continue;
                 };
-                let priority = attr_value(e, b"priority")
+                let priority = attr_value(e, "priority")
                     .and_then(|s| s.parse::<u32>().ok())
                     .unwrap_or(0);
-                let raw_name = attr_value(e, b"factoryname")
-                    .or_else(|| attr_value(e, b"name"))
+                let raw_name = attr_value(e, "factoryname")
+                    .or_else(|| attr_value(e, "name"))
                     .unwrap_or_default();
                 let factory_name = if let Some((pid, tid)) = parse_page_text_ref(&raw_name) {
                     translations
@@ -2585,9 +2581,9 @@ pub fn parse_macro_production_ware(xml: &[u8]) -> Option<String> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
-                if e.name().as_ref() == b"production" =>
+                if e.name().as_ref() == "production" =>
             {
-                if let Some(wares) = attr_value(e, b"wares") {
+                if let Some(wares) = attr_value(e, "wares") {
                     let first = wares.split([',', ' ']).find(|s| !s.is_empty());
                     return first.map(|s| s.to_lowercase());
                 }
@@ -2613,11 +2609,11 @@ pub fn parse_jobs_xml(
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) if e.name().as_ref() == b"job" => {
-                let Some(id) = attr_value(e, b"id") else {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) if e.name().as_ref() == "job" => {
+                let Some(id) = attr_value(e, "id") else {
                     continue;
                 };
-                let Some(name_attr) = attr_value(e, b"name") else {
+                let Some(name_attr) = attr_value(e, "name") else {
                     continue;
                 };
                 let display = if let Some((pid, tid)) = parse_page_text_ref(&name_attr) {

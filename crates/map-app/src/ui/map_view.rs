@@ -1603,7 +1603,7 @@ impl MapView {
                 egui::Tooltip::always_open(
                     ui.ctx().clone(),
                     layer,
-                    egui::Id::new("sector_filter_tip"),
+                    egui::Id::unique("sector_filter_tip"),
                     egui::PopupAnchor::Pointer,
                 )
                 .at_pointer()
@@ -1614,7 +1614,7 @@ impl MapView {
                 egui::Tooltip::always_open(
                     ui.ctx().clone(),
                     layer,
-                    egui::Id::new("sector_normal_tip"),
+                    egui::Id::unique("sector_normal_tip"),
                     egui::PopupAnchor::Pointer,
                 )
                 .at_pointer()

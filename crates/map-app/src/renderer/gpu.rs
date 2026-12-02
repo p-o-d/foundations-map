@@ -1413,6 +1413,7 @@ impl GpuLitMesh {
         });
         vb.slice(..vert_bytes.len() as u64)
             .get_mapped_range_mut()
+            .expect("vertex buffer mapped at creation")
             .copy_from_slice(vert_bytes);
         vb.unmap();
 
@@ -1426,6 +1427,7 @@ impl GpuLitMesh {
         });
         ib.slice(..idx_bytes.len() as u64)
             .get_mapped_range_mut()
+            .expect("index buffer mapped at creation")
             .copy_from_slice(idx_bytes);
         ib.unmap();
 
@@ -1603,7 +1605,7 @@ impl GpuScene {
             label: Some("3d_halo_wgsl"),
             source: wgpu::ShaderSource::Wgsl(HALO_SHADER.into()),
         });
-        let halo_vbl = [wgpu::VertexBufferLayout {
+        let halo_vbl = [Some(wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<HaloInstance>() as u64,
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &wgpu::vertex_attr_array![
@@ -1613,7 +1615,7 @@ impl GpuScene {
                 3 => Float32,
                 4 => Float32
             ],
-        }];
+        })];
         let halo_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("3d_halo_pipeline"),
             layout: Some(&scene_layout),
@@ -1648,7 +1650,7 @@ impl GpuScene {
             label: Some("3d_stem_wgsl"),
             source: wgpu::ShaderSource::Wgsl(STEM_SHADER.into()),
         });
-        let stem_vbl = [wgpu::VertexBufferLayout {
+        let stem_vbl = [Some(wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<StemInstance>() as u64,
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &wgpu::vertex_attr_array![
@@ -1661,7 +1663,7 @@ impl GpuScene {
                 6 => Float32,
                 7 => Float32
             ],
-        }];
+        })];
         let stem_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("3d_stem_pipeline"),
             layout: Some(&scene_layout),
@@ -1697,7 +1699,7 @@ impl GpuScene {
             label: Some("3d_foot_wgsl"),
             source: wgpu::ShaderSource::Wgsl(FOOT_SHADER.into()),
         });
-        let foot_vbl = [wgpu::VertexBufferLayout {
+        let foot_vbl = [Some(wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<FootInstance>() as u64,
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &wgpu::vertex_attr_array![
@@ -1706,7 +1708,7 @@ impl GpuScene {
                 2 => Float32x4,
                 3 => Float32
             ],
-        }];
+        })];
         let foot_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("3d_foot_pipeline"),
             layout: Some(&scene_layout),
@@ -1749,7 +1751,7 @@ impl GpuScene {
             source: wgpu::ShaderSource::Wgsl(GATE_MESH_SHADER.into()),
         });
         let gate_mesh_vbl = [
-            wgpu::VertexBufferLayout {
+            Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<LitVertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &wgpu::vertex_attr_array![
@@ -1757,8 +1759,8 @@ impl GpuScene {
                     1 => Float32x3,
                     2 => Float32x4
                 ],
-            },
-            wgpu::VertexBufferLayout {
+            }),
+            Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<GateMeshInstance>() as u64,
                 step_mode: wgpu::VertexStepMode::Instance,
                 attributes: &wgpu::vertex_attr_array![
@@ -1772,7 +1774,7 @@ impl GpuScene {
                     10 => Float32,
                     11 => Float32x4
                 ],
-            },
+            }),
         ];
         let gate_mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("3d_gate_mesh_pipeline"),
@@ -1809,7 +1811,7 @@ impl GpuScene {
             label: Some("3d_portal_vortex_wgsl"),
             source: wgpu::ShaderSource::Wgsl(PORTAL_VORTEX_SHADER.into()),
         });
-        let portal_vbl = [wgpu::VertexBufferLayout {
+        let portal_vbl = [Some(wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<PortalInstance>() as u64,
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &wgpu::vertex_attr_array![
@@ -1822,7 +1824,7 @@ impl GpuScene {
                 6 => Float32x4,
                 7 => Float32
             ],
-        }];
+        })];
         let portal_vortex_pipeline =
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("3d_portal_vortex_pipeline"),
@@ -2355,6 +2357,7 @@ mod tests {
             power_preference: wgpu::PowerPreference::LowPower,
             compatible_surface: None,
             force_fallback_adapter: false,
+            apply_limit_buckets: false,
         }))
         .ok()
         .or_else(|| {
@@ -2362,6 +2365,7 @@ mod tests {
                 power_preference: wgpu::PowerPreference::LowPower,
                 compatible_surface: None,
                 force_fallback_adapter: true,
+                apply_limit_buckets: false,
             }))
             .ok()
         });
@@ -2379,8 +2383,12 @@ mod tests {
         scene.ensure_targets(&device, 640, 480);
         // Upload valid frame uniforms + sample instanced stems, feet & halos
         let eye = Vec3::new(0.0, 90.0, -140.0);
-        let view = Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
-        let proj = Mat4::perspective_infinite_reverse_rh(60f32.to_radians(), 640.0 / 480.0, 0.5);
+        let view = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        let proj = glam::camera::rh::proj::directx::perspective_infinite_reverse(
+            60f32.to_radians(),
+            640.0 / 480.0,
+            0.5,
+        );
         let uniforms = FrameUniforms {
             vp: (proj * view).to_cols_array_2d(),
             eye: [eye.x, eye.y, eye.z, eye.length()],

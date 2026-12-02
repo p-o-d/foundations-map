@@ -50,18 +50,18 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) if e.name().as_ref() == b"connection" => {
-                let conn_name = attr_str(e, b"connection").map(|s| s.to_lowercase());
+            Ok(Event::Start(ref e)) if e.name().as_ref() == "connection" => {
+                let conn_name = attr_str(e, "connection").map(|s| s.to_lowercase());
                 conn_stack.push(conn_name);
             }
-            Ok(Event::End(ref e)) if e.name().as_ref() == b"connection" => {
+            Ok(Event::End(ref e)) if e.name().as_ref() == "connection" => {
                 conn_stack.pop();
             }
-            Ok(Event::Start(ref e)) if e.name().as_ref() == b"component" => {
+            Ok(Event::Start(ref e)) if e.name().as_ref() == "component" => {
                 comp_depth += 1;
-                let class_attr = attr_str(e, b"class");
+                let class_attr = attr_str(e, "class");
                 let zone_macro = if class_attr.as_deref() == Some("zone") {
-                    attr_str(e, b"macro").map(|m| m.to_lowercase())
+                    attr_str(e, "macro").map(|m| m.to_lowercase())
                 } else {
                     None
                 };
@@ -87,7 +87,7 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                 // A station's wharf/shipyard identity comes from its build
                 // modules, which appear as nested `<component>` macros. Attribute
                 // the flag to the nearest enclosing station (skip docked ships).
-                if let Some(kind) = attr_str(e, b"macro").as_deref().and_then(build_module_kind) {
+                if let Some(kind) = attr_str(e, "macro").as_deref().and_then(build_module_kind) {
                     if let Some(station) = stack
                         .iter_mut()
                         .rev()
@@ -100,7 +100,7 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                     }
                 }
             }
-            Ok(Event::End(ref e)) if e.name().as_ref() == b"component" => {
+            Ok(Event::End(ref e)) if e.name().as_ref() == "component" => {
                 if let Some(pg) = pending_gate.as_ref()
                     && pg.open_depth == comp_depth
                 {
@@ -165,8 +165,8 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
             }
             // A self-closing build-module or gate `<component .../>`: detect only, do not
             // touch the depth/zone stacks (there is no matching End event).
-            Ok(Event::Empty(ref e)) if e.name().as_ref() == b"component" => {
-                if attr_str(e, b"class").as_deref() == Some("gate")
+            Ok(Event::Empty(ref e)) if e.name().as_ref() == "component" => {
+                if attr_str(e, "class").as_deref() == Some("gate")
                     && let Some(gate_conn) = conn_stack.last().and_then(|c| c.clone())
                     && !gate_conn.is_empty()
                 {
@@ -179,7 +179,7 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                         },
                     });
                 }
-                if let Some(kind) = attr_str(e, b"macro").as_deref().and_then(build_module_kind) {
+                if let Some(kind) = attr_str(e, "macro").as_deref().and_then(build_module_kind) {
                     if let Some(station) = stack
                         .iter_mut()
                         .rev()
@@ -192,10 +192,10 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                     }
                 }
             }
-            Ok(Event::Empty(ref e)) | Ok(Event::Start(ref e)) if e.name().as_ref() == b"object" => {
+            Ok(Event::Empty(ref e)) | Ok(Event::Start(ref e)) if e.name().as_ref() == "object" => {
                 if let Some(pg) = pending_gate.as_mut()
                     && pg.open_depth == comp_depth
-                    && let Some(active_str) = attr_str(e, b"active")
+                    && let Some(active_str) = attr_str(e, "active")
                 {
                     match active_str.as_str() {
                         "1" | "true" => pg.explicit_active = Some(true),
@@ -205,48 +205,48 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                 }
             }
             Ok(Event::Empty(ref e)) | Ok(Event::Start(ref e))
-                if e.name().as_ref() == b"connected" =>
+                if e.name().as_ref() == "connected" =>
             {
                 if let Some(pg) = pending_gate.as_mut() {
                     pg.has_connected = true;
                 }
             }
-            Ok(Event::Start(ref e)) if e.name().as_ref() == b"offset" => {
+            Ok(Event::Start(ref e)) if e.name().as_ref() == "offset" => {
                 offset_depth = Some(comp_depth);
             }
-            Ok(Event::End(ref e)) if e.name().as_ref() == b"offset" => {
+            Ok(Event::End(ref e)) if e.name().as_ref() == "offset" => {
                 offset_depth = None;
             }
-            Ok(Event::Start(ref e)) if e.name().as_ref() == b"offers" => {
+            Ok(Event::Start(ref e)) if e.name().as_ref() == "offers" => {
                 in_offers = true;
             }
-            Ok(Event::End(ref e)) if e.name().as_ref() == b"offers" => {
+            Ok(Event::End(ref e)) if e.name().as_ref() == "offers" => {
                 in_offers = false;
             }
-            Ok(Event::Start(ref e)) if e.name().as_ref() == b"construction" => {
+            Ok(Event::Start(ref e)) if e.name().as_ref() == "construction" => {
                 in_construction += 1;
             }
-            Ok(Event::End(ref e)) if e.name().as_ref() == b"construction" => {
+            Ok(Event::End(ref e)) if e.name().as_ref() == "construction" => {
                 if in_construction > 0 {
                     in_construction -= 1;
                     // Any open sequences from inside this construction are now closed.
                     // (In practice sequences don't outlive their construction.)
                 }
             }
-            Ok(Event::Start(ref e)) if e.name().as_ref() == b"sequence" => {
+            Ok(Event::Start(ref e)) if e.name().as_ref() == "sequence" => {
                 if in_construction > 0 {
                     in_seq_under_construction += 1;
                 }
             }
-            Ok(Event::End(ref e)) if e.name().as_ref() == b"sequence" => {
+            Ok(Event::End(ref e)) if e.name().as_ref() == "sequence" => {
                 if in_seq_under_construction > 0 {
                     in_seq_under_construction -= 1;
                 }
             }
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
-                if e.name().as_ref() == b"entry" && in_seq_under_construction > 0 =>
+                if e.name().as_ref() == "entry" && in_seq_under_construction > 0 =>
             {
-                if let Some(macro_val) = attr_str(e, b"macro") {
+                if let Some(macro_val) = attr_str(e, "macro") {
                     let macro_lc = macro_val.to_lowercase();
                     if let Some(station) = stack
                         .iter_mut()
@@ -268,7 +268,7 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                     }
                 }
             }
-            Ok(Event::Empty(ref e)) if e.name().as_ref() == b"position" => {
+            Ok(Event::Empty(ref e)) if e.name().as_ref() == "position" => {
                 // Attribute this <position> to the component currently being parsed,
                 // but only if the enclosing <offset> sits immediately inside it
                 // (offset_depth == comp_depth). First position wins — entities may
@@ -276,16 +276,16 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                 // authoritative one.
                 if let (Some(frame), Some(od)) = (comp_stack.last_mut(), offset_depth) {
                     if od == comp_depth && frame.offset.is_none() {
-                        let x = attr_f32(e, b"x").unwrap_or(0.0);
-                        let y = attr_f32(e, b"y").unwrap_or(0.0);
-                        let z = attr_f32(e, b"z").unwrap_or(0.0);
+                        let x = attr_f32(e, "x").unwrap_or(0.0);
+                        let y = attr_f32(e, "y").unwrap_or(0.0);
+                        let z = attr_f32(e, "z").unwrap_or(0.0);
                         // X4 stores positions in metres; convert to km.
                         frame.offset = Some(Vec3::new(x / 1000.0, y / 1000.0, z / 1000.0));
                     }
                 }
             }
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
-                if e.name().as_ref() == b"trade" && in_offers =>
+                if e.name().as_ref() == "trade" && in_offers =>
             {
                 if let Some(offer) = build_offer(e) {
                     if let Some(top) = stack.last_mut() {
@@ -296,8 +296,8 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
             // `<source job="..." class="job"/>`: the NPC job that spawned this
             // ship, attributed to the nearest enclosing entity. The game prefixes
             // generated names with the job's display name ("Builder Ship …").
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) if e.name().as_ref() == b"source" => {
-                if let Some(job) = attr_str(e, b"job") {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) if e.name().as_ref() == "source" => {
+                if let Some(job) = attr_str(e, "job") {
                     if let Some(top) = stack.last_mut() {
                         if top.job.is_none() {
                             top.job = Some(job.to_lowercase());
@@ -383,7 +383,7 @@ fn build_module_kind(macro_lc: &str) -> Option<BuildKind> {
 }
 
 fn build_pending(e: &BytesStart<'_>, depth: u32, parent_id: Option<u32>) -> Option<Pending> {
-    let class = attr_str(e, b"class")?;
+    let class = attr_str(e, "class")?;
     let kind = match class.as_str() {
         "station" => LiveObjectKind::Station,
         "ship_xs" | "ship_s" => LiveObjectKind::ShipSmall,
@@ -392,22 +392,22 @@ fn build_pending(e: &BytesStart<'_>, depth: u32, parent_id: Option<u32>) -> Opti
         "ship_xl" => LiveObjectKind::ShipExtraLarge,
         _ => return None,
     };
-    let id_str = attr_str(e, b"id")?;
+    let id_str = attr_str(e, "id")?;
     let id = parse_entity_id(&id_str)?;
-    let macro_name = attr_str(e, b"macro").unwrap_or_else(|| class.clone());
-    let code = attr_str(e, b"code");
-    let owner = attr_str(e, b"owner");
-    let name_attr = attr_str(e, b"name");
-    let basename_attr = attr_str(e, b"basename");
+    let macro_name = attr_str(e, "macro").unwrap_or_else(|| class.clone());
+    let code = attr_str(e, "code");
+    let owner = attr_str(e, "owner");
+    let name_attr = attr_str(e, "name");
+    let basename_attr = attr_str(e, "basename");
     // Stations: prefer `name=` if present, else `basename=`.
     // Ships:    use `name=`. (Ships do not carry `basename=`.)
     let display_name_ref = name_attr.or(basename_attr);
     // `nameindex` → trailing roman numeral on generated names ("… I"). The
     // `job` that prefixes NPC ship names comes from a nested `<source>`, not an
     // attribute here, so it starts as None and is filled in during the walk.
-    let name_index = attr_str(e, b"nameindex").and_then(|s| s.parse().ok());
+    let name_index = attr_str(e, "nameindex").and_then(|s| s.parse().ok());
     // A destroyed hull carries `state="wreck"`; live entities have no state attr.
-    let is_wreck = attr_str(e, b"state").as_deref() == Some("wreck");
+    let is_wreck = attr_str(e, "state").as_deref() == Some("wreck");
 
     // The station's own macro can already mark it (e.g. the Xenon shipyard,
     // whose ship-build capability lives in a single fixed macro).
@@ -452,42 +452,42 @@ fn parse_entity_id(s: &str) -> Option<u32> {
     u32::from_str_radix(inner, 16).ok()
 }
 
-fn attr_str(e: &BytesStart<'_>, name: &[u8]) -> Option<String> {
+fn attr_str(e: &BytesStart<'_>, name: &str) -> Option<String> {
     e.attributes()
         .filter_map(Result::ok)
         .find(|a| a.key.as_ref() == name)
-        .and_then(|a| String::from_utf8(a.value.into_owned()).ok())
+        .map(|a| a.value.into_owned())
 }
 
-fn attr_f32(e: &BytesStart<'_>, name: &[u8]) -> Option<f32> {
+fn attr_f32(e: &BytesStart<'_>, name: &str) -> Option<f32> {
     e.attributes()
         .filter_map(Result::ok)
         .find(|a| a.key.as_ref() == name)
-        .and_then(|a| std::str::from_utf8(&a.value).ok()?.parse::<f32>().ok())
+        .and_then(|a| a.value.parse::<f32>().ok())
 }
 
-fn attr_i64(e: &BytesStart<'_>, name: &[u8]) -> Option<i64> {
+fn attr_i64(e: &BytesStart<'_>, name: &str) -> Option<i64> {
     e.attributes()
         .filter_map(Result::ok)
         .find(|a| a.key.as_ref() == name)
-        .and_then(|a| std::str::from_utf8(&a.value).ok()?.parse::<i64>().ok())
+        .and_then(|a| a.value.parse::<i64>().ok())
 }
 
 fn build_offer(e: &BytesStart<'_>) -> Option<TradeOffer> {
     use map_domain::world::TradeDirection;
     // Real X4 data emits exactly one of buyer= / seller=; if somehow both,
     // buyer wins (we never observed this in saves).
-    let direction = if attr_str(e, b"buyer").is_some() {
+    let direction = if attr_str(e, "buyer").is_some() {
         TradeDirection::Buy
-    } else if attr_str(e, b"seller").is_some() {
+    } else if attr_str(e, "seller").is_some() {
         TradeDirection::Sell
     } else {
         return None;
     };
-    let ware_id = attr_str(e, b"ware")?.to_lowercase();
-    let price = attr_i64(e, b"price").unwrap_or(0);
-    let amount = attr_i64(e, b"amount").unwrap_or(0);
-    let desired = attr_i64(e, b"desired").unwrap_or(0);
+    let ware_id = attr_str(e, "ware")?.to_lowercase();
+    let price = attr_i64(e, "price").unwrap_or(0);
+    let amount = attr_i64(e, "amount").unwrap_or(0);
+    let desired = attr_i64(e, "desired").unwrap_or(0);
     Some(TradeOffer {
         ware_id,
         direction,

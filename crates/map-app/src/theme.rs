@@ -278,7 +278,7 @@ fn dark_visuals() -> Visuals {
     v.window_fill = BG_SURFACE;
     v.faint_bg_color = BG_DARK;
     v.extreme_bg_color = BG_DARK;
-    v.code_bg_color = BG_DARK;
+    v.code.bg_color = BG_DARK;
     v.override_text_color = Some(TEXT_PRIMARY);
     v.hyperlink_color = ACCENT;
     v.warn_fg_color = WARN_AMBER;
@@ -340,7 +340,8 @@ fn dark_visuals() -> Visuals {
         spread: 0,
         color: Color32::from_rgba_unmultiplied(0, 0, 0, 130),
     };
-    v.striped = false;
+    v.grid.striped = false;
+    v.table.striped = false;
     v
 }
 
