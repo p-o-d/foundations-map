@@ -23,7 +23,7 @@ Foundations Map reads directly from your local **X4: Foundations** archives (`.c
 Double-click any sector (or press `Enter`) to inspect it in a hardware-accelerated `wgpu` 3D holotable with MSAA, Reversed-Z depth precision across 400+ km sectors, sculpted jumpgates and twin-ring superhighways, volumetric elevation drop-lines, and live station trade offers.
 
 <p align="center">
-  <img src="docs/screenshots/sector-3d.png" alt="3D Sector Holotable in Grand Exchange I showing sculpted jumpgates, superhighways, volumetric elevation stems, and live trade offers" />
+  <img src="docs/screenshots/sector-3d.png" alt="3D Sector Holotable in Argon Prime showing active and dormant sculpted jumpgates, volumetric elevation stems, and live trade offers" />
 </p>
 
 ## Tactical Filters & Omni-Search
