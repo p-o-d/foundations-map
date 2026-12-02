@@ -469,34 +469,39 @@ fn draw_jumpgate_route(painter: &egui::Painter, route: &PreparedRoute, hex_r: f3
     let pts = sample_route_points(route.a_from, route.ctrl, route.a_to);
     let curve_len = polyline_length(&pts);
 
-    let (core_col, core_w, glow_col) = if route.is_highlighted {
-        (
-            theme::with_alpha(theme::lerp_color(theme::ACCENT, Color32::WHITE, 0.16), 242),
-            2.2,
-            theme::with_alpha(theme::ACCENT, 64),
-        )
+    if route.is_highlighted {
+        // Subtle hairline lift on active/hovered jumpgates — crisp and understated
+        stroke_route_path(
+            painter,
+            &pts,
+            Stroke::new(3.8, theme::with_alpha(theme::ACCENT, 24)),
+        );
+        stroke_route_path(
+            painter,
+            &pts,
+            Stroke::new(2.0, theme::with_alpha(theme::ACCENT, 234)),
+        );
     } else {
-        (
-            theme::with_alpha(theme::GATE_BLUE, scale_alpha(158, dim)),
-            1.35,
-            theme::with_alpha(theme::GATE_BLUE, scale_alpha(30, dim)),
-        )
-    };
+        stroke_route_path(
+            painter,
+            &pts,
+            Stroke::new(
+                1.3,
+                theme::with_alpha(theme::GATE_BLUE, scale_alpha(152, dim)),
+            ),
+        );
+    }
 
-    // Soft underglow + crisp cobalt-slate / luminous ACCENT core rail
-    stroke_route_path(painter, &pts, Stroke::new(core_w + 3.2, glow_col));
-    stroke_route_path(painter, &pts, Stroke::new(core_w, core_col));
-
-    // Subtle jump-gate diamond emblem at the curve midpoint
+    // Precision jump-gate diamond emblem at the curve midpoint
     if (route.is_highlighted || hex_r >= 22.0) && curve_len >= 16.0 {
         let mid = sample_quad_bezier(route.a_from, route.ctrl, route.a_to, 0.5);
         let tan = sample_quad_bezier_tangent(route.a_from, route.ctrl, route.a_to, 0.5);
         if tan.length_sq() > 0.5 {
             let perp = Vec2::new(-tan.y, tan.x);
             let (rx, ry) = if route.is_highlighted {
-                (4.2, 2.9)
+                (3.8, 2.6)
             } else {
-                (3.1, 2.2)
+                (2.9, 2.0)
             };
             let diamond = vec![
                 mid + tan * rx,
@@ -507,23 +512,23 @@ fn draw_jumpgate_route(painter: &egui::Painter, route: &PreparedRoute, hex_r: f3
             let bg_alpha = if route.is_highlighted {
                 245
             } else {
-                scale_alpha(230, dim)
+                scale_alpha(232, dim)
             };
             let stroke_col = if route.is_highlighted {
-                theme::lerp_color(theme::ACCENT, Color32::WHITE, 0.25)
+                theme::with_alpha(theme::ACCENT, 240)
             } else {
-                theme::with_alpha(theme::GATE_BLUE, scale_alpha(205, dim))
+                theme::with_alpha(theme::GATE_BLUE, scale_alpha(196, dim))
             };
             painter.add(egui::Shape::convex_polygon(
                 diamond,
                 theme::with_alpha(theme::BG_VOID, bg_alpha),
-                Stroke::new(if route.is_highlighted { 1.35 } else { 1.05 }, stroke_col),
+                Stroke::new(if route.is_highlighted { 1.25 } else { 1.0 }, stroke_col),
             ));
             if route.is_highlighted {
                 painter.circle_filled(
                     mid,
-                    1.2,
-                    theme::lerp_color(theme::ACCENT, Color32::WHITE, 0.6),
+                    1.0,
+                    theme::lerp_color(theme::ACCENT, Color32::WHITE, 0.35),
                 );
             }
         }
@@ -536,41 +541,37 @@ fn draw_bidirectional_superhighway(painter: &egui::Painter, route: &PreparedRout
     }
     let pts = sample_route_points(route.a_from, route.ctrl, route.a_to);
 
-    let (main_w, aura_alpha, main_col, core_w, core_alpha) = if route.is_highlighted {
+    let (main_w, main_col, core_w, core_alpha) = if route.is_highlighted {
         (
-            3.6,
-            75u8,
+            3.1,
             theme::with_alpha(
-                theme::lerp_color(theme::GATE_GREEN, Color32::WHITE, 0.14),
-                246,
+                theme::lerp_color(theme::GATE_GREEN, Color32::WHITE, 0.08),
+                238,
             ),
-            1.15,
-            252u8,
+            1.05,
+            232u8,
         )
     } else {
         (
-            2.8,
-            scale_alpha(36, dim),
-            theme::with_alpha(theme::GATE_GREEN, scale_alpha(215, dim)),
-            1.0,
-            scale_alpha(225, dim),
+            2.5,
+            theme::with_alpha(theme::GATE_GREEN, scale_alpha(198, dim)),
+            0.9,
+            scale_alpha(184, dim),
         )
     };
 
-    let core_tint = theme::lerp_color(theme::GATE_GREEN, Color32::WHITE, 0.55);
+    let core_tint = theme::lerp_color(theme::GATE_GREEN, Color32::WHITE, 0.42);
 
-    // 1. Wide soft emerald outer aura glow
-    stroke_route_path(
-        painter,
-        &pts,
-        Stroke::new(
-            main_w + 5.0,
-            theme::with_alpha(theme::GATE_GREEN, aura_alpha),
-        ),
-    );
-    // 2. Crisp vibrant emerald-teal main conduit
+    // Subtle hairline lift only when active/hovered (no heavy neon aura at rest)
+    if route.is_highlighted {
+        stroke_route_path(
+            painter,
+            &pts,
+            Stroke::new(main_w + 2.4, theme::with_alpha(theme::GATE_GREEN, 28)),
+        );
+    }
+    // Clean architectural emerald-teal conduit + razor-sharp inner rail filament
     stroke_route_path(painter, &pts, Stroke::new(main_w, main_col));
-    // 3. Razor-sharp bright mint-white inner core filament
     stroke_route_path(
         painter,
         &pts,
@@ -592,28 +593,25 @@ fn draw_oneway_superhighway(
     let pts = sample_route_points(route.a_from, route.ctrl, route.a_to);
     let curve_len = polyline_length(&pts);
 
-    // Subtle dimmed emerald base conduit rail + soft outer aura so path stays continuous
-    let (base_w, base_alpha, aura_alpha) = if route.is_highlighted {
-        (1.8, 152u8, 56u8)
+    // Clean dimmed emerald base conduit rail (subtle hairline lift only on active/hovered)
+    let (base_w, base_alpha) = if route.is_highlighted {
+        stroke_route_path(
+            painter,
+            &pts,
+            Stroke::new(3.6, theme::with_alpha(theme::GATE_GREEN, 22)),
+        );
+        (1.65, 142u8)
     } else {
-        (1.4, scale_alpha(90, dim), scale_alpha(24, dim))
+        (1.3, scale_alpha(88, dim))
     };
 
-    stroke_route_path(
-        painter,
-        &pts,
-        Stroke::new(
-            base_w + 4.4,
-            theme::with_alpha(theme::GATE_GREEN, aura_alpha),
-        ),
-    );
     stroke_route_path(
         painter,
         &pts,
         Stroke::new(base_w, theme::with_alpha(theme::GATE_GREEN, base_alpha)),
     );
 
-    // Crisp directional chevrons (›) oriented strictly along the exact curve tangent (from -> to)
+    // Sharp directional chevrons (›) oriented strictly along the exact curve tangent (from -> to)
     if curve_len < 10.0 {
         return;
     }
@@ -626,16 +624,16 @@ fn draw_oneway_superhighway(
     };
     let margin = (6.0 / curve_len.max(12.0)).clamp(0.05, 0.16);
     let chev_len = if route.is_highlighted {
-        4.2
+        4.0
     } else {
-        (hex_r * 0.16).clamp(2.8, 3.8)
+        (hex_r * 0.155).clamp(2.7, 3.6)
     };
-    let chev_wing = chev_len * 0.88;
-    let chev_stroke_w = if route.is_highlighted { 2.05 } else { 1.65 };
+    let chev_wing = chev_len * 0.86;
+    let chev_stroke_w = if route.is_highlighted { 1.85 } else { 1.55 };
     let chev_tint = theme::lerp_color(
         theme::GATE_GREEN,
         Color32::WHITE,
-        if route.is_highlighted { 0.55 } else { 0.35 },
+        if route.is_highlighted { 0.42 } else { 0.25 },
     );
 
     for i in 0..count {
@@ -661,40 +659,20 @@ fn draw_oneway_superhighway(
         let tip = pos + tan * (chev_len * 0.75);
         let wing_r = pos - tan * chev_len - perp * chev_wing;
 
-        // Leading glow pulse when animated or highlighted
-        if animate || route.is_highlighted {
-            let pulse_alpha = scale_alpha(
-                if route.is_highlighted { 72 } else { 42 },
-                if route.is_highlighted {
-                    edge_fade
-                } else {
-                    dim * edge_fade
-                },
-            );
-            painter.circle_filled(
-                pos + tan * (chev_len * 0.15),
-                chev_len * 1.1,
-                theme::with_alpha(theme::GATE_GREEN, pulse_alpha),
-            );
-            let glow_stroke_alpha = scale_alpha(
-                if route.is_highlighted { 105 } else { 64 },
-                if route.is_highlighted {
-                    edge_fade
-                } else {
-                    dim * edge_fade
-                },
-            );
+        // Understated hairline lift behind active/hovered chevrons only
+        if route.is_highlighted {
+            let lift_alpha = scale_alpha(34, edge_fade);
             painter.add(egui::Shape::line(
                 vec![wing_l, tip, wing_r],
                 Stroke::new(
-                    chev_stroke_w + 2.2,
-                    theme::with_alpha(theme::GATE_GREEN, glow_stroke_alpha),
+                    chev_stroke_w + 1.2,
+                    theme::with_alpha(theme::GATE_GREEN, lift_alpha),
                 ),
             ));
         }
 
         let chev_alpha = scale_alpha(
-            if route.is_highlighted { 250 } else { 228 },
+            if route.is_highlighted { 242 } else { 215 },
             if route.is_highlighted {
                 edge_fade
             } else {
@@ -720,7 +698,7 @@ fn draw_gate_socket_pip(
     let is_highlighted = route.is_highlighted;
     let base_r = (hex_r * 0.085).clamp(2.0, 3.2);
     let pip_r = if is_highlighted {
-        (base_r + 0.45).min(3.6)
+        (base_r + 0.4).min(3.5)
     } else {
         base_r
     };
@@ -737,22 +715,22 @@ fn draw_gate_socket_pip(
             } else if is_highlighted {
                 theme::ACCENT
             } else {
-                theme::with_alpha(theme::GATE_BLUE, scale_alpha(225, dim))
+                theme::with_alpha(theme::GATE_BLUE, scale_alpha(220, dim))
             };
             if is_highlighted {
-                painter.circle_filled(pos, pip_r + 2.6, theme::with_alpha(dot_col, 52));
+                painter.circle_filled(pos, pip_r + 1.9, theme::with_alpha(dot_col, 24));
             }
             painter.circle_filled(
                 pos,
-                pip_r + 1.25,
+                pip_r + 1.2,
                 theme::with_alpha(theme::BG_VOID, ring_alpha),
             );
             painter.circle_filled(pos, pip_r, dot_col);
             if is_highlighted {
                 painter.circle_filled(
                     pos,
-                    (pip_r * 0.42).max(1.0),
-                    theme::lerp_color(dot_col, Color32::WHITE, 0.55),
+                    (pip_r * 0.38).max(0.9),
+                    theme::lerp_color(dot_col, Color32::WHITE, 0.4),
                 );
             }
         }
@@ -763,8 +741,8 @@ fn draw_gate_socket_pip(
                 Vec2::X
             };
             let perp = Vec2::new(-tan.y, tan.x);
-            let outer_r = pip_r + 1.55;
-            let inner_r = pip_r + 0.35;
+            let outer_r = pip_r + 1.5;
+            let inner_r = pip_r + 0.3;
 
             let diamond_pts =
                 |r: f32| vec![pos + tan * r, pos + perp * r, pos - tan * r, pos - perp * r];
@@ -772,13 +750,13 @@ fn draw_gate_socket_pip(
             let fill_col = if is_active_sector_end && is_highlighted {
                 theme::SELECTION
             } else if is_highlighted {
-                theme::lerp_color(theme::GATE_GREEN, Color32::WHITE, 0.28)
+                theme::lerp_color(theme::GATE_GREEN, Color32::WHITE, 0.18)
             } else {
-                theme::with_alpha(theme::GATE_GREEN, scale_alpha(232, dim))
+                theme::with_alpha(theme::GATE_GREEN, scale_alpha(225, dim))
             };
 
             if is_highlighted {
-                painter.circle_filled(pos, pip_r + 3.0, theme::with_alpha(fill_col, 58));
+                painter.circle_filled(pos, pip_r + 2.1, theme::with_alpha(fill_col, 26));
             }
             painter.add(egui::Shape::convex_polygon(
                 diamond_pts(outer_r),
@@ -792,11 +770,11 @@ fn draw_gate_socket_pip(
             ));
             if is_highlighted {
                 let core_col = if is_active_sector_end {
-                    theme::lerp_color(theme::SELECTION, Color32::WHITE, 0.5)
+                    theme::lerp_color(theme::SELECTION, Color32::WHITE, 0.35)
                 } else {
-                    theme::lerp_color(theme::GATE_GREEN, Color32::WHITE, 0.65)
+                    theme::lerp_color(theme::GATE_GREEN, Color32::WHITE, 0.48)
                 };
-                painter.circle_filled(pos, (pip_r * 0.4).max(1.0), core_col);
+                painter.circle_filled(pos, (pip_r * 0.36).max(0.9), core_col);
             }
         }
     }
