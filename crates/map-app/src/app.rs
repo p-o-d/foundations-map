@@ -1,14 +1,18 @@
+use std::path::PathBuf;
 use std::sync::mpsc;
 
-use egui::{Margin, Stroke};
+use egui::{CornerRadius, Margin, Stroke, Vec2};
 use map_domain::filter::MapFilterMode;
 use map_domain::ids::SectorId;
 use map_domain::universe::Universe;
 use map_domain::view::ViewMode;
 use map_domain::world::{SnapshotMeta, World};
+use map_io::game_path::{self, ResolvedPath};
 
 use crate::SnapshotMessage;
+use crate::folder_picker::{self, FolderTarget};
 use crate::renderer::camera::OrbitCamera;
+use crate::settings::AppSettings;
 use crate::theme;
 use crate::ui::{
     map_view::MapView,
@@ -27,19 +31,33 @@ pub struct App {
     pub snapshot_loading: bool,
     pub snapshot_tx: mpsc::Sender<SnapshotMessage>,
     pub snapshot_rx: mpsc::Receiver<SnapshotMessage>,
-    pub settings: crate::settings::AppSettings,
+    pub settings: AppSettings,
+    last_saved_settings: AppSettings,
+    active_game_dir: Option<ResolvedPath>,
+    active_save_dir: Option<ResolvedPath>,
+    game_load_error: Option<String>,
+    setup_game_input: String,
+    setup_save_input: String,
+    save_banner_dismissed: bool,
+    folder_picker_rx: Option<(FolderTarget, mpsc::Receiver<Option<PathBuf>>)>,
     top_bar: TopBar,
     map_view: MapView,
     sector_panel: SectorPanel,
     sector_view: SectorView3D,
-    /// Keeps the save-dir watcher alive; dropping it would stop the watcher.
-    _save_watcher: Option<map_io::save_watcher::RecommendedWatcher>,
+    /// Keeps the save-dir watcher alive; dropping it stops monitoring.
+    save_watcher: Option<map_io::save_watcher::RecommendedWatcher>,
 }
 
 impl App {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         universe: Universe,
+        settings: AppSettings,
+        active_game_dir: Option<ResolvedPath>,
+        active_save_dir: Option<ResolvedPath>,
+        game_load_error: Option<String>,
+        initial_loading: bool,
         snapshot_tx: mpsc::Sender<SnapshotMessage>,
         snapshot_rx: mpsc::Receiver<SnapshotMessage>,
         save_watcher: Option<map_io::save_watcher::RecommendedWatcher>,
@@ -51,35 +69,218 @@ impl App {
             rs.renderer.write().callback_resources.insert(scene);
         }
 
-        let settings = crate::settings::load(cc.storage);
-        eprintln!("[map] Loaded settings: locale={}", settings.locale);
+        let setup_game_input = active_game_dir
+            .as_ref()
+            .map(|r| r.path.to_string_lossy().into_owned())
+            .or_else(|| {
+                settings
+                    .game_dir
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
+        let setup_save_input = active_save_dir
+            .as_ref()
+            .map(|r| r.path.to_string_lossy().into_owned())
+            .or_else(|| {
+                settings
+                    .save_dir
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
 
-        let mut app = Self {
+        let last_saved_settings = settings.clone();
+        let mut top_bar = TopBar::default();
+        top_bar.sync_path_drafts(
+            active_game_dir
+                .as_ref()
+                .map(|r| r.path.as_path())
+                .or(settings.game_dir.as_deref()),
+            active_save_dir
+                .as_ref()
+                .map(|r| r.path.as_path())
+                .or(settings.save_dir.as_deref()),
+        );
+
+        Self {
             universe,
             view_mode: ViewMode::initial(),
             filter_mode: MapFilterMode::Normal,
             camera: OrbitCamera::default(),
             snapshot: None,
             snapshot_error: None,
-            snapshot_loading: true,
+            snapshot_loading: initial_loading,
             snapshot_tx,
             snapshot_rx,
             settings,
-            top_bar: TopBar::default(),
+            last_saved_settings,
+            active_game_dir,
+            active_save_dir,
+            game_load_error,
+            setup_game_input,
+            setup_save_input,
+            save_banner_dismissed: false,
+            folder_picker_rx: None,
+            top_bar,
             map_view: MapView::default(),
             sector_panel: SectorPanel::default(),
             #[allow(clippy::default_constructed_unit_structs)]
             sector_view: SectorView3D::default(),
-            _save_watcher: save_watcher,
-        };
-
-        if app.settings.locale != 44
-            && let Some(game_dir) = map_io::game_path::detect()
-        {
-            app.reload_galaxy(app.settings.locale, &game_dir);
+            save_watcher,
         }
+    }
 
-        app
+    fn sync_all_path_drafts(&mut self) {
+        let g = self
+            .active_game_dir
+            .as_ref()
+            .map(|r| r.path.as_path())
+            .or(self.settings.game_dir.as_deref());
+        let s = self
+            .active_save_dir
+            .as_ref()
+            .map(|r| r.path.as_path())
+            .or(self.settings.save_dir.as_deref());
+        self.setup_game_input = g
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.setup_save_input = s
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.top_bar.sync_path_drafts(g, s);
+    }
+
+    fn persist_settings_if_changed(&mut self) {
+        if self.settings != self.last_saved_settings {
+            if let Err(e) = crate::settings::save_to_disk(&self.settings) {
+                eprintln!("[map] Failed to persist settings: {e}");
+            } else {
+                self.last_saved_settings = self.settings.clone();
+            }
+        }
+    }
+
+    fn restart_save_watcher(&mut self) {
+        self.save_watcher = None;
+        if self.universe.sectors.is_empty() {
+            return;
+        }
+        let Some(ref save_res) = self.active_save_dir else {
+            return;
+        };
+        self.save_watcher = crate::start_save_watcher(
+            &save_res.path,
+            self.snapshot_tx.clone(),
+            self.universe.sector_macros.clone(),
+            self.universe.zone_positions.clone(),
+            self.universe.faction_strings.clone(),
+            (self.universe.faction_strings.len() as u32) + 1,
+        );
+    }
+
+    fn open_folder_picker(&mut self, target: FolderTarget) {
+        if self.folder_picker_rx.is_some() {
+            return;
+        }
+        let (title, initial) = match target {
+            FolderTarget::GameDir => (
+                "Select X4 Foundations Installation Folder",
+                self.active_game_dir
+                    .as_ref()
+                    .map(|r| r.path.clone())
+                    .or_else(|| {
+                        let p = PathBuf::from(self.setup_game_input.trim());
+                        p.is_dir().then_some(p)
+                    }),
+            ),
+            FolderTarget::SaveDir => (
+                "Select X4 Foundations Save Folder",
+                self.active_save_dir
+                    .as_ref()
+                    .map(|r| r.path.clone())
+                    .or_else(|| {
+                        let p = PathBuf::from(self.setup_save_input.trim());
+                        p.is_dir().then_some(p)
+                    })
+                    .or_else(dirs::document_dir),
+            ),
+        };
+        let rx = folder_picker::spawn_pick_folder(title, initial);
+        self.folder_picker_rx = Some((target, rx));
+    }
+
+    fn apply_game_dir(&mut self, manual_dir: Option<PathBuf>) {
+        self.settings.game_dir = manual_dir.clone();
+        self.active_game_dir = game_path::detect_game_dir(self.settings.game_dir.as_deref());
+        match self.active_game_dir.clone() {
+            Some(resolved) => {
+                let (universe, err) =
+                    crate::load_universe_from_dir(&resolved.path, self.settings.locale);
+                self.universe = universe;
+                self.game_load_error = err;
+                self.view_mode = ViewMode::initial();
+                self.snapshot = None;
+                self.snapshot_error = None;
+                self.map_view.request_fit();
+                // Re-resolve save dir too in case auto-detection can now find saves
+                self.active_save_dir =
+                    game_path::detect_save_dir(self.settings.save_dir.as_deref());
+                self.restart_save_watcher();
+                if !self.universe.sectors.is_empty() && self.active_save_dir.is_some() {
+                    self.snapshot_loading = true;
+                    crate::spawn_save_parse(
+                        self.snapshot_tx.clone(),
+                        self.active_save_dir.as_ref().map(|r| r.path.clone()),
+                        self.universe.sector_macros.clone(),
+                        self.universe.zone_positions.clone(),
+                        self.universe.faction_strings.clone(),
+                        (self.universe.faction_strings.len() as u32) + 1,
+                    );
+                } else {
+                    self.snapshot_loading = false;
+                }
+            }
+            None => {
+                self.universe = Universe::default();
+                self.snapshot = None;
+                self.snapshot_loading = false;
+                self.save_watcher = None;
+                self.game_load_error = manual_dir.map(|p| {
+                    format!(
+                        "Selected directory does not contain 01.cat and 01.dat: {}",
+                        p.display()
+                    )
+                });
+            }
+        }
+        self.sync_all_path_drafts();
+        self.persist_settings_if_changed();
+    }
+
+    fn apply_save_dir(&mut self, manual_dir: Option<PathBuf>) {
+        let normalized = manual_dir.and_then(|p| game_path::resolve_save_dir(&p).or(Some(p)));
+        self.settings.save_dir = normalized;
+        self.active_save_dir = game_path::detect_save_dir(self.settings.save_dir.as_deref());
+        self.save_banner_dismissed = false;
+        self.snapshot = None;
+        self.snapshot_error = None;
+        self.restart_save_watcher();
+        if !self.universe.sectors.is_empty() && self.active_save_dir.is_some() {
+            self.snapshot_loading = true;
+            crate::spawn_save_parse(
+                self.snapshot_tx.clone(),
+                self.active_save_dir.as_ref().map(|r| r.path.clone()),
+                self.universe.sector_macros.clone(),
+                self.universe.zone_positions.clone(),
+                self.universe.faction_strings.clone(),
+                (self.universe.faction_strings.len() as u32) + 1,
+            );
+        } else {
+            self.snapshot_loading = false;
+        }
+        self.sync_all_path_drafts();
+        self.persist_settings_if_changed();
     }
 
     pub fn reload_galaxy(&mut self, locale: u32, game_dir: &std::path::Path) {
@@ -88,17 +289,25 @@ impl App {
             Ok(universe) => {
                 self.universe = universe;
                 self.settings.locale = locale;
+                self.game_load_error = None;
                 self.snapshot = None;
                 self.snapshot_error = None;
-                self.snapshot_loading = true;
                 self.map_view.request_fit();
-                crate::spawn_save_parse(
-                    self.snapshot_tx.clone(),
-                    self.universe.sector_macros.clone(),
-                    self.universe.zone_positions.clone(),
-                    self.universe.faction_strings.clone(),
-                    (self.universe.faction_strings.len() as u32) + 1,
-                );
+                self.restart_save_watcher();
+                if self.active_save_dir.is_some() {
+                    self.snapshot_loading = true;
+                    crate::spawn_save_parse(
+                        self.snapshot_tx.clone(),
+                        self.active_save_dir.as_ref().map(|r| r.path.clone()),
+                        self.universe.sector_macros.clone(),
+                        self.universe.zone_positions.clone(),
+                        self.universe.faction_strings.clone(),
+                        (self.universe.faction_strings.len() as u32) + 1,
+                    );
+                } else {
+                    self.snapshot_loading = false;
+                }
+                self.persist_settings_if_changed();
             }
             Err(e) => {
                 eprintln!("[map] Locale switch failed (parse error): {:?}", e);
@@ -108,18 +317,270 @@ impl App {
     }
 
     fn trigger_refresh(&mut self) {
-        if self.snapshot_loading {
+        if self.snapshot_loading || self.universe.sectors.is_empty() {
             return;
         }
+        // Re-check auto-detection if no save dir was previously found
+        if self.active_save_dir.is_none() {
+            self.active_save_dir = game_path::detect_save_dir(self.settings.save_dir.as_deref());
+            self.restart_save_watcher();
+            self.sync_all_path_drafts();
+        }
+        let Some(ref save_res) = self.active_save_dir else {
+            return;
+        };
         self.snapshot_loading = true;
         self.snapshot_error = None;
         crate::spawn_save_parse(
             self.snapshot_tx.clone(),
+            Some(save_res.path.clone()),
             self.universe.sector_macros.clone(),
             self.universe.zone_positions.clone(),
             self.universe.faction_strings.clone(),
             (self.universe.faction_strings.len() as u32) + 1,
         );
+    }
+
+    /// Guided onboarding / recovery card shown in the central viewport when no
+    /// valid X4 Foundations installation directory has been found yet.
+    fn show_missing_game_setup(&mut self, ui: &mut egui::Ui) {
+        let picker_busy = self.folder_picker_rx.is_some();
+        let avail = ui.available_size();
+        let card_w = 540.0_f32.min((avail.x - 40.0).max(320.0));
+
+        ui.vertical_centered(|ui| {
+            let top_pad = ((avail.y - 380.0) * 0.42).clamp(24.0, 140.0);
+            ui.add_space(top_pad);
+
+            ui.allocate_ui_with_layout(
+                Vec2::new(card_w, 0.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    egui::Frame::new()
+                        .fill(theme::BG_PANEL)
+                        .stroke(Stroke::new(1.0, theme::BORDER))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::same(22))
+                        .show(ui, |ui| {
+                            ui.set_width(card_w - 44.0);
+
+                            // Header with unified Dual-Facet Hex emblem
+                            ui.horizontal(|ui| {
+                                crate::ui::top_bar::draw_brand_emblem(ui);
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new("Locate X4: Foundations")
+                                        .size(16.5)
+                                        .strong()
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                            });
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "Could not automatically locate your X4 Foundations installation across Steam libraries, GOG, or standard game folders. Select the folder containing 01.cat and 01.dat to load the galaxy.",
+                                )
+                                .size(12.0)
+                                .color(theme::TEXT_SECONDARY),
+                            );
+
+                            if let Some(ref err) = self.game_load_error {
+                                ui.add_space(10.0);
+                                egui::Frame::new()
+                                    .fill(theme::with_alpha(theme::DANGER_RED, 22))
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        theme::with_alpha(theme::DANGER_RED, 110),
+                                    ))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(err)
+                                                .size(11.5)
+                                                .color(theme::DANGER_RED),
+                                        );
+                                    });
+                            }
+
+                            ui.add_space(14.0);
+                            theme::section_label(ui, "X4 GAME DIRECTORY (REQUIRED)");
+                            ui.add_space(4.0);
+
+                            let game_trimmed = self.setup_game_input.trim();
+                            let game_nonempty = !game_trimmed.is_empty();
+                            let game_path_buf = PathBuf::from(game_trimmed);
+                            let game_valid =
+                                game_nonempty && game_path::is_valid_game_dir(&game_path_buf);
+
+                            ui.horizontal(|ui| {
+                                let edit_w = (ui.available_width() - 84.0).max(160.0);
+                                ui.add_sized(
+                                    [edit_w, 28.0],
+                                    egui::TextEdit::singleline(&mut self.setup_game_input)
+                                        .hint_text("e.g. /path/to/Steam/steamapps/common/X4 Foundations")
+                                        .font(egui::TextStyle::Monospace),
+                                );
+                                if ui
+                                    .add_enabled(
+                                        !picker_busy,
+                                        egui::Button::new(
+                                            egui::RichText::new("Browse…").size(12.0),
+                                        )
+                                        .min_size(Vec2::new(76.0, 28.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.open_folder_picker(FolderTarget::GameDir);
+                                }
+                            });
+                            ui.add_space(3.0);
+                            if game_valid {
+                                ui.label(
+                                    egui::RichText::new("● Valid X4 installation (01.cat & 01.dat found)")
+                                        .size(11.0)
+                                        .color(theme::SUCCESS_GREEN),
+                                );
+                            } else if game_nonempty {
+                                ui.label(
+                                    egui::RichText::new("Folder must contain 01.cat and 01.dat")
+                                        .size(11.0)
+                                        .color(theme::WARN_AMBER),
+                                );
+                            }
+
+                            ui.add_space(12.0);
+                            theme::section_label(ui, "X4 SAVE DIRECTORY (OPTIONAL)");
+                            ui.add_space(4.0);
+
+                            let save_trimmed = self.setup_save_input.trim();
+                            let save_nonempty = !save_trimmed.is_empty();
+                            let save_path_buf = PathBuf::from(save_trimmed);
+                            let save_resolved = save_nonempty
+                                .then(|| game_path::resolve_save_dir(&save_path_buf))
+                                .flatten();
+                            let save_found_file = save_resolved
+                                .as_deref()
+                                .and_then(game_path::find_latest_save_in_dir);
+
+                            ui.horizontal(|ui| {
+                                let edit_w = (ui.available_width() - 84.0).max(160.0);
+                                ui.add_sized(
+                                    [edit_w, 28.0],
+                                    egui::TextEdit::singleline(&mut self.setup_save_input)
+                                        .hint_text("Auto-detected if left empty (Egosoft/X4/<id>/save)")
+                                        .font(egui::TextStyle::Monospace),
+                                );
+                                if ui
+                                    .add_enabled(
+                                        !picker_busy,
+                                        egui::Button::new(
+                                            egui::RichText::new("Browse…").size(12.0),
+                                        )
+                                        .min_size(Vec2::new(76.0, 28.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.open_folder_picker(FolderTarget::SaveDir);
+                                }
+                            });
+                            ui.add_space(3.0);
+                            if let Some(file) = save_found_file {
+                                let fname = file
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("save");
+                                ui.label(
+                                    egui::RichText::new(format!("● Found savegame: {fname}"))
+                                        .size(11.0)
+                                        .color(theme::SUCCESS_GREEN),
+                                );
+                            } else if save_nonempty && save_resolved.is_none() {
+                                ui.label(
+                                    egui::RichText::new("Folder does not exist")
+                                        .size(11.0)
+                                        .color(theme::WARN_AMBER),
+                                );
+                            } else {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Optional — static 2D/3D galaxy works without a savegame.",
+                                    )
+                                    .size(11.0)
+                                    .color(theme::TEXT_MUTED),
+                                );
+                            }
+
+                            ui.add_space(16.0);
+                            ui.separator();
+                            ui.add_space(10.0);
+
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Retry Auto-Detect").size(12.0),
+                                        )
+                                        .min_size(Vec2::new(0.0, 30.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.apply_game_dir(None);
+                                }
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let load_btn = ui.add_enabled(
+                                            game_valid,
+                                            egui::Button::new(
+                                                egui::RichText::new("Load Universe")
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(if game_valid {
+                                                        theme::BG_VOID
+                                                    } else {
+                                                        theme::TEXT_MUTED
+                                                    }),
+                                            )
+                                            .fill(if game_valid {
+                                                theme::ACCENT
+                                            } else {
+                                                theme::BG_WIDGET
+                                            })
+                                            .corner_radius(CornerRadius::same(6))
+                                            .min_size(Vec2::new(124.0, 30.0)),
+                                        );
+                                        if load_btn.clicked() {
+                                            let chosen_save = (!self.setup_save_input.trim().is_empty())
+                                                .then(|| PathBuf::from(self.setup_save_input.trim()));
+                                            if chosen_save.is_some() {
+                                                self.settings.save_dir = chosen_save.and_then(|p| {
+                                                    game_path::resolve_save_dir(&p).or(Some(p))
+                                                });
+                                            }
+                                            self.apply_game_dir(Some(game_path_buf));
+                                        }
+                                    },
+                                );
+                            });
+
+                            if let Some(cfg) = crate::settings::settings_file_path() {
+                                ui.add_space(8.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Settings saved to {}",
+                                        cfg.display()
+                                    ))
+                                    .size(10.5)
+                                    .monospace()
+                                    .color(theme::TEXT_FAINT),
+                                );
+                            }
+                        });
+                },
+            );
+        });
     }
 
     /// Resolve the player's current sector from `SnapshotMeta.player_location_name`.
@@ -186,8 +647,8 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        crate::settings::save(storage, &self.settings);
+    fn save(&mut self, _storage: &mut dyn eframe::Storage) {
+        self.persist_settings_if_changed();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -195,6 +656,39 @@ impl eframe::App for App {
         puffin::GlobalProfiler::lock().new_frame();
         #[cfg(feature = "profiling")]
         puffin::profile_scope!("App::ui");
+
+        // Poll native OS folder picker result without blocking the UI thread.
+        if let Some((target, rx)) = &self.folder_picker_rx {
+            match rx.try_recv() {
+                Ok(picked) => {
+                    let target = *target;
+                    self.folder_picker_rx = None;
+                    if let Some(path) = picked {
+                        if self.universe.sectors.is_empty() && !self.top_bar.settings_open {
+                            // Guided setup screen: populate the field so user sees live validation
+                            let s = path.to_string_lossy().into_owned();
+                            match target {
+                                FolderTarget::GameDir => self.setup_game_input = s,
+                                FolderTarget::SaveDir => self.setup_save_input = s,
+                            }
+                        } else {
+                            match target {
+                                FolderTarget::GameDir => self.apply_game_dir(Some(path)),
+                                FolderTarget::SaveDir => self.apply_save_dir(Some(path)),
+                            }
+                        }
+                    }
+                    ui.ctx().request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.folder_picker_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(120));
+                }
+            }
+        }
 
         // Drain any pending save-parse results.
         while let Ok(msg) = self.snapshot_rx.try_recv() {
@@ -240,6 +734,7 @@ impl eframe::App for App {
 
         // ── 1. Top Command Bar (44px, crisp bottom hairline) ──────────────
         let mut top_resp = crate::ui::top_bar::TopBarResponse::default();
+        let picker_busy = self.folder_picker_rx.is_some();
         egui::Panel::top("top_bar")
             .exact_size(44.0)
             .frame(
@@ -264,9 +759,30 @@ impl eframe::App for App {
                     self.filter_mode,
                     filter_match_count,
                     &mut self.settings,
+                    self.active_game_dir.as_ref(),
+                    self.active_save_dir.as_ref(),
+                    picker_busy,
                 );
             });
 
+        if top_resp.browse_game_dir_clicked {
+            self.open_folder_picker(FolderTarget::GameDir);
+        }
+        if top_resp.browse_save_dir_clicked {
+            self.open_folder_picker(FolderTarget::SaveDir);
+        }
+        if let Some(dir) = top_resp.apply_game_dir {
+            self.apply_game_dir(Some(dir));
+        }
+        if let Some(dir) = top_resp.apply_save_dir {
+            self.apply_save_dir(Some(dir));
+        }
+        if top_resp.reset_game_dir_clicked {
+            self.apply_game_dir(None);
+        }
+        if top_resp.reset_save_dir_clicked {
+            self.apply_save_dir(None);
+        }
         if top_resp.switch_to_2d_clicked && in_3d {
             self.view_mode = self.view_mode.clone().close_sector_3d();
         }
@@ -283,7 +799,7 @@ impl eframe::App for App {
             self.trigger_refresh();
         }
         if let Some(new_locale) = top_resp.locale_changed_to
-            && let Some(game_dir) = map_io::game_path::detect()
+            && let Some(game_dir) = self.active_game_dir.as_ref().map(|r| r.path.clone())
         {
             self.reload_galaxy(new_locale, &game_dir);
         }
@@ -520,11 +1036,17 @@ impl eframe::App for App {
             }
         }
 
-        // ── 4. Central Viewport (2D Universe Map OR 3D Sector Holotable) ──
+        // ── 4. Central Viewport (Guided Setup OR 2D Map / 3D Sector Holotable) ──
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::BG_VOID))
             .show(ui, |ui| {
+                if self.universe.sectors.is_empty() {
+                    self.show_missing_game_setup(ui);
+                    return;
+                }
+
                 let selected = self.view_mode.selected_sector();
+                let viewport_rect = ui.available_rect_before_wrap();
 
                 match self.view_mode.clone() {
                     ViewMode::SectorView { sector, .. } => {
@@ -603,9 +1125,102 @@ impl eframe::App for App {
                         } else if mvr.clicked_empty && !top_resp.dismissed_popover {
                             self.view_mode = self.view_mode.clone().deselect_sector();
                         }
+
+                        // Non-blocking notice when static galaxy is loaded but no savegame was found.
+                        if self.snapshot.is_none()
+                            && !self.snapshot_loading
+                            && self.snapshot_error.is_none()
+                            && !self.save_banner_dismissed
+                        {
+                            let mut pick_save = false;
+                            let mut dismiss = false;
+                            egui::Area::new(egui::Id::unique("missing-save-banner"))
+                                .order(egui::Order::Middle)
+                                .anchor(
+                                    egui::Align2::CENTER_TOP,
+                                    Vec2::new(
+                                        viewport_rect.center().x
+                                            - ui.ctx().content_rect().center().x,
+                                        viewport_rect.top() + 10.0,
+                                    ),
+                                )
+                                .show(ui.ctx(), |ui| {
+                                    theme::hud_frame()
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            theme::with_alpha(theme::WARN_AMBER, 110),
+                                        ))
+                                        .inner_margin(Margin::symmetric(12, 6))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                ui.label(
+                                                    egui::RichText::new("●")
+                                                        .size(9.0)
+                                                        .color(theme::WARN_AMBER),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(
+                                                        "No X4 savegame found — showing static universe",
+                                                    )
+                                                    .size(11.5)
+                                                    .color(theme::TEXT_SECONDARY),
+                                                );
+                                                if ui
+                                                    .add_enabled(
+                                                        self.folder_picker_rx.is_none(),
+                                                        egui::Button::new(
+                                                            egui::RichText::new(
+                                                                "Select Save Folder…",
+                                                            )
+                                                            .size(11.5)
+                                                            .strong()
+                                                            .color(theme::ACCENT),
+                                                        )
+                                                        .fill(theme::ACCENT_SOFT)
+                                                        .stroke(Stroke::new(
+                                                            1.0,
+                                                            theme::with_alpha(theme::ACCENT, 130),
+                                                        ))
+                                                        .corner_radius(CornerRadius::same(5))
+                                                        .min_size(Vec2::new(0.0, 22.0)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    pick_save = true;
+                                                }
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            egui::RichText::new("×")
+                                                                .size(13.0)
+                                                                .color(theme::TEXT_MUTED),
+                                                        )
+                                                        .fill(egui::Color32::TRANSPARENT)
+                                                        .stroke(Stroke::NONE)
+                                                        .min_size(Vec2::new(20.0, 20.0)),
+                                                    )
+                                                    .on_hover_text("Dismiss notice")
+                                                    .clicked()
+                                                {
+                                                    dismiss = true;
+                                                }
+                                            });
+                                        });
+                                });
+                            if pick_save {
+                                self.open_folder_picker(FolderTarget::SaveDir);
+                            }
+                            if dismiss {
+                                self.save_banner_dismissed = true;
+                            }
+                        }
                     }
                 }
             });
+
+        // Persist any setting change immediately to the native settings.json file.
+        self.persist_settings_if_changed();
     }
 }
 

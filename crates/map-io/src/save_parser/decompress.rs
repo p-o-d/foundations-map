@@ -34,11 +34,28 @@ pub fn spawn_decompressor(path: &Path) -> std::io::Result<Decompressor> {
     Ok(Decompressor { rx, handle })
 }
 
-fn pump(file: File, tx: SyncSender<Vec<u8>>) -> std::io::Result<()> {
-    let mut gz = GzDecoder::new(file);
+fn pump(mut file: File, tx: SyncSender<Vec<u8>>) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+
+    // Detect gzip magic bytes (0x1f, 0x8b) so both compressed `.xml.gz` and
+    // uncompressed `.xml` X4 savegames stream seamlessly.
+    let mut magic = [0u8; 2];
+    let is_gzip = match file.read(&mut magic) {
+        Ok(2) => magic == [0x1f, 0x8b],
+        Ok(_) => false,
+        Err(e) => return Err(e),
+    };
+    file.seek(SeekFrom::Start(0))?;
+
+    let mut reader: Box<dyn Read> = if is_gzip {
+        Box::new(GzDecoder::new(file))
+    } else {
+        Box::new(file)
+    };
+
     loop {
         let mut buf = vec![0u8; CHUNK_SIZE];
-        let n = gz.read(&mut buf)?;
+        let n = reader.read(&mut buf)?;
         if n == 0 {
             return Ok(());
         }
@@ -98,5 +115,19 @@ mod tests {
         }
         d.handle.join().unwrap().unwrap();
         assert_eq!(got, b"hello");
+    }
+
+    #[test]
+    fn producer_streams_uncompressed_xml_plain() {
+        let payload = b"<?xml version=\"1.0\"?><savegame/>";
+        let f = write_temp_gz(payload);
+
+        let d = spawn_decompressor(f.path()).expect("spawn");
+        let mut got = Vec::new();
+        while let Ok(chunk) = d.rx.recv() {
+            got.extend(chunk);
+        }
+        d.handle.join().unwrap().unwrap();
+        assert_eq!(got, payload);
     }
 }

@@ -1,16 +1,19 @@
 mod app;
 pub mod colors;
+mod folder_picker;
 mod renderer;
 mod settings;
 mod theme;
 pub mod ui;
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use map_domain::ids::{FactionId, SectorId};
 use map_domain::universe::Universe;
 use map_domain::world::{SnapshotMeta, World};
+use map_io::game_path::{self, ResolvedPath};
 use map_io::save_parser::FactionOverrides;
 
 /// Message produced by the background save-parser thread.
@@ -42,62 +45,89 @@ fn main() -> eframe::Result<()> {
         server
     };
 
-    // Attempt to load universe from game files
-    let universe = load_universe(44);
+    // 1. Load native cross-platform settings file BEFORE loading the universe so
+    //    saved locale & manual directory overrides take effect on the very first load.
+    let (mut settings, settings_existed) = settings::load_from_disk();
+    if let Some(p) = settings::settings_file_path() {
+        eprintln!(
+            "[map] Settings file: {:?} ({})",
+            p,
+            if settings_existed {
+                "loaded"
+            } else {
+                "first run"
+            }
+        );
+    }
 
-    // Spawn the initial save-parse on a background thread so the UI starts
-    // without blocking on ~300 MB of XML decompression.
+    // 2. Resolve X4 Foundations installation directory (manual → env → Steam/GOG/Heroic).
+    let active_game_dir = game_path::detect_game_dir(settings.game_dir.as_deref());
+
+    // On first run, match the player's Steam language for X4 automatically.
+    if !settings_existed {
+        if let Some(ref game) = active_game_dir {
+            let detected_locale = game_path::detect_locale(&game.path);
+            if detected_locale != settings.locale {
+                eprintln!("[map] Auto-detected Steam locale: {}", detected_locale);
+                settings.locale = detected_locale;
+            }
+        }
+        if let Err(e) = settings::save_to_disk(&settings) {
+            eprintln!("[map] Could not write initial settings file: {e}");
+        }
+    }
+
+    // 3. Load static universe if a valid game directory is available.
+    let (universe, game_load_error) = match &active_game_dir {
+        Some(resolved) => load_universe_from_dir(&resolved.path, settings.locale),
+        None => {
+            if let Some(ref configured) = settings.game_dir {
+                eprintln!(
+                    "[map] Configured game directory is invalid or missing: {:?}",
+                    configured
+                );
+                (
+                    Universe::default(),
+                    Some(format!(
+                        "Configured game directory is missing 01.cat / 01.dat: {}",
+                        configured.display()
+                    )),
+                )
+            } else {
+                eprintln!("[map] Game path not found — opening guided directory setup.");
+                (Universe::default(), None)
+            }
+        }
+    };
+
+    // 4. Resolve X4 save directory (manual → env → Linux native / Proton / Windows Documents).
+    let active_save_dir = game_path::detect_save_dir(settings.save_dir.as_deref());
+
+    // 5. Spawn initial background save parse + file watcher when universe & save dir exist.
     let (snapshot_tx, snapshot_rx) = mpsc::channel::<SnapshotMessage>();
-    let sector_macros = universe.sector_macros.clone();
-    let zone_positions = universe.zone_positions.clone();
-    let faction_strings = universe.faction_strings.clone();
-    let next_faction_id: u32 = (universe.faction_strings.len() as u32) + 1;
-    let initial_tx = snapshot_tx.clone();
-    let fs_init = faction_strings.clone();
-    let nx_init = next_faction_id;
-    let zone_positions_init = zone_positions.clone();
-    std::thread::spawn(move || {
-        let mut fs = fs_init;
-        let mut nx = nx_init;
-        let msg = parse_latest_save(&sector_macros, &zone_positions_init, &mut fs, &mut nx)
-            .unwrap_or(SnapshotMessage::None);
-        let _ = initial_tx.send(msg);
-    });
-
-    // Start a watcher on the save directory; whenever a .xml.gz settles,
-    // kick off a fresh save parse via the existing snapshot channel.
-    let watcher = if let Some((_, dir)) = find_latest_save() {
-        let (wtx, wrx) = std::sync::mpsc::channel();
-        match map_io::save_watcher::watch_save_dir(&dir, wtx) {
-            Ok(w) => {
-                eprintln!("[map] Watching save dir: {:?}", dir);
-                let parse_tx = snapshot_tx.clone();
-                let sector_macros = universe.sector_macros.clone();
-                let zone_positions_w = zone_positions.clone();
-                let faction_strings_w = faction_strings.clone();
-                let next_faction_id_w = next_faction_id;
-                std::thread::spawn(move || {
-                    for event in wrx {
-                        match event {
-                            map_io::save_watcher::WatcherEvent::SaveChanged(path) => {
-                                eprintln!("[map] Save changed: {:?}", path);
-                                spawn_save_parse(
-                                    parse_tx.clone(),
-                                    sector_macros.clone(),
-                                    zone_positions_w.clone(),
-                                    faction_strings_w.clone(),
-                                    next_faction_id_w,
-                                );
-                            }
-                        }
-                    }
-                });
-                Some(w)
-            }
-            Err(e) => {
-                eprintln!("[map] save watcher failed: {:?}", e);
-                None
-            }
+    let mut initial_loading = false;
+    let watcher = if !universe.sectors.is_empty() {
+        if let Some(ref save_res) = active_save_dir {
+            initial_loading = true;
+            spawn_save_parse(
+                snapshot_tx.clone(),
+                Some(save_res.path.clone()),
+                universe.sector_macros.clone(),
+                universe.zone_positions.clone(),
+                universe.faction_strings.clone(),
+                (universe.faction_strings.len() as u32) + 1,
+            );
+            start_save_watcher(
+                &save_res.path,
+                snapshot_tx.clone(),
+                universe.sector_macros.clone(),
+                universe.zone_positions.clone(),
+                universe.faction_strings.clone(),
+                (universe.faction_strings.len() as u32) + 1,
+            )
+        } else {
+            eprintln!("[map] No X4 save directory found — static galaxy mode.");
+            None
         }
     } else {
         None
@@ -124,6 +154,11 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(app::App::new(
                 cc,
                 universe,
+                settings,
+                active_game_dir,
+                active_save_dir,
+                game_load_error,
+                initial_loading,
                 snapshot_tx,
                 snapshot_rx,
                 watcher,
@@ -143,103 +178,78 @@ fn load_app_icon() -> Option<egui::IconData> {
     }
 }
 
-fn load_universe(locale: u32) -> map_domain::universe::Universe {
-    let game_path = map_io::game_path::detect();
-
-    let Some(game_dir) = game_path else {
-        eprintln!("[map] Game path not found — starting with empty universe.");
-        return map_domain::universe::Universe::default();
-    };
-
-    eprintln!("[map] Found game at: {:?}", game_dir);
-
-    match map_io::xml_parser::parse_galaxy_from_game(&game_dir, locale) {
+pub fn load_universe_from_dir(game_dir: &Path, locale: u32) -> (Universe, Option<String>) {
+    eprintln!(
+        "[map] Loading game from: {:?} (locale={})",
+        game_dir, locale
+    );
+    match map_io::xml_parser::parse_galaxy_from_game(game_dir, locale) {
         Ok(universe) => {
             eprintln!("[map] Loaded {} sectors.", universe.sectors.len());
-            universe
+            (universe, None)
         }
         Err(e) => {
-            eprintln!("[map] Failed to parse galaxy.xml: {:?}", e);
-            map_domain::universe::Universe::default()
+            let msg = format!(
+                "Failed to parse galaxy data from {}: {e:?}",
+                game_dir.display()
+            );
+            eprintln!("[map] {msg}");
+            (Universe::default(), Some(msg))
         }
     }
 }
 
-/// Enumerate all save directories X4 might use on this system. Includes:
-///   - native Linux:  `~/.config/EgoSoft/X4/<id>/save/`
-///   - Steam Proton:  `~/.local/share/Steam/steamapps/compatdata/392160/pfx/drive_c/users/steamuser/Documents/Egosoft/X4/<id>/save/`
-///   - native Windows: `<Documents>/Egosoft/X4/<id>/save/`
-fn candidate_save_dirs() -> Vec<std::path::PathBuf> {
-    let mut roots: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(c) = dirs::config_dir() {
-        roots.push(c.join("EgoSoft").join("X4"));
-    }
-    if let Some(d) = dirs::document_dir() {
-        roots.push(d.join("Egosoft").join("X4"));
-    }
-    if let Some(home) = dirs::home_dir() {
-        roots.push(home.join(".local/share/Steam/steamapps/compatdata/392160/pfx/drive_c/users/steamuser/Documents/Egosoft/X4"));
-    }
-
-    let mut out: Vec<std::path::PathBuf> = Vec::new();
-    for root in roots {
-        let Ok(rd) = std::fs::read_dir(&root) else {
-            continue;
-        };
-        for e in rd.filter_map(|e| e.ok()).filter(|e| e.path().is_dir()) {
-            let save = e.path().join("save");
-            if save.is_dir() {
-                out.push(save);
-            }
+/// Start watching `save_dir` for new or modified X4 savegames. Dropping the
+/// returned watcher cleanly stops monitoring.
+pub fn start_save_watcher(
+    save_dir: &Path,
+    parse_tx: mpsc::Sender<SnapshotMessage>,
+    sector_macros: HashMap<String, SectorId>,
+    zone_positions: HashMap<String, (f32, f32, f32)>,
+    faction_strings: HashMap<String, FactionId>,
+    next_faction_id: u32,
+) -> Option<map_io::save_watcher::RecommendedWatcher> {
+    let (wtx, wrx) = mpsc::channel();
+    match map_io::save_watcher::watch_save_dir(save_dir, wtx) {
+        Ok(watcher) => {
+            eprintln!("[map] Watching save dir: {:?}", save_dir);
+            let watched_dir = save_dir.to_path_buf();
+            std::thread::spawn(move || {
+                for event in wrx {
+                    match event {
+                        map_io::save_watcher::WatcherEvent::SaveChanged(path) => {
+                            eprintln!("[map] Save changed: {:?}", path);
+                            spawn_save_parse(
+                                parse_tx.clone(),
+                                Some(watched_dir.clone()),
+                                sector_macros.clone(),
+                                zone_positions.clone(),
+                                faction_strings.clone(),
+                                next_faction_id,
+                            );
+                        }
+                    }
+                }
+            });
+            Some(watcher)
+        }
+        Err(e) => {
+            eprintln!("[map] Save watcher failed for {:?}: {:?}", save_dir, e);
+            None
         }
     }
-    out
 }
 
-/// Pick the single newest `.xml.gz` across every candidate save dir. Returns
-/// `(save_file_path, containing_dir)` so the watcher can watch the active dir.
-fn find_latest_save() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
-    let mut best: Option<(
-        std::time::SystemTime,
-        std::path::PathBuf,
-        std::path::PathBuf,
-    )> = None;
-    for dir in candidate_save_dirs() {
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for e in rd.filter_map(|e| e.ok()) {
-            let p = e.path();
-            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !name.ends_with(".xml.gz") {
-                continue;
-            }
-            let mtime = e
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .unwrap_or(std::time::UNIX_EPOCH);
-            if best.as_ref().map_or(true, |(t, _, _)| mtime > *t) {
-                best = Some((mtime, p.clone(), dir.clone()));
-            }
-        }
-    }
-    best.map(|(_, p, d)| (p, d))
-}
-
-/// Locate the latest save, parse it (resolving entities via `sector_macros`), and
-/// produce a `SnapshotMessage`. Returns `None` if no save dir/file is present —
-/// callers map that to `SnapshotMessage::None`. Parser errors are mapped to
-/// `SnapshotMessage::Error`.
+/// Locate the latest save (inside `save_dir` if provided, else auto-discovered),
+/// parse it, and produce a `SnapshotMessage`.
 pub fn parse_latest_save(
+    save_dir: Option<&Path>,
     sector_macros: &HashMap<String, SectorId>,
     zone_positions: &HashMap<String, (f32, f32, f32)>,
     faction_strings: &mut HashMap<String, FactionId>,
     next_faction_id: &mut u32,
 ) -> Option<SnapshotMessage> {
-    let (path, _dir) = find_latest_save()?;
+    let (path, _dir) = game_path::find_latest_save(save_dir)?;
     eprintln!("[map] Loading save: {:?}", path);
     match map_io::save_parser::parse_save(
         &path,
@@ -271,9 +281,7 @@ pub fn parse_latest_save(
 }
 
 /// Apply per-sector faction overrides (sector_macro → faction-name) to the
-/// universe in-place. Reuses existing FactionIds from `universe.faction_strings`
-/// to avoid ID collisions with the static load; allocates new IDs only for
-/// factions not seen during static load. Logs the number of sectors updated.
+/// universe in-place.
 pub fn apply_faction_overrides(universe: &mut Universe, overrides: &FactionOverrides) {
     let mut next_faction_id: u32 = (universe.faction_strings.len() as u32) + 1;
     let mut applied: usize = 0;
@@ -296,26 +304,19 @@ pub fn apply_faction_overrides(universe: &mut Universe, overrides: &FactionOverr
     eprintln!("[map] Applied {} sector faction overrides", applied);
 }
 
-/// Note: `faction_strings` is moved into the spawned thread; any new faction
-/// IDs minted during parse stay inside that thread's clone and are never
-/// propagated back to the watcher's snapshot. In practice X4 saves always
-/// reference the canonical factions already loaded from `libraries/factions.xml`,
-/// so this is a non-issue today. If mods introduce save-only factions, those
-/// would get re-minted on every reparse (cosmetic: same name, different ID).
-///
-/// Spawn a fresh background save-parse, sending its result down `tx`. Called
-/// from the UI when the user clicks Refresh.
+/// Spawn a fresh background save-parse, sending its result down `tx`.
 pub fn spawn_save_parse(
     tx: mpsc::Sender<SnapshotMessage>,
+    save_dir: Option<PathBuf>,
     sector_macros: HashMap<String, SectorId>,
     zone_positions: HashMap<String, (f32, f32, f32)>,
     mut faction_strings: HashMap<String, FactionId>,
     mut next_faction_id: u32,
 ) {
-    // Notify UI before parsing so it can show the loading state immediately.
     let _ = tx.send(SnapshotMessage::Loading);
     std::thread::spawn(move || {
         let msg = parse_latest_save(
+            save_dir.as_deref(),
             &sector_macros,
             &zone_positions,
             &mut faction_strings,
@@ -324,6 +325,16 @@ pub fn spawn_save_parse(
         .unwrap_or(SnapshotMessage::None);
         let _ = tx.send(msg);
     });
+}
+
+/// Convenience helper for UI display of resolved path source badges.
+pub fn path_source_label(resolved: Option<&ResolvedPath>) -> (&'static str, egui::Color32) {
+    match resolved.map(|r| r.source) {
+        Some(game_path::PathSource::Manual) => ("CUSTOM", theme::ACCENT),
+        Some(game_path::PathSource::EnvVar) => ("ENV", theme::GATE_GREEN),
+        Some(game_path::PathSource::AutoDetected) => ("AUTO", theme::SUCCESS_GREEN),
+        None => ("NOT FOUND", theme::WARN_AMBER),
+    }
 }
 
 #[cfg(test)]

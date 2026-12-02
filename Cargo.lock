@@ -1338,6 +1338,7 @@ dependencies = [
  "puffin_http",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1352,6 +1353,7 @@ dependencies = [
 name = "map-io"
 version = "0.1.0"
 dependencies = [
+ "dirs",
  "flate2",
  "glam",
  "map-domain",

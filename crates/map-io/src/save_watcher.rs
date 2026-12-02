@@ -47,10 +47,10 @@ pub fn watch_save_dir(dir: &Path, tx: Sender<WatcherEvent>) -> notify::Result<Re
                 }
                 Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if pending_until.take().is_some() {
-                        if let Some(path) = latest_xml_gz(&dir_owned) {
-                            let _ = tx.send(WatcherEvent::SaveChanged(path));
-                        }
+                    if pending_until.take().is_some()
+                        && let Some(path) = crate::game_path::find_latest_save_in_dir(&dir_owned)
+                    {
+                        let _ = tx.send(WatcherEvent::SaveChanged(path));
                     }
                 }
             }
@@ -64,28 +64,5 @@ fn relevant(e: &Event) -> bool {
     matches!(
         e.kind,
         EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
-    ) && e
-        .paths
-        .iter()
-        .any(|p| p.extension().map(|x| x == "gz").unwrap_or(false))
-}
-
-fn latest_xml_gz(dir: &Path) -> Option<PathBuf> {
-    let mut latest: Option<(std::time::SystemTime, PathBuf)> = None;
-    for e in std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()) {
-        let p = e.path();
-        let name = p.file_name()?.to_str()?.to_string();
-        if !name.ends_with(".xml.gz") {
-            continue;
-        }
-        let mtime = e
-            .metadata()
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .unwrap_or(std::time::UNIX_EPOCH);
-        if latest.as_ref().map_or(true, |(t, _)| mtime > *t) {
-            latest = Some((mtime, p));
-        }
-    }
-    latest.map(|(_, p)| p)
+    ) && e.paths.iter().any(|p| crate::game_path::is_save_file(p))
 }

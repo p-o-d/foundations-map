@@ -37,9 +37,13 @@ pub struct TopBar {
     pub focus_search_next_frame: bool,
     pub settings_open: bool,
     pub shortcuts_open: bool,
+    /// Draft text fields for manual Game & Save directory editing inside Settings.
+    pub game_dir_draft: String,
+    pub save_dir_draft: String,
     /// Tracks whether the locale ComboBox inside Settings was open on the
     /// previous frame so clicking an option never dismisses the Settings popover.
     settings_locale_combo_was_open: bool,
+    settings_was_open: bool,
 }
 
 #[derive(Default)]
@@ -51,6 +55,12 @@ pub struct TopBarResponse {
     pub locate_player_clicked: bool,
     pub switch_to_2d_clicked: bool,
     pub switch_to_3d_clicked: bool,
+    pub browse_game_dir_clicked: bool,
+    pub browse_save_dir_clicked: bool,
+    pub apply_game_dir: Option<std::path::PathBuf>,
+    pub apply_save_dir: Option<std::path::PathBuf>,
+    pub reset_game_dir_clicked: bool,
+    pub reset_save_dir_clicked: bool,
     /// True when clicking outside dismissed an open popover this frame.
     pub dismissed_popover: bool,
     /// True when the search bar or popovers consumed Escape this frame.
@@ -384,6 +394,20 @@ fn title_case_ware(ware_id: &str) -> String {
 }
 
 impl TopBar {
+    /// Synchronize the editable directory draft inputs with the active paths.
+    pub fn sync_path_drafts(
+        &mut self,
+        game_dir: Option<&std::path::Path>,
+        save_dir: Option<&std::path::Path>,
+    ) {
+        self.game_dir_draft = game_dir
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.save_dir_draft = save_dir
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
@@ -398,6 +422,9 @@ impl TopBar {
         current_filter: MapFilterMode,
         filter_match_count: Option<usize>,
         settings: &mut AppSettings,
+        active_game_dir: Option<&map_io::game_path::ResolvedPath>,
+        active_save_dir: Option<&map_io::game_path::ResolvedPath>,
+        folder_picker_busy: bool,
     ) -> TopBarResponse {
         let mut resp = TopBarResponse::default();
         let search_id = ui.make_persistent_id("global-omni-search");
@@ -891,12 +918,29 @@ impl TopBar {
                             resp.locate_player_clicked = true;
                         }
                     }
-                } else if show_full_telemetry {
-                    ui.label(
-                        egui::RichText::new("No save loaded")
-                            .size(11.5)
-                            .color(theme::TEXT_MUTED),
-                    );
+                } else if !universe.sectors.is_empty() {
+                    let lbl = if show_full_telemetry {
+                        "No save · Set folder"
+                    } else {
+                        "Set save"
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(lbl).size(11.5).color(theme::WARN_AMBER),
+                            )
+                            .fill(theme::with_alpha(theme::WARN_AMBER, 22))
+                            .stroke(Stroke::new(1.0, theme::with_alpha(theme::WARN_AMBER, 96)))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(Vec2::new(26.0, 24.0)),
+                        )
+                        .on_hover_text("No X4 savegame found — click to select your save directory")
+                        .clicked()
+                    {
+                        self.settings_open = true;
+                        self.shortcuts_open = false;
+                        self.search_open = false;
+                    }
                 }
             });
         });
@@ -1067,7 +1111,17 @@ impl TopBar {
 
         // ── Settings Popover ──────────────────────────────────────────────
         if self.settings_open {
-            let pop_w = 270.0_f32.min((screen.width() - 28.0).max(220.0));
+            if !self.settings_was_open {
+                self.sync_path_drafts(
+                    active_game_dir
+                        .map(|r| r.path.as_path())
+                        .or(settings.game_dir.as_deref()),
+                    active_save_dir
+                        .map(|r| r.path.as_path())
+                        .or(settings.save_dir.as_deref()),
+                );
+            }
+            let pop_w = 340.0_f32.min((screen.width() - 28.0).max(250.0));
             let pos = Pos2::new(
                 (settings_btn_rect.right() - pop_w).clamp(
                     screen.left() + 10.0,
@@ -1075,6 +1129,7 @@ impl TopBar {
                 ),
                 settings_btn_rect.bottom() + 8.0,
             );
+            let max_pop_h = (screen.bottom() - pos.y - 20.0).max(220.0);
             let mut locale_combo_open = false;
             let area = egui::Area::new(egui::Id::unique("settings-popover"))
                 .order(egui::Order::Foreground)
@@ -1085,7 +1140,7 @@ impl TopBar {
                         .show(ui, |ui| {
                             ui.set_width(pop_w);
                             ui.label(
-                                egui::RichText::new("Settings & Display")
+                                egui::RichText::new("Settings & Directories")
                                     .size(13.5)
                                     .strong()
                                     .color(theme::TEXT_PRIMARY),
@@ -1094,93 +1149,306 @@ impl TopBar {
                             ui.separator();
                             ui.add_space(6.0);
 
-                            theme::section_label(ui, "GAME LANGUAGE");
-                            ui.add_space(3.0);
-                            let mut chosen = settings.locale;
-                            ui.add_enabled_ui(!loading, |ui| {
-                                let combo =
-                                    egui::ComboBox::from_id_salt("settings-locale-dropdown")
-                                        .width(pop_w - 8.0)
-                                        .selected_text(map_io::game_path::locale_display_name(
-                                            settings.locale,
-                                        ))
-                                        .show_ui(ui, |ui| {
-                                            for &id in &universe.available_locales {
-                                                let label =
-                                                    map_io::game_path::locale_display_name(id);
-                                                ui.selectable_value(&mut chosen, id, label);
+                            egui::ScrollArea::vertical()
+                                .max_height(max_pop_h - 46.0)
+                                .show(ui, |ui| {
+                                    // ── DIRECTORIES ───────────────────────
+                                    theme::section_label(ui, "DIRECTORIES");
+                                    ui.add_space(4.0);
+
+                                    // 1. Game Directory
+                                    let (g_badge, g_col) =
+                                        crate::path_source_label(active_game_dir);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("X4 Game Folder")
+                                                .size(11.5)
+                                                .strong()
+                                                .color(theme::TEXT_SECONDARY),
+                                        );
+                                        theme::pill_badge(ui, g_badge, g_col);
+                                    });
+                                    ui.add_space(2.0);
+                                    let g_trimmed = self.game_dir_draft.trim();
+                                    let g_nonempty = !g_trimmed.is_empty();
+                                    let g_draft_path = std::path::PathBuf::from(g_trimmed);
+                                    let g_draft_valid = g_nonempty
+                                        && map_io::game_path::is_valid_game_dir(&g_draft_path);
+                                    let g_changed = active_game_dir
+                                        .map(|r| r.path != g_draft_path)
+                                        .unwrap_or(g_nonempty);
+                                    ui.horizontal(|ui| {
+                                        let edit_w = (pop_w - 86.0).max(120.0);
+                                        let ed = ui.add_sized(
+                                            [edit_w, 24.0],
+                                            egui::TextEdit::singleline(&mut self.game_dir_draft)
+                                                .hint_text("Path to X4 Foundations…")
+                                                .font(egui::TextStyle::Monospace),
+                                        );
+                                        if ed.lost_focus()
+                                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                            && g_draft_valid
+                                        {
+                                            resp.apply_game_dir = Some(g_draft_path.clone());
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                !folder_picker_busy,
+                                                egui::Button::new(
+                                                    egui::RichText::new("Browse…").size(11.5),
+                                                )
+                                                .min_size(Vec2::new(66.0, 24.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            resp.browse_game_dir_clicked = true;
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        if g_changed {
+                                            if ui
+                                                .add_enabled(
+                                                    g_draft_valid,
+                                                    egui::Button::new(
+                                                        egui::RichText::new("Apply").size(11.0),
+                                                    )
+                                                    .min_size(Vec2::new(48.0, 20.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                resp.apply_game_dir = Some(g_draft_path.clone());
                                             }
-                                        });
-                                locale_combo_open = combo.inner.is_some();
-                            });
-                            if chosen != settings.locale {
-                                resp.locale_changed_to = Some(chosen);
-                            }
+                                            if g_nonempty && !g_draft_valid {
+                                                ui.label(
+                                                    egui::RichText::new("Needs 01.cat & 01.dat")
+                                                        .size(10.5)
+                                                        .color(theme::WARN_AMBER),
+                                                );
+                                            }
+                                        }
+                                        if settings.game_dir.is_some()
+                                            && ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new("Reset to Auto")
+                                                            .size(10.5)
+                                                            .color(theme::TEXT_SECONDARY),
+                                                    )
+                                                    .min_size(Vec2::new(0.0, 20.0)),
+                                                )
+                                                .clicked()
+                                        {
+                                            resp.reset_game_dir_clicked = true;
+                                        }
+                                    });
 
-                            ui.add_space(10.0);
-                            theme::section_label(ui, "2D UNIVERSE MAP");
-                            ui.add_space(3.0);
-                            ui.checkbox(&mut settings.show_map_badges, "Show entity count badges");
-                            ui.checkbox(&mut settings.show_cluster_labels, "Show cluster names");
-                            ui.checkbox(
-                                &mut settings.animate_highways,
-                                "Animate one-way superhighways",
-                            );
+                                    ui.add_space(7.0);
 
-                            ui.add_space(10.0);
-                            theme::section_label(ui, "3D SECTOR HOLOTABLE");
-                            ui.add_space(3.0);
-                            ui.checkbox(
-                                &mut settings.show_3d_starfield,
-                                "Deep-space starfield & nebula",
-                            );
-                            ui.checkbox(
-                                &mut settings.show_3d_grid,
-                                "Tactical ecliptic grid & sector hex",
-                            );
-                            ui.checkbox(
-                                &mut settings.show_3d_stems,
-                                "Vertical 3D elevation drop-lines",
-                            );
-                            ui.checkbox(
-                                &mut settings.show_3d_gate_labels,
-                                "Persistent gate destination tags",
-                            );
+                                    // 2. Save Directory
+                                    let (s_badge, s_col) =
+                                        crate::path_source_label(active_save_dir);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("X4 Save Folder")
+                                                .size(11.5)
+                                                .strong()
+                                                .color(theme::TEXT_SECONDARY),
+                                        );
+                                        theme::pill_badge(ui, s_badge, s_col);
+                                    });
+                                    ui.add_space(2.0);
+                                    let s_trimmed = self.save_dir_draft.trim();
+                                    let s_nonempty = !s_trimmed.is_empty();
+                                    let s_draft_path = std::path::PathBuf::from(s_trimmed);
+                                    let s_draft_valid = s_nonempty && s_draft_path.is_dir();
+                                    let s_changed = active_save_dir
+                                        .map(|r| r.path != s_draft_path)
+                                        .unwrap_or(s_nonempty);
+                                    ui.horizontal(|ui| {
+                                        let edit_w = (pop_w - 86.0).max(120.0);
+                                        let ed = ui.add_sized(
+                                            [edit_w, 24.0],
+                                            egui::TextEdit::singleline(&mut self.save_dir_draft)
+                                                .hint_text("Path to Egosoft/X4/<id>/save…")
+                                                .font(egui::TextStyle::Monospace),
+                                        );
+                                        if ed.lost_focus()
+                                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                            && s_draft_valid
+                                        {
+                                            resp.apply_save_dir = Some(s_draft_path.clone());
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                !folder_picker_busy,
+                                                egui::Button::new(
+                                                    egui::RichText::new("Browse…").size(11.5),
+                                                )
+                                                .min_size(Vec2::new(66.0, 24.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            resp.browse_save_dir_clicked = true;
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        if s_changed {
+                                            if ui
+                                                .add_enabled(
+                                                    s_draft_valid,
+                                                    egui::Button::new(
+                                                        egui::RichText::new("Apply").size(11.0),
+                                                    )
+                                                    .min_size(Vec2::new(48.0, 20.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                resp.apply_save_dir = Some(s_draft_path.clone());
+                                            }
+                                            if s_nonempty && !s_draft_valid {
+                                                ui.label(
+                                                    egui::RichText::new("Folder does not exist")
+                                                        .size(10.5)
+                                                        .color(theme::WARN_AMBER),
+                                                );
+                                            }
+                                        }
+                                        if settings.save_dir.is_some()
+                                            && ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new("Reset to Auto")
+                                                            .size(10.5)
+                                                            .color(theme::TEXT_SECONDARY),
+                                                    )
+                                                    .min_size(Vec2::new(0.0, 20.0)),
+                                                )
+                                                .clicked()
+                                        {
+                                            resp.reset_save_dir_clicked = true;
+                                        }
+                                    });
 
-                            if let Some(meta) = snapshot
-                                && !meta.game_version.is_empty()
-                            {
-                                ui.add_space(8.0);
-                                ui.separator();
-                                ui.add_space(4.0);
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "X4 Save Version: v{}",
-                                        meta.game_version
-                                    ))
-                                    .size(11.0)
-                                    .color(theme::TEXT_MUTED),
-                                );
-                            }
+                                    ui.add_space(8.0);
+                                    ui.separator();
+                                    ui.add_space(6.0);
+
+                                    theme::section_label(ui, "GAME LANGUAGE");
+                                    ui.add_space(3.0);
+                                    let mut chosen = settings.locale;
+                                    ui.add_enabled_ui(
+                                        !loading && !universe.available_locales.is_empty(),
+                                        |ui| {
+                                            let combo = egui::ComboBox::from_id_salt(
+                                                "settings-locale-dropdown",
+                                            )
+                                            .width(pop_w - 16.0)
+                                            .selected_text(map_io::game_path::locale_display_name(
+                                                settings.locale,
+                                            ))
+                                            .show_ui(ui, |ui| {
+                                                for &id in &universe.available_locales {
+                                                    let label =
+                                                        map_io::game_path::locale_display_name(id);
+                                                    ui.selectable_value(&mut chosen, id, label);
+                                                }
+                                            });
+                                            locale_combo_open = combo.inner.is_some();
+                                        },
+                                    );
+                                    if chosen != settings.locale {
+                                        resp.locale_changed_to = Some(chosen);
+                                    }
+
+                                    ui.add_space(10.0);
+                                    theme::section_label(ui, "2D UNIVERSE MAP");
+                                    ui.add_space(3.0);
+                                    ui.checkbox(
+                                        &mut settings.show_map_badges,
+                                        "Show entity count badges",
+                                    );
+                                    ui.checkbox(
+                                        &mut settings.show_cluster_labels,
+                                        "Show cluster names",
+                                    );
+                                    ui.checkbox(
+                                        &mut settings.animate_highways,
+                                        "Animate one-way superhighways",
+                                    );
+
+                                    ui.add_space(10.0);
+                                    theme::section_label(ui, "3D SECTOR HOLOTABLE");
+                                    ui.add_space(3.0);
+                                    ui.checkbox(
+                                        &mut settings.show_3d_starfield,
+                                        "Deep-space starfield & nebula",
+                                    );
+                                    ui.checkbox(
+                                        &mut settings.show_3d_grid,
+                                        "Tactical ecliptic grid & sector hex",
+                                    );
+                                    ui.checkbox(
+                                        &mut settings.show_3d_stems,
+                                        "Vertical 3D elevation drop-lines",
+                                    );
+                                    ui.checkbox(
+                                        &mut settings.show_3d_gate_labels,
+                                        "Persistent gate destination tags",
+                                    );
+
+                                    ui.add_space(8.0);
+                                    ui.separator();
+                                    ui.add_space(4.0);
+                                    if let Some(meta) = snapshot
+                                        && !meta.game_version.is_empty()
+                                    {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "X4 Save Version: v{}",
+                                                meta.game_version
+                                            ))
+                                            .size(11.0)
+                                            .color(theme::TEXT_MUTED),
+                                        );
+                                    }
+                                    if let Some(cfg_path) = crate::settings::settings_file_path() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(format!(
+                                                    "Config: {}",
+                                                    cfg_path.display()
+                                                ))
+                                                .size(10.0)
+                                                .monospace()
+                                                .color(theme::TEXT_FAINT),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(cfg_path.display().to_string());
+                                    }
+                                });
                         });
                 });
 
-            // Close Settings on click outside UNLESS the locale ComboBox popup is
-            // (or just was) open — clicking a dropdown item must never dismiss Settings!
+            // Close Settings on click outside UNLESS the locale ComboBox popup or
+            // native OS folder picker is open.
             if ui.input(|i| i.pointer.any_click())
                 && let Some(p) = ui.input(|i| i.pointer.interact_pos())
                 && !settings_btn_rect.contains(p)
                 && !area.response.rect.contains(p)
                 && !locale_combo_open
                 && !self.settings_locale_combo_was_open
+                && !folder_picker_busy
                 && !ui.ctx().any_popup_open()
             {
                 self.settings_open = false;
                 resp.dismissed_popover = true;
             }
             self.settings_locale_combo_was_open = locale_combo_open;
+            self.settings_was_open = true;
         } else {
             self.settings_locale_combo_was_open = false;
+            self.settings_was_open = false;
         }
 
         // ── Keyboard Shortcuts Popover ────────────────────────────────────
@@ -1262,7 +1530,7 @@ impl TopBar {
 }
 
 /// Draw a sleek 20×20 tactical hexagon emblem in the top-left brand lockup.
-fn draw_brand_emblem(ui: &mut egui::Ui) {
+pub fn draw_brand_emblem(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
     let c = rect.center();
     let s = 9.4 / 74.0;

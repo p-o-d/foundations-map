@@ -11,6 +11,7 @@ flate2 = "1"
 notify = "9"
 rayon = "1"
 memchr = "2"
+dirs = "7"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56.0"
