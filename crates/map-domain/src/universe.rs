@@ -1,8 +1,16 @@
 use crate::ids::{ClusterId, FactionId, ObjectId, SectorId};
 use crate::objects::{StaticObject, StaticObjectKind};
-use crate::world::LiveGateState;
-use glam::Vec2;
-use std::collections::HashMap;
+use crate::world::{EntityId, LiveGateRecord, LiveGateState};
+use glam::{Vec2, Vec3};
+use std::collections::{HashMap, HashSet};
+
+/// Reserved `ObjectId` range for dynamic MD-created gates injected from saves
+/// so they never collide with static galaxy objects and can be stripped cleanly
+/// on save reload.
+const DYNAMIC_GATE_OBJECT_ID_BASE: u32 = 0x8000_0000;
+const DYNAMIC_GATE_KEY_PREFIX: &str = "__dyn_gate_";
+const DYNAMIC_GATE_NEW_CONN_PREFIX: &str = "__dyn_gate_new_";
+const DYNAMIC_GATE_REF_CONN_PREFIX: &str = "__dyn_gate_ref_";
 
 #[derive(Debug, Clone)]
 pub struct FactionMeta {
@@ -179,13 +187,48 @@ impl Universe {
             .collect()
     }
 
+    /// Remove all dynamically injected MD-scripted gates and their appended 2D
+    /// connections so reloading a different save restores the exact static map.
+    fn clear_dynamic_gates(&mut self) {
+        let mut new_conn_indices: Vec<usize> = self
+            .gate_connections
+            .iter()
+            .filter(|l| {
+                l.from_gate.starts_with(DYNAMIC_GATE_NEW_CONN_PREFIX)
+                    || l.to_gate.starts_with(DYNAMIC_GATE_NEW_CONN_PREFIX)
+            })
+            .map(|l| l.connection_index)
+            .collect();
+        new_conn_indices.sort_unstable();
+        new_conn_indices.dedup();
+        for idx in new_conn_indices.into_iter().rev() {
+            if idx < self.connections.len() {
+                self.connections.remove(idx);
+            }
+        }
+
+        self.gate_connections.retain(|l| {
+            !l.from_gate.starts_with(DYNAMIC_GATE_KEY_PREFIX)
+                && !l.to_gate.starts_with(DYNAMIC_GATE_KEY_PREFIX)
+        });
+        self.gate_object_keys
+            .retain(|id, _| id.0 < DYNAMIC_GATE_OBJECT_ID_BASE);
+        for sector in &mut self.sectors {
+            sector
+                .static_objects
+                .retain(|o| o.id.0 < DYNAMIC_GATE_OBJECT_ID_BASE);
+        }
+    }
+
     /// Apply live savegame gate-state deltas onto both `Sector.static_objects`
     /// (`("Status", "Inactive")` detail convention) and `Universe.connections`
     /// (`Connection.active`).
     ///
-    /// Always starts from `static_gate_active` defaults so reloading a different
-    /// save resets previously overridden gates cleanly.
+    /// Always starts from `static_gate_active` defaults (and clears any prior
+    /// dynamic MD-created gates) so reloading a different save resets cleanly.
     pub fn apply_gate_overrides(&mut self, live_states: &HashMap<(String, String), LiveGateState>) {
+        self.clear_dynamic_gates();
+
         // Reverse map: SectorId -> lowercase sector macro.
         let id_to_macro: HashMap<SectorId, String> = self
             .sector_macros
@@ -257,6 +300,239 @@ impl Universe {
 
         self.route_revision = self.route_revision.wrapping_add(1);
     }
+
+    /// Apply full live savegame gate records (`world.live_gates`):
+    /// 1. Resets any previously registered dynamic gates and updates static gate
+    ///    activation states from matching records.
+    /// 2. Registers runtime MD-created gates that are not part of the static
+    ///    galaxy as dynamic `StaticObjectKind::Gate` objects in 3D, and adds
+    ///    dynamic 2D `Connection` + `GateConnectionLink` entries whenever two
+    ///    live gates point at each other's entity IDs (`connected_id`).
+    ///
+    /// Calling `apply_live_gates(&[])` (or loading a different save) resets
+    /// cleanly back to static defaults.
+    pub fn apply_live_gates(&mut self, live_gates: &[LiveGateRecord]) {
+        // 1. Partition live gates into static-gate overrides vs dynamic MD gates.
+        let mut live_states: HashMap<(String, String), LiveGateState> = HashMap::new();
+        let mut matched_static: HashSet<(SectorId, String)> = HashSet::new();
+        let mut dynamic_indices: Vec<usize> = Vec::new();
+        let mut is_dynamic_id: HashSet<EntityId> = HashSet::new();
+
+        for (idx, g) in live_gates.iter().enumerate() {
+            let sec_lc = g.sector_macro.to_lowercase();
+            let Some(&sec_id) = self.sector_macros.get(&sec_lc) else {
+                continue;
+            };
+            let conn_lc = g.gate_conn.to_lowercase();
+            if !conn_lc.is_empty()
+                && self
+                    .static_gate_active
+                    .contains_key(&(sec_id, conn_lc.clone()))
+                && matched_static.insert((sec_id, conn_lc.clone()))
+            {
+                live_states.insert((sec_lc, conn_lc), g.state);
+            } else {
+                dynamic_indices.push(idx);
+                is_dynamic_id.insert(g.id);
+            }
+        }
+
+        // Apply static gate overrides & clear any prior dynamic gates.
+        self.apply_gate_overrides(&live_states);
+
+        if dynamic_indices.is_empty() {
+            return;
+        }
+
+        // Index all live gates by EntityId so partners (dynamic or static) resolve.
+        let live_by_id: HashMap<EntityId, &LiveGateRecord> =
+            live_gates.iter().map(|g| (g.id, g)).collect();
+        let sector_id_to_idx: HashMap<SectorId, usize> = self
+            .sectors
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.id, i))
+            .collect();
+        let sector_names: HashMap<SectorId, String> = self
+            .sectors
+            .iter()
+            .map(|s| (s.id, s.name.clone()))
+            .collect();
+
+        // Track existing Standard connections by normalized sector pair.
+        let mut std_pair_to_idx: HashMap<(SectorId, SectorId), usize> = HashMap::new();
+        for (i, c) in self.connections.iter().enumerate() {
+            if c.gate_type == GateType::Standard {
+                let key = if c.from.0 <= c.to.0 {
+                    (c.from, c.to)
+                } else {
+                    (c.to, c.from)
+                };
+                std_pair_to_idx.entry(key).or_insert(i);
+            }
+        }
+
+        // 2. Pair mutually connected gates (`a.connected_id == Some(b.id)` and
+        //    `b.connected_id == Some(a.id)`) where at least one endpoint is dynamic,
+        //    and register their 2D `Connection` + `GateConnectionLink`.
+        let mut assigned_keys: HashMap<EntityId, String> = HashMap::new();
+        let mut seen_pairs: HashSet<(EntityId, EntityId)> = HashSet::new();
+
+        for &idx in &dynamic_indices {
+            let a = &live_gates[idx];
+            let Some(partner_id) = a.connected_id else {
+                continue;
+            };
+            let Some(&b) = live_by_id.get(&partner_id) else {
+                continue;
+            };
+            if b.connected_id != Some(a.id) {
+                continue;
+            }
+            let pair_key = if a.id <= b.id {
+                (a.id, b.id)
+            } else {
+                (b.id, a.id)
+            };
+            if !seen_pairs.insert(pair_key) {
+                continue;
+            }
+            let (Some(&sec_a), Some(&sec_b)) = (
+                self.sector_macros.get(&a.sector_macro.to_lowercase()),
+                self.sector_macros.get(&b.sector_macro.to_lowercase()),
+            ) else {
+                continue;
+            };
+            if sec_a == sec_b {
+                continue;
+            }
+
+            let a_active = a.state.explicit_active.unwrap_or(true) && a.state.has_connected;
+            let b_active = b.state.explicit_active.unwrap_or(true) && b.state.has_connected;
+            let link_active = a_active && b_active;
+
+            let norm_sec_pair = if sec_a.0 <= sec_b.0 {
+                (sec_a, sec_b)
+            } else {
+                (sec_b, sec_a)
+            };
+
+            let (conn_idx, created_new) = match std_pair_to_idx.get(&norm_sec_pair) {
+                Some(&existing_idx) => {
+                    if link_active && let Some(c) = self.connections.get_mut(existing_idx) {
+                        c.active = true;
+                    }
+                    (existing_idx, false)
+                }
+                None => {
+                    let new_idx = self.connections.len();
+                    self.connections.push(Connection {
+                        from: sec_a,
+                        to: sec_b,
+                        gate_type: GateType::Standard,
+                        active: link_active,
+                    });
+                    std_pair_to_idx.insert(norm_sec_pair, new_idx);
+                    (new_idx, true)
+                }
+            };
+
+            let prefix = if created_new {
+                DYNAMIC_GATE_NEW_CONN_PREFIX
+            } else {
+                DYNAMIC_GATE_REF_CONN_PREFIX
+            };
+            let key_a = if is_dynamic_id.contains(&a.id) {
+                let k = format!("{prefix}{:x}", a.id);
+                assigned_keys.insert(a.id, k.clone());
+                k
+            } else {
+                a.gate_conn.to_lowercase()
+            };
+            let key_b = if is_dynamic_id.contains(&b.id) {
+                let k = format!("{prefix}{:x}", b.id);
+                assigned_keys.insert(b.id, k.clone());
+                k
+            } else {
+                b.gate_conn.to_lowercase()
+            };
+
+            self.gate_connections.push(GateConnectionLink {
+                from: sec_a,
+                from_gate: key_a,
+                to: sec_b,
+                to_gate: key_b,
+                connection_index: conn_idx,
+            });
+        }
+
+        // 3. Register each dynamic gate as a 3D `StaticObjectKind::Gate`.
+        let mut dyn_counter: u32 = 0;
+        for &idx in &dynamic_indices {
+            let g = &live_gates[idx];
+            let sec_lc = g.sector_macro.to_lowercase();
+            let Some(&sec_id) = self.sector_macros.get(&sec_lc) else {
+                continue;
+            };
+            let Some(&sec_idx) = sector_id_to_idx.get(&sec_id) else {
+                continue;
+            };
+            dyn_counter = dyn_counter.saturating_add(1);
+            let obj_id = ObjectId(DYNAMIC_GATE_OBJECT_ID_BASE.saturating_add(dyn_counter));
+            let gate_key = assigned_keys
+                .get(&g.id)
+                .cloned()
+                .unwrap_or_else(|| format!("{DYNAMIC_GATE_REF_CONN_PREFIX}{:x}", g.id));
+
+            let is_active = g.state.explicit_active.unwrap_or(true) && g.state.has_connected;
+            let dest_name = g
+                .connected_id
+                .and_then(|pid| live_by_id.get(&pid))
+                .and_then(|partner| self.sector_macros.get(&partner.sector_macro.to_lowercase()))
+                .and_then(|dest_sec_id| sector_names.get(dest_sec_id))
+                .cloned();
+
+            let (name, mut details) = if let Some(dest) = dest_name {
+                (
+                    format!("Gate → {dest}"),
+                    vec![
+                        ("Type".to_string(), "Standard gate".to_string()),
+                        ("Destination".to_string(), dest),
+                        ("Source".to_string(), "Dynamic".to_string()),
+                    ],
+                )
+            } else {
+                (
+                    "Inactive Gate".to_string(),
+                    vec![
+                        ("Type".to_string(), "Standard gate".to_string()),
+                        ("Source".to_string(), "Dynamic".to_string()),
+                    ],
+                )
+            };
+            if !is_active {
+                details.push(("Status".to_string(), "Inactive".to_string()));
+            }
+
+            let pos = if g.position.is_finite() {
+                g.position
+            } else {
+                Vec3::ZERO
+            };
+
+            self.gate_object_keys.insert(obj_id, (sec_id, gate_key));
+            self.sectors[sec_idx].static_objects.push(StaticObject {
+                id: obj_id,
+                kind: StaticObjectKind::Gate,
+                position: pos,
+                faction: None,
+                name,
+                rotation: None,
+                is_inactive: !is_active,
+                details,
+            });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -316,6 +592,7 @@ mod tests {
                 gate_type: GateType::Standard,
                 active: true,
             }],
+            ..Universe::default()
         }
     }
 
@@ -509,5 +786,93 @@ mod tests {
         assert!(!u.connections[0].active);
         assert!(u.sectors[0].static_objects[0].is_inactive());
         assert!(!u.sectors[1].static_objects[0].is_inactive());
+    }
+
+    #[test]
+    fn apply_live_gates_registers_dynamic_md_gates_and_resets_on_reload() {
+        let mut u = make_universe();
+        let a = SectorId(1);
+        let b = SectorId(2);
+        let c = SectorId(3);
+        u.sectors.push(Sector {
+            id: c,
+            name: "Modded Frontier".into(),
+            faction: None,
+            map_position: Vec2::new(2.0, 1.0),
+            static_objects: vec![],
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+        });
+        u.sector_macros.insert("sec_a_macro".into(), a);
+        u.sector_macros.insert("sec_b_macro".into(), b);
+        u.sector_macros.insert("sec_c_macro".into(), c);
+
+        let initial_conn_count = u.connections.len();
+        let initial_link_count = u.gate_connections.len();
+
+        // Two runtime MD-created gates linking Sector A <-> Sector C (no static link).
+        let dyn_a = LiveGateRecord {
+            id: 0x1_0000_1001,
+            sector_macro: "sec_a_macro".into(),
+            gate_conn: "gates".into(),
+            macro_name: "props_gates_anc_gate_macro".into(),
+            position: Vec3::new(45.0, 2.0, -30.0),
+            connected_id: Some(0x1_0000_1002),
+            state: LiveGateState {
+                explicit_active: Some(true),
+                has_connected: true,
+            },
+        };
+        let dyn_c = LiveGateRecord {
+            id: 0x1_0000_1002,
+            sector_macro: "sec_c_macro".into(),
+            gate_conn: "gates".into(),
+            macro_name: "props_gates_anc_gate_macro".into(),
+            position: Vec3::new(-40.0, 0.0, 25.0),
+            connected_id: Some(0x1_0000_1001),
+            state: LiveGateState {
+                explicit_active: None,
+                has_connected: true,
+            },
+        };
+
+        u.apply_live_gates(&[dyn_a, dyn_c]);
+
+        // 2D connection added between A and C and marked active.
+        assert_eq!(u.connections.len(), initial_conn_count + 1);
+        let added = u.connections.last().unwrap();
+        assert_eq!(added.from, a);
+        assert_eq!(added.to, c);
+        assert_eq!(added.gate_type, GateType::Standard);
+        assert!(added.active);
+        assert_eq!(u.gate_connections.len(), initial_link_count + 1);
+
+        // 3D gate objects registered in both sectors with destination names & keys.
+        let gate_in_a = u.sectors[0]
+            .static_objects
+            .iter()
+            .find(|o| o.kind == StaticObjectKind::Gate)
+            .expect("dynamic gate in sector A");
+        assert_eq!(gate_in_a.name, "Gate → Modded Frontier");
+        assert_eq!(gate_in_a.position, Vec3::new(45.0, 2.0, -30.0));
+        assert!(!gate_in_a.is_inactive());
+        assert!(u.gate_object_keys.contains_key(&gate_in_a.id));
+
+        let gate_in_c = u.sectors[2]
+            .static_objects
+            .iter()
+            .find(|o| o.kind == StaticObjectKind::Gate)
+            .expect("dynamic gate in sector C");
+        assert_eq!(gate_in_c.name, "Gate → Argon Prime");
+        assert!(!gate_in_c.is_inactive());
+
+        // Reload with empty live_gates resets completely back to static state.
+        u.apply_live_gates(&[]);
+        assert_eq!(u.connections.len(), initial_conn_count);
+        assert_eq!(u.gate_connections.len(), initial_link_count);
+        assert!(u.sectors[0].static_objects.is_empty());
+        assert!(u.sectors[2].static_objects.is_empty());
+        assert!(u.gate_object_keys.is_empty());
     }
 }
