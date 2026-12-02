@@ -1,8 +1,9 @@
 <div align="center">
   <img src="crates/map-app/assets/icon.svg" alt="Foundations Map" width="72" height="72" />
-  <h1>Foundations Map</h1>
-  <p>A native 2D galaxy map and GPU-accelerated 3D sector holotable for <strong>X4: Foundations</strong>.</p>
+  <h1>Foundations Map — X4: Foundations Live 2D &amp; 3D Galaxy Map</h1>
+  <p>A fast, native second-monitor 2D galaxy map, savegame viewer, and GPU-accelerated 3D sector holotable for <strong>X4: Foundations</strong>.</p>
   <p>
+    <a href="https://p-o-d.github.io/foundations-map/">Website</a> ·
     <a href="https://github.com/p-o-d/foundations-map/releases">Downloads</a> ·
     <a href="#features">Features</a> ·
     <a href="#installation">Installation</a> ·
@@ -119,3 +120,7 @@ cargo test --workspace
 - `crates/map-domain` — Pure domain model: universe graph, live world snapshot, translation resolver, resource aggregation, filter logic, and view state.
 - `crates/map-io` — X4 `.cat`/`.dat` VFS reader, XML universe & metadata parsers, parallel streaming savegame parser, file watcher, and cross-platform path discovery.
 - `crates/map-app` — Desktop GUI (`eframe`/`egui` + `wgpu` 3D renderer), custom WGSL shaders, tactical vector icons, settings persistence, and native folder picker.
+
+## License
+
+Released under the [MIT License](LICENSE).

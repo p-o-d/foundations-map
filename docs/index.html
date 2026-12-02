@@ -1,0 +1,526 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Foundations Map — Live 2D &amp; 3D Galaxy Map for X4: Foundations</title>
+  <meta name="description" content="Foundations Map is a fast, native second-monitor 2D galaxy map, savegame viewer, and GPU-accelerated 3D sector holotable for X4: Foundations on Linux and Windows." />
+  <link rel="canonical" href="https://p-o-d.github.io/foundations-map/" />
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+
+  <!-- Open Graph / Social -->
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://p-o-d.github.io/foundations-map/" />
+  <meta property="og:title" content="Foundations Map — Live 2D &amp; 3D Galaxy Map for X4: Foundations" />
+  <meta property="og:description" content="Native second-monitor 2D galaxy map, real-time savegame watcher, trade &amp; resource finder, and wgpu 3D sector holotable for X4: Foundations." />
+  <meta property="og:image" content="https://p-o-d.github.io/foundations-map/social-preview.png" />
+  <meta property="og:image:width" content="1280" />
+  <meta property="og:image:height" content="640" />
+
+  <!-- Twitter / X -->
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Foundations Map — Live 2D &amp; 3D Galaxy Map for X4: Foundations" />
+  <meta name="twitter:description" content="Native second-monitor 2D galaxy map, savegame watcher, and GPU-accelerated 3D sector holotable for X4: Foundations." />
+  <meta name="twitter:image" content="https://p-o-d.github.io/foundations-map/social-preview.png" />
+
+  <!-- Structured Data -->
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "Foundations Map",
+    "applicationCategory": "GameApplication",
+    "operatingSystem": "Linux, Windows",
+    "softwareVersion": "0.1.0",
+    "license": "https://opensource.org/licenses/MIT",
+    "url": "https://p-o-d.github.io/foundations-map/",
+    "downloadUrl": "https://github.com/p-o-d/foundations-map/releases/latest",
+    "screenshot": [
+      "https://p-o-d.github.io/foundations-map/screenshots/galaxy-map.png",
+      "https://p-o-d.github.io/foundations-map/screenshots/sector-3d.png",
+      "https://p-o-d.github.io/foundations-map/screenshots/filter-view.png"
+    ],
+    "description": "A native 2D galaxy map, live savegame parser, and GPU-accelerated 3D sector holotable for X4: Foundations.",
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    }
+  }
+  </script>
+
+  <style>
+    :root {
+      --bg-void: #060910;
+      --bg-panel: #0e131f;
+      --bg-surface: #141b2b;
+      --bg-widget: #1a2338;
+      --border-subtle: #1c263c;
+      --border: #293754;
+      --text-primary: #edf2fa;
+      --text-secondary: #b0bdd4;
+      --text-muted: #7a8ba8;
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.12);
+      --selection: #fbbf24;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html {
+      background: var(--bg-void);
+      color: var(--text-primary);
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      line-height: 1.55;
+      scroll-behavior: smooth;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body {
+      margin: 0;
+      background:
+        radial-gradient(ellipse 80% 45% at 50% -10%, rgba(56, 189, 248, 0.08), transparent 65%),
+        var(--bg-void);
+    }
+
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Header */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(14, 19, 31, 0.88);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 56px;
+      gap: 16px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 14px;
+      letter-spacing: 0.06em;
+      color: var(--text-primary);
+    }
+    .brand:hover { text-decoration: none; }
+    .brand span { color: var(--accent); }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 22px;
+      font-size: 13.5px;
+    }
+    .nav-links a { color: var(--text-secondary); }
+    .nav-links a:hover { color: var(--text-primary); text-decoration: none; }
+
+    /* Hero */
+    .hero {
+      padding: 64px 0 40px;
+      text-align: center;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 12px;
+      border-radius: 999px;
+      border: 1px solid rgba(56, 189, 248, 0.30);
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+      margin-bottom: 18px;
+    }
+
+    h1 {
+      margin: 0 auto 14px;
+      max-width: 780px;
+      font-size: clamp(30px, 4.6vw, 48px);
+      line-height: 1.12;
+      letter-spacing: -0.025em;
+      font-weight: 750;
+    }
+
+    .lead {
+      margin: 0 auto 28px;
+      max-width: 640px;
+      font-size: 16.5px;
+      color: var(--text-secondary);
+    }
+
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 18px;
+      border-radius: 8px;
+      font-size: 14px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--bg-surface);
+      color: var(--text-primary);
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .btn:hover {
+      background: var(--bg-widget);
+      border-color: #405680;
+      text-decoration: none;
+    }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #060910;
+    }
+    .btn-primary:hover {
+      background: #67cdfa;
+      border-color: #67cdfa;
+      color: #060910;
+    }
+
+    .meta-note {
+      font-size: 12.5px;
+      color: var(--text-muted);
+    }
+
+    /* Interactive Screenshot Showcase */
+    .showcase {
+      padding: 12px 0 64px;
+    }
+
+    .tabs {
+      display: flex;
+      justify-content: center;
+      gap: 8px;
+      margin-bottom: 16px;
+      flex-wrap: wrap;
+    }
+
+    .tab {
+      cursor: pointer;
+      padding: 7px 14px;
+      border-radius: 7px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-panel);
+      color: var(--text-secondary);
+      font-size: 13px;
+      font-weight: 600;
+      font-family: inherit;
+      transition: all 0.15s;
+    }
+    .tab:hover { color: var(--text-primary); border-color: var(--border); }
+    .tab.active {
+      background: var(--accent-soft);
+      border-color: rgba(56, 189, 248, 0.55);
+      color: var(--accent);
+    }
+
+    .frame {
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--bg-panel);
+      overflow: hidden;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+    }
+
+    .frame img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+
+    .caption {
+      padding: 12px 18px;
+      border-top: 1px solid var(--border-subtle);
+      font-size: 13px;
+      color: var(--text-secondary);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    /* Sections */
+    section.block {
+      padding: 56px 0;
+      border-top: 1px solid var(--border-subtle);
+    }
+
+    h2 {
+      margin: 0 0 8px;
+      font-size: 24px;
+      letter-spacing: -0.015em;
+    }
+
+    .section-sub {
+      margin: 0 0 28px;
+      color: var(--text-secondary);
+      font-size: 15px;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 16px;
+    }
+
+    .card {
+      background: var(--bg-panel);
+      border: 1px solid var(--border-subtle);
+      border-radius: 10px;
+      padding: 20px;
+    }
+
+    .card h3 {
+      margin: 0 0 8px;
+      font-size: 15.5px;
+      color: var(--text-primary);
+    }
+
+    .card p {
+      margin: 0;
+      font-size: 13.5px;
+      color: var(--text-secondary);
+    }
+
+    /* Controls table */
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border-subtle);
+      border-radius: 10px;
+      background: var(--bg-panel);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 11px 16px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    tr:last-child td { border-bottom: none; }
+    th {
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-muted);
+      background: var(--bg-surface);
+    }
+
+    kbd, code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12.5px;
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      color: var(--text-primary);
+    }
+
+    footer {
+      border-top: 1px solid var(--border-subtle);
+      padding: 32px 0 44px;
+      color: var(--text-muted);
+      font-size: 13px;
+    }
+
+    .footer-inner {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+
+    @media (max-width: 640px) {
+      .nav-links { gap: 14px; font-size: 12.5px; }
+      .hero { padding: 44px 0 28px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="container nav">
+      <a class="brand" href="#top">
+        <img src="favicon.svg" alt="" width="24" height="24" />
+        FOUNDATIONS <span>MAP</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#screenshots">Screenshots</a>
+        <a href="#features">Features</a>
+        <a href="#controls">Controls</a>
+        <a href="https://github.com/p-o-d/foundations-map">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero container">
+      <div class="badge">v0.1.0 · Native Rust · Linux &amp; Windows</div>
+      <h1>Live 2D &amp; 3D Galaxy Map for X4: Foundations</h1>
+      <p class="lead">
+        A standalone second-monitor tactical map and hardware-accelerated 3D sector holotable that reads directly from your local X4 archives and live savegames.
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="https://github.com/p-o-d/foundations-map/releases/download/v0.1.0/foundations-map-windows-x86_64.exe">Download for Windows</a>
+        <a class="btn btn-primary" href="https://github.com/p-o-d/foundations-map/releases/download/v0.1.0/foundations-map-linux-x86_64">Download for Linux</a>
+        <a class="btn" href="https://github.com/p-o-d/foundations-map">Source on GitHub</a>
+      </div>
+      <div class="meta-note">Free &amp; open source (MIT) · Zero mods required · Auto-detects Steam, Proton &amp; GOG installs</div>
+    </section>
+
+    <section id="screenshots" class="showcase container">
+      <div class="tabs" role="tablist" aria-label="Application Views">
+        <button class="tab active" role="tab" aria-selected="true" onclick="showShot('galaxy', this)">2D Galaxy Map</button>
+        <button class="tab" role="tab" aria-selected="false" onclick="showShot('sector', this)">3D Sector Holotable</button>
+        <button class="tab" role="tab" aria-selected="false" onclick="showShot('filter', this)">Tactical Filters</button>
+      </div>
+      <div class="frame">
+        <img id="shot-img" src="screenshots/galaxy-map.png" alt="Foundations Map 2D Galaxy Map showing Argon Prime and Sector Inspector" width="1400" height="900" />
+        <div class="caption">
+          <span id="shot-caption">2D Universe Map with live faction ownership, active &amp; inactive gate connections, and the Sector Inspector.</span>
+          <a href="https://github.com/p-o-d/foundations-map/releases/latest">All Releases →</a>
+        </div>
+      </div>
+    </section>
+
+    <section id="features" class="block">
+      <div class="container">
+        <h2>Built for Second-Monitor X4 Command</h2>
+        <p class="section-sub">Reads base-game and DLC `.cat`/`.dat` archives directly—no mods, no game restarts, and sub-second save reloads.</p>
+        <div class="grid">
+          <article class="card">
+            <h3>2D Universe Hex Map</h3>
+            <p>Full base + DLC sector layout with live faction territory overrides, active &amp; dormant jumpgates, animated one-way superhighways, and player tracking.</p>
+          </article>
+          <article class="card">
+            <h3>3D GPU Sector Holotable</h3>
+            <p>Hardware-accelerated <code>wgpu</code> 3D view with 4× MSAA, Reversed-Z depth precision across 400+ km sectors, sculpted jumpgates, and volumetric altitude stems.</p>
+          </article>
+          <article class="card">
+            <h3>Live Savegame Watcher</h3>
+            <p>Parallel streaming parser handles 300+ MB compressed <code>.xml.gz</code> and uncompressed <code>.xml</code> saves automatically whenever you quicksave or autosave.</p>
+          </article>
+          <article class="card">
+            <h3>Omni-Search &amp; Trade Offers</h3>
+            <p>Press <code>/</code> or <code>Ctrl+F</code> to find sectors, stations, ships, ID codes, or active ware buy/sell offers ranked by price across the entire universe.</p>
+          </article>
+          <article class="card">
+            <h3>Tactical Map Filters</h3>
+            <p>Instantly highlight all Wharfs, Shipyards, Trade Stations, Mineable Resources, or Free Ships across every sector with single-key shortcuts (<code>1</code>–<code>6</code>).</p>
+          </article>
+          <article class="card">
+            <h3>Zero-Config Discovery &amp; Localization</h3>
+            <p>Auto-detects Steam libraries across drives, Proton <code>compatdata</code>, Flatpak/Snap, GOG, Heroic, and Steam language—with a guided folder picker fallback.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="controls" class="block">
+      <div class="container">
+        <h2>Keyboard &amp; Mouse Controls</h2>
+        <p class="section-sub">Designed for rapid navigation while flying or managing fleets in X4: Foundations.</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Context</th>
+                <th>Input</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td>Global</td><td><kbd>Ctrl+F</kbd> or <kbd>/</kbd></td><td>Open global omni-search (sectors, ships, stations, wares)</td></tr>
+              <tr><td>Global</td><td><kbd>R</kbd> or <kbd>F5</kbd></td><td>Reload latest X4 savegame</td></tr>
+              <tr><td>Global</td><td><kbd>F</kbd> or <kbd>0</kbd></td><td>Fit view to galaxy or current 3D sector</td></tr>
+              <tr><td>Global</td><td><kbd>Esc</kbd></td><td>Clear selection / exit 3D holotable back to 2D galaxy map</td></tr>
+              <tr><td>2D Map</td><td><kbd>Double-Click</kbd> / <kbd>Enter</kbd></td><td>Open selected sector in 3D Sector Holotable</td></tr>
+              <tr><td>2D Map</td><td><kbd>1</kbd>–<kbd>6</kbd></td><td>Switch map filters (Normal, Wharfs, Shipyards, Trade, Resources, Free Ships)</td></tr>
+              <tr><td>3D Sector</td><td><kbd>Left Drag</kbd> / <kbd>Right Drag</kbd> / <kbd>WASD</kbd></td><td>Orbit camera and pan across the ecliptic plane</td></tr>
+              <tr><td>3D Sector</td><td><kbd>T</kbd> / <kbd>Double-Click Gate</kbd></td><td>Snap top-down view / jump directly into destination sector</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <div>Foundations Map · MIT License · Independent open-source tool, not affiliated with Egosoft.</div>
+      <div>
+        <a href="https://github.com/p-o-d/foundations-map">Repository</a> ·
+        <a href="https://github.com/p-o-d/foundations-map/releases">Releases</a> ·
+        <a href="https://github.com/p-o-d/foundations-map/issues">Issues</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    const shots = {
+      galaxy: {
+        src: "screenshots/galaxy-map.png",
+        alt: "Foundations Map 2D Galaxy Map showing Argon Prime and Sector Inspector",
+        caption: "2D Universe Map with live faction ownership, active & inactive gate connections, and the Sector Inspector."
+      },
+      sector: {
+        src: "screenshots/sector-3d.png",
+        alt: "Foundations Map 3D Sector Holotable in Grand Exchange I with sculpted jumpgates and live trade offers",
+        caption: "3D Sector Holotable in Grand Exchange I showing sculpted jumpgates, superhighways, elevation stems, and live trade offers."
+      },
+      filter: {
+        src: "screenshots/filter-view.png",
+        alt: "Foundations Map filtered by Shipyards across the galaxy",
+        caption: "Tactical Shipyards filter highlighting all 23 matching sectors across the galaxy."
+      }
+    };
+
+    function showShot(key, btn) {
+      const s = shots[key];
+      const img = document.getElementById("shot-img");
+      img.src = s.src;
+      img.alt = s.alt;
+      document.getElementById("shot-caption").textContent = s.caption;
+      document.querySelectorAll(".tab").forEach((el) => {
+        el.classList.remove("active");
+        el.setAttribute("aria-selected", "false");
+      });
+      btn.classList.add("active");
+      btn.setAttribute("aria-selected", "true");
+    }
+  </script>
+</body>
+</html>
