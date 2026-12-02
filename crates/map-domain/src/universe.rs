@@ -148,6 +148,16 @@ pub struct Universe {
     /// Monotonically incremented whenever connection active states change (e.g.
     /// after applying savegame gate overrides) so 2D route caches invalidate.
     pub route_revision: u64,
+    /// Active extension IDs loaded by the VFS for this Universe (in load order).
+    pub active_extensions: Vec<String>,
+    /// Requested save-patch extension IDs that were not found on disk.
+    pub missing_extensions: Vec<String>,
+    /// Lowercase galaxy macro loaded for this Universe (e.g. "xu_ep2_universe_macro").
+    pub galaxy_macro: String,
+    /// Authored per-sector relative `(x, z)` offset inside multi-sector clusters
+    /// (in X4 metres, before map scaling). Lets the 2D renderer preserve authored
+    /// relative placement instead of alphabetical ordering.
+    pub sector_relative_positions: HashMap<SectorId, Vec2>,
 }
 
 impl Universe {

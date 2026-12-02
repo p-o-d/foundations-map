@@ -42,14 +42,29 @@ fn attr_value(e: &quick_xml::events::BytesStart, name: &str) -> Option<String> {
     None
 }
 
-/// Parse galaxy from real X4 game directory using cat/dat archives.
-///
-/// Reads four files:
-/// - `maps/xu_ep2_universe/galaxy.xml`   — cluster macro refs + absolute positions
-/// - `maps/xu_ep2_universe/clusters.xml` — sector macro refs + relative offsets per cluster
-/// - `libraries/mapdefaults.xml`          — sector macro → `{pageId,textId}` name reference
-/// - `t/0001-l{locale}.xml`              — translations for detected Steam language
+/// Optional overrides for loading a modded X4 galaxy.
+#[derive(Debug, Clone, Default)]
+pub struct GalaxyLoadOptions<'a> {
+    /// X4 user profile directory (sibling of `save/`), used to read
+    /// `<profile>/content.xml` and `<profile>/extensions/`.
+    pub profile_dir: Option<&'a Path>,
+    /// Optional extension ID allowlist (e.g. from a loaded save's `<info><patches>`).
+    pub active_extensions: Option<&'a [String]>,
+    /// Optional target galaxy macro (e.g. from a save's `<universe><component class="galaxy" macro="..."/>`).
+    pub galaxy_macro: Option<&'a str>,
+}
+
+/// Parse galaxy from real X4 game directory using VFS (base + extensions).
 pub fn parse_galaxy_from_game(game_dir: &Path, locale: u32) -> Result<Universe, ParseError> {
+    parse_galaxy_from_game_with_options(game_dir, locale, &GalaxyLoadOptions::default())
+}
+
+/// Parse galaxy from X4 game directory with optional profile/mod/galaxy overrides.
+pub fn parse_galaxy_from_game_with_options(
+    game_dir: &Path,
+    locale: u32,
+    _options: &GalaxyLoadOptions<'_>,
+) -> Result<Universe, ParseError> {
     let load = |path: &str| {
         crate::cat_reader::read_game_file(game_dir, path).ok_or_else(|| {
             ParseError::MissingAttribute(format!("{path} not found in cat archives"))
@@ -774,6 +789,10 @@ pub fn parse_galaxy_from_game(game_dir: &Path, locale: u32) -> Result<Universe, 
         gate_object_keys,
         gate_connections,
         route_revision: 0,
+        active_extensions: Vec::new(),
+        missing_extensions: Vec::new(),
+        galaxy_macro: "xu_ep2_universe_macro".to_string(),
+        sector_relative_positions: HashMap::new(),
     };
 
     // Assign sequential FactionIds and populate the faction table.
@@ -2285,6 +2304,7 @@ fn parse_galaxy_str(xml_str: &str) -> Result<Universe, ParseError> {
         gate_object_keys: HashMap::new(),
         gate_connections: Vec::new(),
         route_revision: 0,
+        ..Universe::default()
     })
 }
 
