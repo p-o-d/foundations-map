@@ -34,9 +34,11 @@ fn main() -> eframe::Result<()> {
     #[cfg(feature = "profiling")]
     let _puffin_server = {
         puffin::set_scopes_on(true);
-        let server = puffin_http::Server::new("127.0.0.1:8585")
-            .expect("failed to start puffin server");
-        eprintln!("[map] puffin server on 127.0.0.1:8585 — run: puffin_viewer --url 127.0.0.1:8585");
+        let server =
+            puffin_http::Server::new("127.0.0.1:8585").expect("failed to start puffin server");
+        eprintln!(
+            "[map] puffin server on 127.0.0.1:8585 — run: puffin_viewer --url 127.0.0.1:8585"
+        );
         server
     };
 
@@ -101,11 +103,17 @@ fn main() -> eframe::Result<()> {
         None
     };
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Foundations Map")
+        .with_app_id("foundations-map")
+        .with_inner_size([1400.0, 900.0])
+        .with_min_inner_size([800.0, 600.0]);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Foundations Map")
-            .with_inner_size([1400.0, 900.0])
-            .with_min_inner_size([800.0, 600.0]),
+        viewport,
         ..Default::default()
     };
 
@@ -122,6 +130,17 @@ fn main() -> eframe::Result<()> {
             )))
         }),
     )
+}
+
+fn load_app_icon() -> Option<egui::IconData> {
+    const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+    match eframe::icon_data::from_png_bytes(ICON_PNG) {
+        Ok(icon) => Some(icon),
+        Err(e) => {
+            eprintln!("[map] Failed to decode embedded app icon: {e}");
+            None
+        }
+    }
 }
 
 fn load_universe(locale: u32) -> map_domain::universe::Universe {
@@ -305,4 +324,17 @@ pub fn spawn_save_parse(
         .unwrap_or(SnapshotMessage::None);
         let _ = tx.send(msg);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_app_icon_decodes_to_256x256_rgba() {
+        let icon = load_app_icon().expect("embedded icon.png should decode cleanly");
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+    }
 }

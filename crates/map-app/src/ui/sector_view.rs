@@ -2247,8 +2247,8 @@ fn gate_orthonormal_basis(pos: Vec3, sector_center: Vec3) -> (Vec3, Vec3, Vec3) 
 fn gate_world_radius(pos: Vec3, cam_eye: Vec3, view_h: f32, sector_radius: f32) -> f32 {
     let fov_factor = 2.0 * 30.0_f32.to_radians().tan();
     let dist_to_cam = (pos - cam_eye).length().max(1.0);
-    let max_r = (sector_radius * 0.22).max(10.0);
-    (dist_to_cam * fov_factor / view_h.max(1.0) * 23.5).clamp(3.6, max_r)
+    let max_r = (sector_radius * 0.20).max(10.0);
+    (dist_to_cam * fov_factor / view_h.max(1.0) * 22.0).clamp(3.2, max_r)
 }
 
 type Gate3DBatch = (
@@ -2385,8 +2385,8 @@ fn build_gates_3d(
         }
 
         // 2. Sculpted 3D transit chevron(s) indicating bidirectional vs directional flow
-        let chev_scale = gate_r * 0.56;
-        let chev_offset = gate_r * 1.56;
+        let chev_scale = gate_r * 0.44;
+        let chev_offset = gate_r * 1.44;
         let chev_emissive = if is_selected {
             1.14
         } else if is_hovered {
@@ -2453,7 +2453,7 @@ fn build_gates_3d(
         } else {
             phase_seed
         };
-        let portal_r = gate_r * if is_superhighway { 0.78 } else { 0.77 };
+        let portal_r = gate_r * if is_superhighway { 0.87 } else { 0.86 };
         portals.push(PortalInstance {
             pos: obj.position.to_array(),
             radius: portal_r,

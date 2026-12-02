@@ -1265,20 +1265,85 @@ impl TopBar {
 fn draw_brand_emblem(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
     let c = rect.center();
-    let r = 8.5;
-    let pts: Vec<Pos2> = (0..6)
-        .map(|i| {
-            let a = (i as f32) * std::f32::consts::FRAC_PI_3;
-            Pos2::new(c.x + r * a.cos(), c.y + r * a.sin())
-        })
-        .collect();
-    ui.painter().add(egui::Shape::Path(egui::epaint::PathShape {
-        points: pts,
-        closed: true,
-        fill: theme::ACCENT_SOFT,
-        stroke: egui::epaint::PathStroke::new(1.5, theme::ACCENT),
-    }));
-    ui.painter().circle_filled(c, 2.5, theme::SELECTION);
+    let s = 9.4 / 74.0;
+    let pt = |x: f32, y: f32| Pos2::new(c.x + (x - 128.0) * s, c.y + (y - 128.0) * s);
+    let painter = ui.painter();
+
+    let titanium = Color32::from_rgb(230, 237, 247);
+    let cyan = theme::ACCENT;
+
+    // Upper titanium half-hex (3 convex quads matching assets/icon.svg)
+    let upper_quads: [[(f32, f32); 4]; 3] = [
+        [
+            (58.041, 121.0),
+            (91.0, 63.914),
+            (104.0, 86.431),
+            (84.041, 121.0),
+        ],
+        [
+            (91.0, 63.914),
+            (165.0, 63.914),
+            (152.0, 86.431),
+            (104.0, 86.431),
+        ],
+        [
+            (165.0, 63.914),
+            (197.959, 121.0),
+            (171.959, 121.0),
+            (152.0, 86.431),
+        ],
+    ];
+    for q in upper_quads {
+        painter.add(egui::Shape::convex_polygon(
+            q.into_iter().map(|(x, y)| pt(x, y)).collect(),
+            titanium,
+            Stroke::NONE,
+        ));
+    }
+
+    // Lower cyan half-hex (exact vertical mirror)
+    let lower_quads: [[(f32, f32); 4]; 3] = [
+        [
+            (58.041, 135.0),
+            (84.041, 135.0),
+            (104.0, 169.569),
+            (91.0, 192.086),
+        ],
+        [
+            (104.0, 169.569),
+            (152.0, 169.569),
+            (165.0, 192.086),
+            (91.0, 192.086),
+        ],
+        [
+            (171.959, 135.0),
+            (197.959, 135.0),
+            (165.0, 192.086),
+            (152.0, 169.569),
+        ],
+    ];
+    for q in lower_quads {
+        painter.add(egui::Shape::convex_polygon(
+            q.into_iter().map(|(x, y)| pt(x, y)).collect(),
+            cyan,
+            Stroke::NONE,
+        ));
+    }
+
+    // Center flat-top sector hex
+    let core = [
+        (144.0, 128.0),
+        (136.0, 141.856),
+        (120.0, 141.856),
+        (112.0, 128.0),
+        (120.0, 114.144),
+        (136.0, 114.144),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        core.into_iter().map(|(x, y)| pt(x, y)).collect(),
+        titanium,
+        Stroke::NONE,
+    ));
 }
 
 fn format_age(mtime: std::time::SystemTime) -> String {

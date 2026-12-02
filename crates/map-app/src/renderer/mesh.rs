@@ -319,9 +319,9 @@ fn push_beveled_ring(
 /// Sculpted X4 Jumpgate 3D mesh centered at origin, lying in the XY plane with
 /// portal normal along `+Z` and unit main ring outer radius `1.0`.
 ///
-/// Features a 36-segment chamfered octagonal titanium-slate torus ring with
-/// luminous inner portal rim emitters, 4 swept outer pylon docking nacelles at
-/// diagonal angles, and 4 compact cardinal stabilizer clamps.
+/// Features a slender 36-segment chamfered titanium-slate torus ring with
+/// luminous inner portal rim emitters, 4 crisp tapered outer pylon fins at
+/// diagonal angles, and 4 low-profile cardinal stabilizer clamps.
 pub fn jumpgate_mesh() -> LitMesh {
     let mut mesh = LitMesh {
         vertices: Vec::with_capacity(1400),
@@ -334,39 +334,39 @@ pub fn jumpgate_mesh() -> LitMesh {
     let rim_glow_soft = [0.50, 0.74, 0.94, 0.46];
     let rim_glow_hot = [0.62, 0.86, 1.00, 0.18];
 
-    // 10-segment chamfered torus cross-section (outer r = 1.02, inner portal r = 0.74)
+    // Slender 10-segment chamfered torus cross-section (outer r = 1.00, inner portal r = 0.85, depth ±0.11)
     let profile: [(f32, f32, [f32; 4]); 10] = [
-        (1.02, -0.11, hull_main),     // outer rim band
-        (1.02, 0.11, hull_bevel),     // front outer chamfer
-        (0.94, 0.20, hull_main),      // front face
-        (0.81, 0.20, rim_glow_soft),  // front inner emitter bevel
-        (0.75, 0.11, rim_glow_hot),   // inner upper groove
-        (0.74, 0.05, rim_glow_hot),   // inner core emitter strip
-        (0.74, -0.05, rim_glow_hot),  // inner lower groove
-        (0.75, -0.11, rim_glow_soft), // back inner emitter bevel
-        (0.81, -0.20, hull_main),     // back face
-        (0.94, -0.20, hull_bevel),    // back outer chamfer
+        (1.00, -0.055, hull_main),      // outer rim band
+        (1.00, 0.055, hull_bevel),      // front outer chamfer
+        (0.955, 0.110, hull_main),      // front face
+        (0.885, 0.110, rim_glow_soft),  // front inner emitter bevel
+        (0.855, 0.055, rim_glow_hot),   // inner upper groove
+        (0.850, 0.025, rim_glow_hot),   // inner core emitter strip
+        (0.850, -0.025, rim_glow_hot),  // inner lower groove
+        (0.855, -0.055, rim_glow_soft), // back inner emitter bevel
+        (0.885, -0.110, hull_main),     // back face
+        (0.955, -0.110, hull_bevel),    // back outer chamfer
     ];
     push_beveled_ring(&mut mesh, 36, 0.0, &profile);
 
-    // 4 iconic X4 outer pylon fins / docking nacelles at 45°, 135°, 225°, 315°
+    // 4 sleek X4 outer pylon fins at 45°, 135°, 225°, 315°
     for i in 0..4 {
         let theta = (i as f32 + 0.5) * std::f32::consts::FRAC_PI_2;
 
-        // Armored shoulder collar clasping the main torus
-        let da_base = 0.175_f32;
-        let da_mid = 0.140_f32;
+        // Low-profile shoulder collar clasping the main ring
+        let da_base = 0.082_f32;
+        let da_mid = 0.058_f32;
         let collar_base = [
-            polar_xy(0.90, theta - da_base, -0.23),
-            polar_xy(0.90, theta + da_base, -0.23),
-            polar_xy(0.90, theta + da_base, 0.23),
-            polar_xy(0.90, theta - da_base, 0.23),
+            polar_xy(0.94, theta - da_base, -0.122),
+            polar_xy(0.94, theta + da_base, -0.122),
+            polar_xy(0.94, theta + da_base, 0.122),
+            polar_xy(0.94, theta - da_base, 0.122),
         ];
         let collar_mid = [
-            polar_xy(1.13, theta - da_mid, -0.25),
-            polar_xy(1.13, theta + da_mid, -0.25),
-            polar_xy(1.13, theta + da_mid, 0.25),
-            polar_xy(1.13, theta - da_mid, 0.25),
+            polar_xy(1.07, theta - da_mid, -0.130),
+            polar_xy(1.07, theta + da_mid, -0.130),
+            polar_xy(1.07, theta + da_mid, 0.130),
+            polar_xy(1.07, theta - da_mid, 0.130),
         ];
         push_hexahedron(
             &mut mesh,
@@ -377,13 +377,13 @@ pub fn jumpgate_mesh() -> LitMesh {
             ],
         );
 
-        // Swept tapered outer nacelle blade extending to r = 1.40 with forward/aft sweep
-        let da_tip = 0.072_f32;
+        // Razor-tapered outer nacelle fin extending to r = 1.24
+        let da_tip = 0.026_f32;
         let fin_tip = [
-            polar_xy(1.40, theta - da_tip, -0.30),
-            polar_xy(1.40, theta + da_tip, -0.30),
-            polar_xy(1.40, theta + da_tip, 0.30),
-            polar_xy(1.40, theta - da_tip, 0.30),
+            polar_xy(1.24, theta - da_tip, -0.150),
+            polar_xy(1.24, theta + da_tip, -0.150),
+            polar_xy(1.24, theta + da_tip, 0.150),
+            polar_xy(1.24, theta - da_tip, 0.150),
         ];
         push_hexahedron(
             &mut mesh,
@@ -399,44 +399,44 @@ pub fn jumpgate_mesh() -> LitMesh {
             ],
         );
 
-        // Luminous inner/outer energy spine strips inset on +Z and -Z faces of the pylon
+        // Subtle flush energy spine strips inset on +Z and -Z faces of the fin
         for z_sign in [-1.0_f32, 1.0_f32] {
-            let da_s0 = 0.050_f32;
-            let da_s1 = 0.032_f32;
-            let z_in = z_sign * 0.215;
-            let z_out = z_sign * 0.285;
+            let da_s0 = 0.022_f32;
+            let da_s1 = 0.014_f32;
+            let z_in = z_sign * 0.118;
+            let z_out = z_sign * 0.142;
             let strip_base = [
-                polar_xy(0.80, theta - da_s0, z_in),
-                polar_xy(0.80, theta + da_s0, z_in),
-                polar_xy(0.80, theta + da_s0, z_in + z_sign * 0.032),
-                polar_xy(0.80, theta - da_s0, z_in + z_sign * 0.032),
+                polar_xy(0.90, theta - da_s0, z_in),
+                polar_xy(0.90, theta + da_s0, z_in),
+                polar_xy(0.90, theta + da_s0, z_in + z_sign * 0.015),
+                polar_xy(0.90, theta - da_s0, z_in + z_sign * 0.015),
             ];
             let strip_tip = [
-                polar_xy(1.28, theta - da_s1, z_out),
-                polar_xy(1.28, theta + da_s1, z_out),
-                polar_xy(1.28, theta + da_s1, z_out + z_sign * 0.028),
-                polar_xy(1.28, theta - da_s1, z_out + z_sign * 0.028),
+                polar_xy(1.18, theta - da_s1, z_out),
+                polar_xy(1.18, theta + da_s1, z_out),
+                polar_xy(1.18, theta + da_s1, z_out + z_sign * 0.013),
+                polar_xy(1.18, theta - da_s1, z_out + z_sign * 0.013),
             ];
             push_hexahedron(&mut mesh, strip_base, strip_tip, [rim_glow_hot; 6]);
         }
     }
 
-    // 4 compact cardinal structural clamps at 0°, 90°, 180°, 270°
+    // 4 minimal cardinal structural notches at 0°, 90°, 180°, 270°
     for i in 0..4 {
         let theta = (i as f32) * std::f32::consts::FRAC_PI_2;
-        let da0 = 0.105_f32;
-        let da1 = 0.078_f32;
+        let da0 = 0.052_f32;
+        let da1 = 0.036_f32;
         let clamp_in = [
-            polar_xy(0.94, theta - da0, -0.215),
-            polar_xy(0.94, theta + da0, -0.215),
-            polar_xy(0.94, theta + da0, 0.215),
-            polar_xy(0.94, theta - da0, 0.215),
+            polar_xy(0.96, theta - da0, -0.115),
+            polar_xy(0.96, theta + da0, -0.115),
+            polar_xy(0.96, theta + da0, 0.115),
+            polar_xy(0.96, theta - da0, 0.115),
         ];
         let clamp_out = [
-            polar_xy(1.14, theta - da1, -0.160),
-            polar_xy(1.14, theta + da1, -0.160),
-            polar_xy(1.14, theta + da1, 0.160),
-            polar_xy(1.14, theta - da1, 0.160),
+            polar_xy(1.07, theta - da1, -0.080),
+            polar_xy(1.07, theta + da1, -0.080),
+            polar_xy(1.07, theta + da1, 0.080),
+            polar_xy(1.07, theta - da1, 0.080),
         ];
         push_hexahedron(
             &mut mesh,
@@ -454,8 +454,9 @@ pub fn jumpgate_mesh() -> LitMesh {
 /// Sculpted X4 Superhighway Accelerator 3D mesh centered at origin, lying in
 /// the XY plane with portal normal along `+Z` and unit outer radius `1.0`.
 ///
-/// Features twin coaxial beveled accelerator rings offset along `±Z` connected
-/// by 3 tri-symmetric longitudinal truss ribs with emerald-teal inner emitter rails.
+/// Features twin slender coaxial beveled accelerator rings offset along `±Z`
+/// connected by 3 slim tri-symmetric longitudinal truss ribs with emerald-teal
+/// inner emitter rails.
 pub fn superhighway_mesh() -> LitMesh {
     let mut mesh = LitMesh {
         vertices: Vec::with_capacity(1600),
@@ -468,50 +469,50 @@ pub fn superhighway_mesh() -> LitMesh {
     let emit_soft = [0.30, 0.82, 0.74, 0.46];
     let emit_hot = [0.40, 0.92, 0.84, 0.18];
 
-    // Front coaxial accelerator ring (+Z = +0.29, outer r = 1.02, inner r = 0.76)
+    // Front coaxial accelerator ring (+Z = +0.25, outer r = 1.00, inner r = 0.86)
     let front_profile: [(f32, f32, [f32; 4]); 8] = [
-        (1.02, -0.072, hull_main),
-        (1.02, 0.072, hull_bevel),
-        (0.95, 0.130, hull_main),
-        (0.83, 0.130, emit_soft),
-        (0.76, 0.062, emit_hot),
-        (0.76, -0.062, emit_hot),
-        (0.83, -0.130, emit_soft),
-        (0.95, -0.130, hull_bevel),
+        (1.00, -0.042, hull_main),
+        (1.00, 0.042, hull_bevel),
+        (0.955, 0.078, hull_main),
+        (0.895, 0.078, emit_soft),
+        (0.860, 0.036, emit_hot),
+        (0.860, -0.036, emit_hot),
+        (0.895, -0.078, emit_soft),
+        (0.955, -0.078, hull_bevel),
     ];
-    push_beveled_ring(&mut mesh, 36, 0.29, &front_profile);
+    push_beveled_ring(&mut mesh, 36, 0.25, &front_profile);
 
-    // Rear coaxial accelerator ring (-Z = -0.29, slightly tapered outer r = 0.96, inner r = 0.74)
+    // Rear coaxial accelerator ring (-Z = -0.25, slightly tapered outer r = 0.95, inner r = 0.83)
     let rear_profile: [(f32, f32, [f32; 4]); 8] = [
-        (0.96, -0.068, hull_main),
-        (0.96, 0.068, hull_bevel),
-        (0.89, 0.120, hull_main),
-        (0.80, 0.120, emit_soft),
-        (0.74, 0.058, emit_hot),
-        (0.74, -0.058, emit_hot),
-        (0.80, -0.120, emit_soft),
-        (0.89, -0.120, hull_bevel),
+        (0.95, -0.040, hull_main),
+        (0.95, 0.040, hull_bevel),
+        (0.910, 0.072, hull_main),
+        (0.860, 0.072, emit_soft),
+        (0.830, 0.034, emit_hot),
+        (0.830, -0.034, emit_hot),
+        (0.860, -0.072, emit_soft),
+        (0.910, -0.072, hull_bevel),
     ];
-    push_beveled_ring(&mut mesh, 36, -0.29, &rear_profile);
+    push_beveled_ring(&mut mesh, 36, -0.25, &rear_profile);
 
-    // 3 sleek tri-symmetric longitudinal truss ribs at 90°, 210°, 330°
+    // 3 slim tri-symmetric longitudinal truss ribs at 90°, 210°, 330°
     for i in 0..3 {
         let theta = std::f32::consts::FRAC_PI_2 + (i as f32) * (std::f32::consts::TAU / 3.0);
-        let da_rib = 0.105_f32;
-        let da_tip = 0.055_f32;
+        let da_rib = 0.054_f32;
+        let da_tip = 0.026_f32;
 
-        // Main longitudinal outer keel bridging rear (-0.37) to front (+0.37)
+        // Slim longitudinal outer keel bridging rear (-0.31) to front (+0.31)
         let keel_rear = [
-            polar_xy(0.91, theta - da_rib, -0.37),
-            polar_xy(0.91, theta + da_rib, -0.37),
-            polar_xy(1.18, theta + da_rib * 0.72, -0.35),
-            polar_xy(1.18, theta - da_rib * 0.72, -0.35),
+            polar_xy(0.92, theta - da_rib, -0.31),
+            polar_xy(0.92, theta + da_rib, -0.31),
+            polar_xy(1.09, theta + da_rib * 0.70, -0.30),
+            polar_xy(1.09, theta - da_rib * 0.70, -0.30),
         ];
         let keel_front = [
-            polar_xy(0.95, theta - da_rib, 0.37),
-            polar_xy(0.95, theta + da_rib, 0.37),
-            polar_xy(1.22, theta + da_rib * 0.72, 0.35),
-            polar_xy(1.22, theta - da_rib * 0.72, 0.35),
+            polar_xy(0.95, theta - da_rib, 0.31),
+            polar_xy(0.95, theta + da_rib, 0.31),
+            polar_xy(1.12, theta + da_rib * 0.70, 0.30),
+            polar_xy(1.12, theta - da_rib * 0.70, 0.30),
         ];
         push_hexahedron(
             &mut mesh,
@@ -522,12 +523,12 @@ pub fn superhighway_mesh() -> LitMesh {
             ],
         );
 
-        // Forward tapered accelerator prong tip (+Z = +0.37 -> +0.53)
+        // Forward tapered accelerator prong tip (+Z = +0.31 -> +0.43)
         let prong_front_tip = [
-            polar_xy(0.98, theta - da_tip, 0.53),
-            polar_xy(0.98, theta + da_tip, 0.53),
-            polar_xy(1.15, theta + da_tip * 0.65, 0.50),
-            polar_xy(1.15, theta - da_tip * 0.65, 0.50),
+            polar_xy(0.97, theta - da_tip, 0.43),
+            polar_xy(0.97, theta + da_tip, 0.43),
+            polar_xy(1.07, theta + da_tip * 0.65, 0.41),
+            polar_xy(1.07, theta - da_tip * 0.65, 0.41),
         ];
         push_hexahedron(
             &mut mesh,
@@ -538,12 +539,12 @@ pub fn superhighway_mesh() -> LitMesh {
             ],
         );
 
-        // Rear tapered stabilizer tip (-Z = -0.37 -> -0.51)
+        // Rear tapered stabilizer tip (-Z = -0.31 -> -0.41)
         let prong_rear_tip = [
-            polar_xy(0.93, theta - da_tip, -0.51),
-            polar_xy(0.93, theta + da_tip, -0.51),
-            polar_xy(1.10, theta + da_tip * 0.65, -0.48),
-            polar_xy(1.10, theta - da_tip * 0.65, -0.48),
+            polar_xy(0.93, theta - da_tip, -0.41),
+            polar_xy(0.93, theta + da_tip, -0.41),
+            polar_xy(1.03, theta + da_tip * 0.65, -0.39),
+            polar_xy(1.03, theta - da_tip * 0.65, -0.39),
         ];
         push_hexahedron(
             &mut mesh,
@@ -554,19 +555,19 @@ pub fn superhighway_mesh() -> LitMesh {
             ],
         );
 
-        // Luminous emerald-teal inner accelerator emitter rail running between the twin rings
-        let da_rail = 0.048_f32;
+        // Slim emerald-teal inner accelerator emitter rail running between the twin rings
+        let da_rail = 0.024_f32;
         let rail_rear = [
-            polar_xy(0.81, theta - da_rail, -0.28),
-            polar_xy(0.81, theta + da_rail, -0.28),
-            polar_xy(0.91, theta + da_rail, -0.28),
-            polar_xy(0.91, theta - da_rail, -0.28),
+            polar_xy(0.87, theta - da_rail, -0.24),
+            polar_xy(0.87, theta + da_rail, -0.24),
+            polar_xy(0.92, theta + da_rail, -0.24),
+            polar_xy(0.92, theta - da_rail, -0.24),
         ];
         let rail_front = [
-            polar_xy(0.84, theta - da_rail, 0.28),
-            polar_xy(0.84, theta + da_rail, 0.28),
-            polar_xy(0.94, theta + da_rail, 0.28),
-            polar_xy(0.94, theta - da_rail, 0.28),
+            polar_xy(0.89, theta - da_rail, 0.24),
+            polar_xy(0.89, theta + da_rail, 0.24),
+            polar_xy(0.95, theta + da_rail, 0.24),
+            polar_xy(0.95, theta - da_rail, 0.24),
         ];
         push_hexahedron(&mut mesh, rail_rear, rail_front, [emit_hot; 6]);
     }

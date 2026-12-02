@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Foundations Map
+Comment=Live 2D galaxy map and 3D sector holotable for X4: Foundations
+Exec=foundations-map
+Icon=foundations-map
+Terminal=false
+Categories=Game;Utility;
+StartupWMClass=foundations-map
