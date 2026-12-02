@@ -475,6 +475,7 @@ pub fn parse_galaxy_from_game(game_dir: &Path, locale: u32) -> Result<Universe, 
                     faction: None,
                     name: gate_name,
                     rotation: Some(gate.rot),
+                    is_inactive: !static_active,
                     details,
                 });
             }
@@ -607,6 +608,7 @@ pub fn parse_galaxy_from_game(game_dir: &Path, locale: u32) -> Result<Universe, 
                     faction: None,
                     name: resolved,
                     rotation: None,
+                    is_inactive: false,
                     details: vec![("Macro".to_string(), macro_ref.clone())],
                 });
             }
@@ -636,6 +638,7 @@ pub fn parse_galaxy_from_game(game_dir: &Path, locale: u32) -> Result<Universe, 
                         faction: None,
                         name: resolved,
                         rotation: None,
+                        is_inactive: false,
                         details: vec![("Macro".to_string(), mac)],
                     });
                 }
@@ -723,6 +726,7 @@ pub fn parse_galaxy_from_game(game_dir: &Path, locale: u32) -> Result<Universe, 
                         faction: None,
                         name,
                         rotation: None,
+                        is_inactive: false,
                         details,
                     });
                 }
@@ -2393,6 +2397,7 @@ pub fn parse_sector_objects(path: &Path) -> Result<Vec<StaticObject>, ParseError
                                 faction,
                                 name,
                                 rotation: None,
+                                is_inactive: false,
                                 details: vec![],
                             });
                         }

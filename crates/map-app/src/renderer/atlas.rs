@@ -78,6 +78,7 @@ pub fn live_kind_label(kind: &LiveObjectKind) -> &'static str {
         LiveObjectKind::ShipLarge => "L Capital Ship",
         LiveObjectKind::ShipMedium => "Medium Ship",
         LiveObjectKind::ShipSmall => "Small Ship",
+        LiveObjectKind::ShipExtraSmall => "XS Ship / Drone",
     }
 }
 
@@ -124,7 +125,7 @@ pub fn classify_live(kind: LiveObjectKind, macro_name: &str, owner: Option<&str>
         }
         LiveObjectKind::ShipExtraLarge | LiveObjectKind::ShipLarge => IconId::Capital,
         LiveObjectKind::ShipMedium => IconId::Medium,
-        LiveObjectKind::ShipSmall => IconId::Small,
+        LiveObjectKind::ShipSmall | LiveObjectKind::ShipExtraSmall => IconId::Small,
     }
 }
 

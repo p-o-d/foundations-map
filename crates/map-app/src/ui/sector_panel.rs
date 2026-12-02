@@ -392,7 +392,9 @@ impl SectorPanel {
                         capitals.push((eid, label))
                     }
                     Some(LiveObjectKind::ShipMedium) => mediums.push((eid, label)),
-                    Some(LiveObjectKind::ShipSmall) => smalls.push((eid, label)),
+                    Some(LiveObjectKind::ShipSmall) | Some(LiveObjectKind::ShipExtraSmall) => {
+                        smalls.push((eid, label))
+                    }
                     None => {}
                 }
             }

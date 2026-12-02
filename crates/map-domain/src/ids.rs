@@ -1,3 +1,5 @@
+pub use crate::world::EntityId;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct SectorId(pub u32);
 

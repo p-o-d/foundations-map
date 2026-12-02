@@ -19,20 +19,23 @@ pub struct StaticObject {
     pub name: String,
     /// Gate orientation (pitch, yaw, roll) in degrees from zones.xml.
     pub rotation: Option<(f32, f32, f32)>,
+    /// Typed inactive/dormant flag (kept in sync with `"Status"` details).
+    pub is_inactive: bool,
     /// Free-form key→value properties for display.
     pub details: Vec<(String, String)>,
 }
 
 impl StaticObject {
     /// Returns `true` when this static object is marked inactive/dormant via
-    /// its `"Status"` detail entry (shared convention with 3D gate rendering).
+    /// its typed `is_inactive` flag or its `"Status"` detail entry.
     pub fn is_inactive(&self) -> bool {
-        self.details.iter().any(|(k, v)| {
-            k.eq_ignore_ascii_case("Status")
-                && (v.eq_ignore_ascii_case("Inactive")
-                    || v.eq_ignore_ascii_case("Dormant")
-                    || v.eq_ignore_ascii_case("Disabled"))
-        })
+        self.is_inactive
+            || self.details.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("Status")
+                    && (v.eq_ignore_ascii_case("Inactive")
+                        || v.eq_ignore_ascii_case("Dormant")
+                        || v.eq_ignore_ascii_case("Disabled"))
+            })
     }
 }
 
@@ -49,10 +52,12 @@ mod tests {
             faction: Some(FactionId(1)),
             name: "Argon Prime Trading Station".into(),
             rotation: None,
+            is_inactive: false,
             details: vec![],
         };
         assert_eq!(obj.kind, StaticObjectKind::Station);
         assert_eq!(obj.position.x, 100.0);
+        assert!(!obj.is_inactive());
     }
 
     #[test]
@@ -64,8 +69,10 @@ mod tests {
             faction: None,
             name: "Gate → Hatikvah".into(),
             rotation: None,
+            is_inactive: true,
             details: vec![],
         };
         assert!(gate.faction.is_none());
+        assert!(gate.is_inactive());
     }
 }

@@ -76,6 +76,9 @@ pub fn matched_sectors(
                 _ => &world.trade_stations,
             };
             for &eid in set {
+                if world.wreck_entities.contains(&eid) {
+                    continue;
+                }
                 if let Some(&sector) = world.sectors.get(&eid) {
                     out.entry(sector).or_default().push(FilterHit::Entity(eid));
                 }
@@ -104,6 +107,12 @@ pub fn matched_sectors(
                 if fid != ownerless {
                     continue;
                 }
+                if world.wreck_entities.contains(&eid) {
+                    continue;
+                }
+                if world.parent_of(eid).is_some() {
+                    continue;
+                }
                 match world.kinds.get(&eid) {
                     Some(LiveObjectKind::Station) | None => continue,
                     Some(_) => {}
@@ -113,6 +122,12 @@ pub fn matched_sectors(
                 }
             }
         }
+    }
+    for hits in out.values_mut() {
+        hits.sort_by(|a, b| match (a, b) {
+            (FilterHit::Entity(ea), FilterHit::Entity(eb)) => ea.cmp(eb),
+            _ => std::cmp::Ordering::Equal,
+        });
     }
     out
 }
@@ -225,5 +240,100 @@ mod tests {
 
         // No world ⇒ no live matches.
         assert!(matched_sectors(MapFilterMode::Wharfs, &u, None).is_empty());
+    }
+
+    #[test]
+    fn excludes_wrecks_and_docked_free_ships_and_sorts_deterministically() {
+        let mut u = uni();
+        u.faction_strings.insert("ownerless".into(), FactionId(9));
+        let mut w = World::new();
+
+        // Live wharf + wrecked wharf + live shipyard + wrecked shipyard + wrecked trade.
+        for &(id, wreck) in &[(300u64, false), (100u64, false), (200u64, true)] {
+            w.insert_entity(
+                id,
+                "Wharf".into(),
+                LiveObjectKind::Station,
+                None,
+                Vec3::ZERO,
+                SectorId(1),
+                None,
+                None,
+            );
+            w.wharf_stations.insert(id);
+            if wreck {
+                w.wreck_entities.insert(id);
+            }
+        }
+        w.insert_entity(
+            400,
+            "WreckedTrade".into(),
+            LiveObjectKind::Station,
+            None,
+            Vec3::ZERO,
+            SectorId(1),
+            None,
+            None,
+        );
+        w.trade_stations.insert(400);
+        w.wreck_entities.insert(400);
+
+        // Free ships: 2 live undocked (inserted out of order), 1 docked, 1 wrecked.
+        w.insert_entity(
+            502,
+            "FreeB".into(),
+            LiveObjectKind::ShipSmall,
+            Some(FactionId(9)),
+            Vec3::ZERO,
+            SectorId(1),
+            None,
+            None,
+        );
+        w.insert_entity(
+            501,
+            "FreeA".into(),
+            LiveObjectKind::ShipMedium,
+            Some(FactionId(9)),
+            Vec3::ZERO,
+            SectorId(1),
+            None,
+            None,
+        );
+        w.insert_entity(
+            503,
+            "DockedFree".into(),
+            LiveObjectKind::ShipExtraSmall,
+            Some(FactionId(9)),
+            Vec3::ZERO,
+            SectorId(1),
+            Some(100),
+            None,
+        );
+        w.insert_entity(
+            504,
+            "WreckedFree".into(),
+            LiveObjectKind::ShipLarge,
+            Some(FactionId(9)),
+            Vec3::ZERO,
+            SectorId(1),
+            None,
+            None,
+        );
+        w.wreck_entities.insert(504);
+
+        let wharfs = matched_sectors(MapFilterMode::Wharfs, &u, Some(&w));
+        assert_eq!(
+            wharfs[&SectorId(1)],
+            vec![FilterHit::Entity(100), FilterHit::Entity(300)]
+        );
+
+        let trades = matched_sectors(MapFilterMode::TradeStations, &u, Some(&w));
+        assert!(trades.is_empty());
+
+        let free = matched_sectors(MapFilterMode::FreeShips, &u, Some(&w));
+        assert_eq!(
+            free[&SectorId(1)],
+            vec![FilterHit::Entity(501), FilterHit::Entity(502)]
+        );
     }
 }

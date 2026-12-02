@@ -16,7 +16,6 @@ pub mod types;
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -63,7 +62,7 @@ pub fn parse_save(
 
     // Stage 3: rayon per-sector.
     let t_stage3 = Instant::now();
-    let bytes = Arc::new(scan_out.bytes);
+    let bytes = scan_out.bytes;
     let chunks = scan_out.chunks;
     let chunk_results: Vec<types::SectorChunkResult> = chunks
         .par_iter()
@@ -72,6 +71,8 @@ pub fn parse_save(
             sector_chunk::parse_sector_chunk_full(slice, &chunk.sector_macro)
         })
         .collect();
+    // Free the raw XML buffer before Stage 4 builds `World` to cut peak RSS.
+    drop(bytes);
     let stage3_ms = t_stage3.elapsed().as_millis();
 
     let chunk_count = chunk_results.len();
@@ -81,7 +82,7 @@ pub fn parse_save(
         entity_lists.push(cr.entities);
         gate_lists.push(cr.gates);
     }
-    let entity_count: usize = entity_lists.iter().map(Vec::len).sum();
+    let parsed_entities: usize = entity_lists.iter().map(Vec::len).sum();
 
     // Stage 4: merge.
     let t_stage4 = Instant::now();
@@ -92,19 +93,24 @@ pub fn parse_save(
         faction_strings,
         next_faction_id,
     );
-    merge::merge_gates(&mut world, gate_lists);
+    merge::merge_gates(&mut world, gate_lists, zone_positions);
     let stage4_ms = t_stage4.elapsed().as_millis();
 
+    let merged_entities = world.names.len();
+    let dropped_unmapped = world.unmapped_sector_entities;
     let total_ms = t_total.elapsed().as_millis();
     eprintln!(
-        "[parse] stage1+2={}ms stage3={}ms stage4={}ms total={}ms chunks={} entities={} gates={}",
+        "[parse] stage1+2={}ms stage3={}ms stage4={}ms total={}ms chunks={} parsed_entities={} merged_entities={} dropped_unmapped={} gates={} live_gates={}",
         stage12_ms,
         stage3_ms,
         stage4_ms,
         total_ms,
         chunk_count,
-        entity_count,
-        world.gate_states.len()
+        parsed_entities,
+        merged_entities,
+        dropped_unmapped,
+        world.gate_states.len(),
+        world.live_gates.len()
     );
     eprintln!(
         "[parse] wharfs={} shipyards={} trade_stations={}",
