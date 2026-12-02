@@ -182,6 +182,82 @@ pub fn detect_save_dir(manual_override: Option<&Path>) -> Option<ResolvedPath> {
     })
 }
 
+/// Resolve the X4 user profile directory (`<Egosoft/X4/[id]>` or `<Egosoft/X4>`
+/// for DRM-free/GOG installs) containing `content.xml` and user `extensions/`.
+///
+/// When `save_dir` is `Some`:
+/// - `.../Egosoft/X4/<id>/save` (or `.../save`) -> parent `<Egosoft/X4/<id>>`
+/// - `.../Egosoft/X4/<id>` (containing `save/`, `content.xml`, or `config.xml`) -> itself
+/// - `.../Egosoft/X4` (parent of `<id>/save/`) -> active `<id>` profile dir
+///
+/// When `save_dir` is `None`, auto-detects via [`detect_save_dir`].
+pub fn detect_profile_dir(save_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = save_dir {
+        return profile_dir_from_path(dir);
+    }
+    let detected = detect_save_dir(None)?;
+    profile_dir_from_path(&detected.path)
+}
+
+fn profile_dir_from_path(dir: &Path) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+
+    // 1. Direct `.../save` folder -> sibling profile dir is its parent.
+    if dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("save"))
+    {
+        return dir.parent().filter(|p| p.is_dir()).map(Path::to_path_buf);
+    }
+
+    // 2. Already the profile folder (contains `save/`, `content.xml`, or `config.xml`).
+    if dir.join("save").is_dir()
+        || has_child_file_ci(dir, "content.xml")
+        || has_child_file_ci(dir, "config.xml")
+    {
+        return Some(dir.to_path_buf());
+    }
+
+    // 3. Parent root like `Egosoft/X4` containing `<id>/save/`.
+    let nested = collect_save_dirs_under_root(dir);
+    if !nested.is_empty() {
+        let save = newest_save_across_dirs(&nested)
+            .map(|(_, d)| d)
+            .unwrap_or_else(|| nested[0].clone());
+        return save.parent().filter(|p| p.is_dir()).map(Path::to_path_buf);
+    }
+
+    // 4. Custom save subfolder whose parent holds profile metadata.
+    if let Some(parent) = dir.parent()
+        && (has_child_file_ci(parent, "content.xml") || has_child_file_ci(parent, "config.xml"))
+    {
+        return Some(parent.to_path_buf());
+    }
+
+    None
+}
+
+fn has_child_file_ci(dir: &Path, filename: &str) -> bool {
+    if dir.join(filename).is_file() {
+        return true;
+    }
+    std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            let p = e.path();
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(filename))
+        })
+}
+
 /// Find the newest X4 savegame file inside a specific directory.
 pub fn find_latest_save_in_dir(dir: &Path) -> Option<PathBuf> {
     let mut best: Option<(SystemTime, PathBuf)> = None;
@@ -667,24 +743,56 @@ fn detect_linux_heroic_gog() -> Option<PathBuf> {
     None
 }
 
-/// Extract `"install_path"` values from a Heroic `installed.json` snippet and
-/// return the first path whose directory name references X4 or passes validation.
+/// Extract `"install_path"` values from a Heroic `installed.json` snippet.
+///
+/// Prefers the first path that passes [`is_valid_game_dir`]; if none exists on
+/// disk, falls back to the first path whose directory name references `"x4"`.
+/// Never aborts early on a false-positive `"x4"` substring when a valid X4
+/// directory appears later in the JSON.
 #[cfg(any(target_os = "linux", test))]
 fn extract_heroic_install_path(json_text: &str) -> Option<PathBuf> {
     let key = "\"install_path\"";
     let mut rest = json_text;
+    let mut fallback_x4: Option<PathBuf> = None;
+
     while let Some(idx) = rest.find(key) {
         rest = &rest[idx + key.len()..];
-        let after_colon = rest.trim_start().strip_prefix(':')?.trim_start();
-        let after_quote = after_colon.strip_prefix('"')?;
-        let end = after_quote.find('"')?;
+        let Some(after_colon) = rest.trim_start().strip_prefix(':') else {
+            continue;
+        };
+        let Some(after_quote) = after_colon.trim_start().strip_prefix('"') else {
+            continue;
+        };
+        let Some(end) = find_unescaped_quote(after_quote) else {
+            break;
+        };
         let raw = unescape_vdf_string(&after_quote[..end]);
         let p = PathBuf::from(&raw);
-        let low = raw.to_ascii_lowercase();
-        if low.contains("x4") || is_valid_game_dir(&p) {
+        if is_valid_game_dir(&p) {
             return Some(p);
         }
+        if fallback_x4.is_none() && raw.to_ascii_lowercase().contains("x4") {
+            fallback_x4 = Some(p);
+        }
         rest = &after_quote[end + 1..];
+    }
+
+    fallback_x4
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn find_unescaped_quote(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return Some(i);
+        }
+        i += 1;
     }
     None
 }
@@ -804,10 +912,45 @@ pub fn detect_locale(game_dir: &Path) -> u32 {
 }
 
 fn detect_locale_inner(game_dir: &Path) -> Option<u32> {
-    let steam_root = find_steam_root(game_dir)?;
+    // 1. Direct parent Steam root (<steam_root>/steamapps/common/X4 Foundations).
+    if let Some(root) = game_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        && root.join("userdata").exists()
+        && let Some(id) = detect_locale_in_steam_root(root)
+    {
+        return Some(id);
+    }
+
+    // 2. GOG / DRM-free <game_dir>/lang.dat fallback (also checked before
+    //    unrelated system Steam roots so GOG installs are not hijacked by Steam).
+    if let Some(id) = read_lang_dat(game_dir) {
+        return Some(id);
+    }
+
+    // 3. Secondary Steam library: search known Steam roots for userdata.
+    for root in steam_roots() {
+        if root.join("userdata").exists()
+            && let Some(id) = detect_locale_in_steam_root(&root)
+        {
+            return Some(id);
+        }
+    }
+
+    None
+}
+
+fn detect_locale_in_steam_root(steam_root: &Path) -> Option<u32> {
     let userdata = steam_root.join("userdata");
-    for entry in std::fs::read_dir(&userdata).ok()?.flatten() {
-        let localconfig = entry.path().join("config").join("localconfig.vdf");
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(&userdata)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+    for entry in entries {
+        let localconfig = entry.join("config").join("localconfig.vdf");
         let Ok(content) = std::fs::read_to_string(&localconfig) else {
             continue;
         };
@@ -818,19 +961,29 @@ fn detect_locale_inner(game_dir: &Path) -> Option<u32> {
     None
 }
 
-fn find_steam_root(game_dir: &Path) -> Option<PathBuf> {
-    // game_dir = <steam_root>/steamapps/common/X4 Foundations  (3 levels up)
-    if let Some(root) = game_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent())
-        && root.join("userdata").exists()
-    {
-        return Some(root.to_path_buf());
-    }
-    steam_roots()
-        .into_iter()
-        .find(|p| p.join("userdata").exists())
+/// Read GOG / DRM-free `<game_dir>/lang.dat` (case-insensitive) containing a
+/// numeric X4 locale ID (e.g. `49` for German, `44` for English).
+fn read_lang_dat(game_dir: &Path) -> Option<u32> {
+    let direct = game_dir.join("lang.dat");
+    let path = if direct.is_file() {
+        direct
+    } else {
+        std::fs::read_dir(game_dir)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("lang.dat"))
+            })?
+    };
+    let raw = std::fs::read(&path).ok()?;
+    let stripped = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+    let text = std::str::from_utf8(stripped).ok()?.trim();
+    let id = text.parse::<u32>().ok()?;
+    (id > 0).then_some(id)
 }
 
 /// Scan localconfig.vdf text for the X4 (app 392160) language hex blob.
@@ -908,16 +1061,20 @@ fn steam_language_to_locale_id(lang: &str) -> u32 {
     }
 }
 
-/// Enumerate locale IDs the installed game ships, by scanning the cat archive
-/// for `t/0001-lNNN.xml` filenames. Returns IDs sorted ascending, deduped.
+/// Enumerate locale IDs the installed game ships, using metadata-only VFS
+/// indexing (`t/0001-lNNN.xml`, case-insensitive, ZERO `.dat` payload I/O).
+/// Returns IDs sorted ascending, deduped.
 /// Empty Vec if the game dir has no locale files or cannot be read.
 pub fn list_available_locales(game_dir: &Path) -> Vec<u32> {
-    let files = crate::cat_reader::list_files_matching(game_dir, "t/0001-l", ".xml");
+    let vfs = crate::vfs::VfsIndex::build(game_dir, None, None);
+    let paths = vfs.list_paths_matching("t/", ".xml");
     let mut ids: Vec<u32> = Vec::new();
-    for (path, _data) in files {
-        // Path looks like "t/0001-l044.xml" — extract the digits after `-l`.
-        if let Some(after_l) = path.rsplit_once("-l").map(|(_, b)| b)
-            && let Some(num) = after_l.strip_suffix(".xml")
+    for path in paths {
+        // Normalized path is lowercase, e.g. "t/0001-l044.xml" -> extract digits after `t/0001-l`.
+        if let Some(rest) = path.strip_prefix("t/0001-l")
+            && let Some(num) = rest.strip_suffix(".xml")
+            && !num.is_empty()
+            && num.bytes().all(|b| b.is_ascii_digit())
             && let Ok(id) = num.parse::<u32>()
             && !ids.contains(&id)
         {
@@ -1103,6 +1260,118 @@ mod tests {
             extract_heroic_install_path(json),
             Some(PathBuf::from("/home/user/Games/Heroic/X4 Foundations"))
         );
+    }
+
+    #[test]
+    fn extract_heroic_install_path_does_not_abort_on_invalid_x4_substring() {
+        let tmp = tempfile::tempdir().unwrap();
+        let valid_dir = tmp.path().join("RealGameDir");
+        std::fs::create_dir_all(&valid_dir).unwrap();
+        std::fs::write(valid_dir.join("01.cat"), b"").unwrap();
+        std::fs::write(valid_dir.join("01.dat"), b"").unwrap();
+
+        let valid_str = valid_dir.to_string_lossy().replace('\\', "\\\\");
+        let json = format!(
+            r#"{{ "installed": [
+                {{ "appName": "999", "install_path": "/nonexistent/Hex4-Demo" }},
+                {{ "appName": "1298921744", "install_path": "{valid_str}" }}
+            ] }}"#
+        );
+        assert_eq!(extract_heroic_install_path(&json), Some(valid_dir));
+    }
+
+    #[test]
+    fn detect_profile_dir_resolves_save_profile_and_root_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let x4_root = tmp.path().join("Egosoft").join("X4");
+        let profile = x4_root.join("41248652");
+        let save = profile.join("save");
+        std::fs::create_dir_all(&save).unwrap();
+        std::fs::write(profile.join("content.xml"), b"<content/>").unwrap();
+        std::fs::write(save.join("quicksave.xml.gz"), b"fake").unwrap();
+
+        assert_eq!(
+            detect_profile_dir(Some(&save)).as_deref(),
+            Some(profile.as_path())
+        );
+        assert_eq!(
+            detect_profile_dir(Some(&profile)).as_deref(),
+            Some(profile.as_path())
+        );
+        assert_eq!(
+            detect_profile_dir(Some(&x4_root)).as_deref(),
+            Some(profile.as_path())
+        );
+        assert!(detect_profile_dir(Some(&tmp.path().join("does_not_exist"))).is_none());
+
+        // GOG / DRM-free layout: Egosoft/X4/save -> Egosoft/X4.
+        let gog_root = tmp.path().join("GogProfile").join("X4");
+        let gog_save = gog_root.join("save");
+        std::fs::create_dir_all(&gog_save).unwrap();
+        assert_eq!(
+            detect_profile_dir(Some(&gog_save)).as_deref(),
+            Some(gog_root.as_path())
+        );
+    }
+
+    #[test]
+    fn list_available_locales_uses_vfs_metadata_case_insensitively() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = tmp.path();
+
+        // Mixed-case cat entries + unrelated t/0002 file.
+        let cat = "T/0001-L049.XML 4 0 0\nt/0001-l044.xml 4 0 0\nt/0002-l033.xml 4 0 0\n";
+        std::fs::write(game.join("01.cat"), cat).unwrap();
+        std::fs::write(game.join("01.dat"), b"0123456789ab").unwrap();
+
+        // Loose locale file in game_dir/t/.
+        std::fs::create_dir_all(game.join("t")).unwrap();
+        std::fs::write(game.join("t/0001-l380.xml"), b"<language/>").unwrap();
+
+        // Locale added by an active extension.
+        let ext = game.join("extensions/ru_patch");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(ext.join("content.xml"), r#"<content id="ru_patch"/>"#).unwrap();
+        std::fs::write(ext.join("ext_01.cat"), "t/0001-l007.xml 2 0 0\n").unwrap();
+        std::fs::write(ext.join("ext_01.dat"), b"ok").unwrap();
+
+        assert_eq!(list_available_locales(game), vec![7, 44, 49, 380]);
+    }
+
+    #[test]
+    fn detect_locale_supports_gog_lang_dat_and_sorted_steam_userdata() {
+        // 1. GOG <game_dir>/lang.dat fallback (with UTF-8 BOM + whitespace).
+        let gog_tmp = tempfile::tempdir().unwrap();
+        let mut lang_dat = vec![0xEF, 0xBB, 0xBF];
+        lang_dat.extend_from_slice(b" 49 \r\n");
+        std::fs::write(gog_tmp.path().join("LANG.DAT"), &lang_dat).unwrap();
+        assert_eq!(detect_locale(gog_tmp.path()), 49);
+
+        // 2. Steam userdata entries sorted deterministically.
+        let steam_tmp = tempfile::tempdir().unwrap();
+        let game_dir = steam_tmp.path().join("steamapps/common/X4 Foundations");
+        std::fs::create_dir_all(&game_dir).unwrap();
+
+        // Binary VDF helper: 0x01 + "language\0" + "<lang>\0"
+        let make_vdf = |lang: &str| {
+            let mut blob = vec![0x00, 0x01];
+            blob.extend_from_slice(b"language\x00");
+            blob.extend_from_slice(lang.as_bytes());
+            blob.push(0x00);
+            let hex: String = blob.iter().map(|b| format!("{b:02x}")).collect();
+            format!("\"392160\"\t\"{hex}\"\n")
+        };
+
+        // Account "100" has German (49), account "200" has Russian (7).
+        // Sorting ensures "100" is always checked before "200".
+        let acc1 = steam_tmp.path().join("userdata/100/config");
+        let acc2 = steam_tmp.path().join("userdata/200/config");
+        std::fs::create_dir_all(&acc1).unwrap();
+        std::fs::create_dir_all(&acc2).unwrap();
+        std::fs::write(acc1.join("localconfig.vdf"), make_vdf("german")).unwrap();
+        std::fs::write(acc2.join("localconfig.vdf"), make_vdf("russian")).unwrap();
+
+        assert_eq!(detect_locale(&game_dir), 49);
     }
 
     #[test]
