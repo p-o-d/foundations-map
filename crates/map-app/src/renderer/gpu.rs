@@ -14,7 +14,14 @@
 //!      crosshair/dot rings vs below-plane hollow tactical diamonds) +
 //!      volumetric camera-facing elevation ribbon beams (solid + ticks above,
 //!      precision-dashed below, animated scan-pulse on selection).
+//!   5. Sculpted lit 3D Jumpgate, Superhighway accelerator, and directional
+//!      transit chevron meshes (Reversed-Z depth write + Fresnel rim shading).
+//!   6. Reversed-Z depth-tested 3D event-horizon portal vortex discs and
+//!      horizontal 3D approach-lane ribbons.
 
+use crate::renderer::mesh::{
+    LitMesh, LitVertex, jumpgate_mesh, superhighway_mesh, transit_chevron_mesh,
+};
 use bytemuck::{Pod, Zeroable};
 use eframe::egui_wgpu;
 use eframe::egui_wgpu::wgpu;
@@ -24,6 +31,8 @@ const MSAA_SAMPLES: u32 = 4;
 const MAX_STEM_INSTANCES: usize = 16_384;
 const MAX_FOOT_INSTANCES: usize = 8_192;
 const MAX_HALO_INSTANCES: usize = 1_024;
+const MAX_GATE_MESH_INSTANCES: usize = 512;
+const MAX_PORTAL_INSTANCES: usize = 512;
 
 /// Compute three clean, human-readable concentric radar ring radii (in world km)
 /// tailored to `sector_radius` so both the GPU range rings and projected 2D
@@ -128,6 +137,40 @@ pub struct HaloInstance {
     pub _pad: [f32; 2],
 }
 
+/// One instanced sculpted 3D gate, superhighway, or transit chevron mesh
+/// oriented with an explicit orthonormal 3D basis `(basis_x, basis_y, basis_z)`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct GateMeshInstance {
+    pub pos: [f32; 3],
+    pub scale: f32,
+    pub basis_x: [f32; 3],
+    pub kind: f32, // 0.0 = jumpgate, 1.0 = superhighway, 2.0 = transit chevron
+    pub basis_y: [f32; 3],
+    pub highlight: f32, // 0.0 = normal, 0.5 = hovered, 1.0 = selected
+    pub basis_z: [f32; 3],
+    pub emissive_mul: f32, // 1.0 = normal, > 1.0 = boosted glow
+    pub tint: [f32; 4],    // RGB tint + A intensity
+}
+
+/// One instanced 3D gate event-horizon portal disc or horizontal approach-lane ribbon.
+/// - `kind == 0.0`: swirling cobalt-cyan Jumpgate event-horizon vortex disc in gate XY plane
+/// - `kind == 1.0`: pulsing emerald-teal Superhighway energy aperture in gate XY plane
+/// - `kind == 2.0`: translucent 3D horizontal approach-lane ribbon extending outward from gate
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct PortalInstance {
+    pub pos: [f32; 3],
+    pub radius: f32,
+    pub basis_x: [f32; 3],
+    pub kind: f32,
+    pub basis_y: [f32; 3],
+    pub phase: f32,
+    pub tint: [f32; 4],
+    pub highlight: f32,
+    pub _pad: [f32; 3],
+}
+
 /// Per-frame parameters passed from `SectorView3D` into the wgpu callback.
 pub struct SceneParams {
     pub vp_rev_z: Mat4,
@@ -147,6 +190,10 @@ pub struct SceneParams {
     pub stems: Vec<StemInstance>,
     pub feet: Vec<FootInstance>,
     pub halos: Vec<HaloInstance>,
+    pub jumpgate_instances: Vec<GateMeshInstance>,
+    pub superhighway_instances: Vec<GateMeshInstance>,
+    pub chevron_instances: Vec<GateMeshInstance>,
+    pub portals: Vec<PortalInstance>,
     pub viewport_px: [u32; 2],
 }
 
@@ -437,12 +484,12 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
             alpha = rings_a + alpha * (1.0 - rings_a);
         }
 
-        // X4-inspired Sector Boundary Hexagon with subtle faction glow
+        // X4-inspired Sector Boundary Hexagon with subtle faction edge
         let hs = hex_sdf(rel, hex_r);
         let h_fw = max(fwidth(hs), 1e-4);
         let hex_edge = (1.0 - smoothstep(0.9 * h_fw, 2.3 * h_fw, abs(hs))) * horizon_fade;
-        let hex_glow = exp(-abs(hs) / (sec_r * 0.035)) * 0.16 * horizon_fade;
-        let hex_a = clamp(hex_edge * 0.74 + hex_glow, 0.0, 0.86);
+        let hex_glow = exp(-abs(hs) / (sec_r * 0.024)) * 0.075 * horizon_fade;
+        let hex_a = clamp(hex_edge * 0.72 + hex_glow, 0.0, 0.80);
         if (hex_a > 0.001) {
             let hex_tint = mix(vec3<f32>(0.22, 0.74, 0.97), u.faction_tint.rgb, 0.48);
             pm_rgb = hex_tint * hex_a + pm_rgb * (1.0 - hex_a);
@@ -455,11 +502,11 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
         let sel_rel = v.world_xz - u.selected_pos.xz;
         let sel_dist = length(sel_rel);
         let base_r = max(u.selected_pos.w, 2.0);
-        let pulse = 1.0 + 0.08 * sin(u.cam_forward.w * 3.5);
-        let sr_inner = ring_line(sel_dist, base_r * 0.65, 1.5);
-        let sr_outer = ring_line(sel_dist, base_r * 1.15 * pulse, 1.3);
-        let sr_glow = exp(-abs(sel_dist - base_r * 0.65) / (base_r * 0.35)) * 0.30;
-        let sel_a = clamp(sr_inner * 0.92 + sr_outer * 0.62 + sr_glow, 0.0, 0.95);
+        let pulse = 1.0 + 0.06 * sin(u.cam_forward.w * 3.5);
+        let sr_inner = ring_line(sel_dist, base_r * 0.65, 1.4);
+        let sr_outer = ring_line(sel_dist, base_r * 1.15 * pulse, 1.15);
+        let sr_glow = exp(-abs(sel_dist - base_r * 0.65) / (base_r * 0.28)) * 0.16;
+        let sel_a = clamp(sr_inner * 0.88 + sr_outer * 0.54 + sr_glow, 0.0, 0.92);
         if (sel_a > 0.001) {
             let sel_col = vec3<f32>(0.984, 0.749, 0.141); // theme::SELECTION amber-gold
             pm_rgb = sel_col * sel_a + pm_rgb * (1.0 - sel_a);
@@ -682,11 +729,11 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
     let taper = select(mix(0.70, 1.04, t), 0.94, is_below);
     let u_t = u_raw / taper;
 
-    // Anti-aliased Gaussian luminous core + soft outer holographic aura + white-hot filament
-    let core = exp(-u_t * u_t * 9.0);
-    let aura = exp(-u_t * u_t * 2.2) * 0.42;
-    let filament = exp(-u_t * u_t * 28.0);
-    let edge_fade = 1.0 - smoothstep(0.82, 1.0, abs(u_raw));
+    // Anti-aliased Gaussian luminous core + restrained outer aura + crisp technical filament
+    let core = exp(-u_t * u_t * 10.5);
+    let aura = exp(-u_t * u_t * 3.6) * 0.20;
+    let filament = exp(-u_t * u_t * 30.0);
+    let edge_fade = 1.0 - smoothstep(0.80, 1.0, abs(u_raw));
 
     // Precision world-space altitude tick-marks on above-ecliptic stations, gates & selected targets
     let tick_step = select(select(10.0, 20.0, elev_abs > 90.0), 50.0, elev_abs > 220.0);
@@ -716,11 +763,11 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
     let scan_pulse = select(0.0, exp(-scan_d * scan_d * 52.0), is_sel);
     let scan_shimmer = select(0.0, 0.10 * (0.5 + 0.5 * sin(t * 15.0 - time * 5.0)), is_sel);
 
-    // Subtle luminous base flare where above-ecliptic beams seat into their ecliptic foot anchor
-    let base_flare = select(exp(-t * 14.0) * 0.20, 0.0, is_below);
+    // Subtle base seating where above-ecliptic beams meet their ecliptic foot anchor
+    let base_flare = select(exp(-t * 16.0) * 0.11, 0.0, is_below);
 
-    let beam_profile = (core * (1.0 + scan_pulse * 0.65)
-        + aura * (1.0 + scan_pulse * 0.85 + scan_shimmer)) * edge_fade;
+    let beam_profile = (core * (1.0 + scan_pulse * 0.45)
+        + aura * (1.0 + scan_pulse * 0.45 + scan_shimmer)) * edge_fade;
     let total_shape = clamp(beam_profile + tick * (1.0 - core * 0.45), 0.0, 1.0);
     let v_alpha = mix(alpha_bot, alpha_top, pow(t, 0.80)) + base_flare * alpha_bot;
     let top_soft = smoothstep(1.0, 0.94, t);
@@ -901,6 +948,332 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+const GATE_MESH_SHADER: &str = r#"
+struct FrameUniforms {
+    vp: mat4x4<f32>,
+    eye: vec4<f32>,
+    cam_right: vec4<f32>,
+    cam_up: vec4<f32>,
+    cam_forward: vec4<f32>,
+    sector_center: vec4<f32>,
+    faction_tint: vec4<f32>,
+    flags: vec4<f32>,
+    selected_pos: vec4<f32>,
+    ring_radii: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> u: FrameUniforms;
+
+struct VertIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) col: vec4<f32>,
+}
+
+struct InstIn {
+    @location(3) inst_pos: vec3<f32>,
+    @location(4) inst_scale: f32,
+    @location(5) basis_x: vec3<f32>,
+    @location(6) inst_kind: f32,
+    @location(7) basis_y: vec3<f32>,
+    @location(8) highlight: f32,
+    @location(9) basis_z: vec3<f32>,
+    @location(10) emissive_mul: f32,
+    @location(11) inst_tint: vec4<f32>,
+}
+
+struct VOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) col: vec4<f32>,
+    @location(3) tint: vec4<f32>,
+    @location(4) params: vec4<f32>, // x = kind, y = highlight, z = emissive_mul
+}
+
+fn to_output_space(srgb: vec3<f32>, is_srgb: f32) -> vec3<f32> {
+    if (is_srgb > 0.5) {
+        return pow(max(srgb, vec3<f32>(0.0)), vec3<f32>(2.2));
+    }
+    return srgb;
+}
+
+@vertex
+fn vs(v: VertIn, inst: InstIn) -> VOut {
+    let local_world = inst.basis_x * v.pos.x + inst.basis_y * v.pos.y + inst.basis_z * v.pos.z;
+    let world_pos = inst.inst_pos + local_world * inst.inst_scale;
+    let world_n = normalize(
+        inst.basis_x * v.normal.x + inst.basis_y * v.normal.y + inst.basis_z * v.normal.z
+    );
+    return VOut(
+        u.vp * vec4<f32>(world_pos, 1.0),
+        world_pos,
+        world_n,
+        v.col,
+        inst.inst_tint,
+        vec4<f32>(inst.inst_kind, inst.highlight, inst.emissive_mul, 0.0),
+    );
+}
+
+@fragment
+fn fs(v: VOut) -> @location(0) vec4<f32> {
+    let N = normalize(v.world_normal);
+    let to_eye = u.eye.xyz - v.world_pos;
+    let V = normalize(to_eye);
+
+    let time = u.cam_forward.w;
+    let kind = v.params.x;
+    let highlight = v.params.y;
+    let emissive_mul = max(v.params.z, 0.25);
+    let is_chevron = kind > 1.5;
+    let is_selected = highlight > 0.75;
+    let sel_pulse = select(1.0, 0.95 + 0.07 * sin(time * 3.8), is_selected);
+
+    // Precision architectural lighting rig (matte/brushed gunmetal-titanium response)
+    let L_key = normalize(vec3<f32>(0.46, 0.78, 0.42));
+    let L_fill = normalize(vec3<f32>(-0.62, -0.32, -0.71));
+    let ndl_key = max(dot(N, L_key), 0.0);
+    let ndl_fill = max(dot(N, L_fill), 0.0);
+
+    let H = normalize(L_key + V);
+    let spec = pow(max(dot(N, H), 0.0), 26.0) * 0.38;
+    let fresnel = pow(1.0 - clamp(abs(dot(N, V)), 0.0, 1.0), 3.0);
+
+    let hemi = mix(vec3<f32>(0.10, 0.13, 0.20), vec3<f32>(0.26, 0.34, 0.46), N.y * 0.5 + 0.5);
+    let key_col = vec3<f32>(0.96, 0.98, 1.0) * 0.92;
+    let fill_col = vec3<f32>(0.32, 0.48, 0.72) * 0.34;
+
+    let emissive = clamp(1.0 - v.col.a, 0.0, 1.0);
+
+    var rgb = vec3<f32>(0.0);
+    if (is_chevron) {
+        // Sculpted 3D transit chevron prism: crisp brushed faceted shading in gate tint
+        let facet_shade = 0.52 + 0.48 * ndl_key + 0.16 * ndl_fill;
+        let luma = dot(v.col.rgb, vec3<f32>(0.30, 0.59, 0.11));
+        let base_chev = mix(v.tint.rgb * 0.42, v.tint.rgb, clamp(luma * 1.08, 0.22, 1.0));
+        let edge_lift = mix(v.tint.rgb, vec3<f32>(0.94, 0.97, 1.0), 0.42);
+        rgb = base_chev * facet_shade * (0.86 + 0.22 * emissive) * emissive_mul * sel_pulse
+            + edge_lift * (spec * 0.42 + fresnel * (0.20 + 0.24 * highlight));
+    } else {
+        // Brushed dark gunmetal-titanium hull + restrained recessed technical emitter accents
+        let hull_tint_mix = select(0.05, 0.18, highlight > 0.25);
+        let albedo = mix(v.col.rgb, v.tint.rgb, hull_tint_mix);
+        let shaded_hull = albedo * (hemi + key_col * ndl_key + fill_col * ndl_fill)
+            + mix(vec3<f32>(0.78, 0.86, 0.95), v.tint.rgb, 0.22) * spec;
+
+        // Recessed inner emitter strip shifts cleanly into instance tint on select/hover
+        let accent_col = mix(v.col.rgb, v.tint.rgb, select(0.42, 0.82, highlight > 0.25));
+        let accent_lit = accent_col * (0.76 + 0.26 * ndl_key + 0.18 * spec) * emissive_mul * sel_pulse;
+
+        // Subtle, restrained grazing-angle Fresnel rim highlight (serious architectural feel)
+        let rim_strength = (0.20 + 0.34 * highlight) * sel_pulse;
+        let rim_glow = v.tint.rgb * fresnel * rim_strength;
+
+        rgb = mix(shaded_hull, accent_lit, emissive) + rim_glow * (1.0 - emissive * 0.45);
+    }
+
+    rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.08));
+    return vec4<f32>(to_output_space(rgb, u.faction_tint.w), 1.0);
+}
+"#;
+
+const PORTAL_VORTEX_SHADER: &str = r#"
+struct FrameUniforms {
+    vp: mat4x4<f32>,
+    eye: vec4<f32>,
+    cam_right: vec4<f32>,
+    cam_up: vec4<f32>,
+    cam_forward: vec4<f32>,
+    sector_center: vec4<f32>,
+    faction_tint: vec4<f32>,
+    flags: vec4<f32>,
+    selected_pos: vec4<f32>,
+    ring_radii: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> u: FrameUniforms;
+
+struct InstIn {
+    @location(0) inst_pos: vec3<f32>,
+    @location(1) inst_radius: f32,
+    @location(2) basis_x: vec3<f32>,
+    @location(3) inst_kind: f32,
+    @location(4) basis_y: vec3<f32>,
+    @location(5) phase: f32,
+    @location(6) inst_tint: vec4<f32>,
+    @location(7) highlight: f32,
+}
+
+struct VOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) local: vec2<f32>,
+    @location(1) tint: vec4<f32>,
+    @location(2) params: vec4<f32>, // x = kind, y = phase, z = highlight
+}
+
+fn to_output_space(srgb: vec3<f32>, is_srgb: f32) -> vec3<f32> {
+    if (is_srgb > 0.5) {
+        return pow(max(srgb, vec3<f32>(0.0)), vec3<f32>(2.2));
+    }
+    return srgb;
+}
+
+@vertex
+fn vs(@builtin(vertex_index) vid: u32, inst: InstIn) -> VOut {
+    var quad = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 1.0, -1.0),
+        vec2<f32>( 1.0,  1.0),
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 1.0,  1.0),
+        vec2<f32>(-1.0,  1.0),
+    );
+    let q = quad[vid];
+    var world = inst.inst_pos;
+    if (inst.inst_kind < 1.5) {
+        // Portal event-horizon disc directly in the gate's XY plane
+        world = inst.inst_pos + (inst.basis_x * q.x + inst.basis_y * q.y) * inst.inst_radius;
+    } else {
+        // 3D horizontal approach-lane ribbon extending outward from the gate rim
+        let t = q.y * 0.5 + 0.5;
+        world = inst.inst_pos
+            + inst.basis_x * (q.x * inst.inst_radius * 0.62)
+            + inst.basis_y * ((0.72 + t * 2.85) * inst.inst_radius);
+    }
+    return VOut(
+        u.vp * vec4<f32>(world, 1.0),
+        q,
+        inst.inst_tint,
+        vec4<f32>(inst.inst_kind, inst.phase, inst.highlight, 0.0),
+    );
+}
+
+@fragment
+fn fs(v: VOut) -> @location(0) vec4<f32> {
+    // Compute screen-space derivatives in uniform control flow
+    let r = length(v.local);
+    let fw_r = max(fwidth(r), 0.014);
+    let fw_u = max(fwidth(v.local.x), 0.014);
+    let t_lane = v.local.y * 0.5 + 0.5;
+    let fw_t = max(fwidth(t_lane), 0.014);
+
+    let time = u.cam_forward.w;
+    let kind = v.params.x;
+    let phase = v.params.y;
+    let highlight = v.params.z;
+
+    if (kind < 0.5) {
+        // Jumpgate: crisp low-opacity cobalt-cyan event-horizon membrane
+        if (r > 1.0) {
+            discard;
+        }
+        let ang = atan2(v.local.y, v.local.x);
+        let swirl1 = 0.5 + 0.5 * sin(ang * 3.0 - r * 10.0 - time * 1.9 + phase * 6.283);
+        let swirl2 = 0.5 + 0.5 * cos(ang * 5.0 + r * 7.0 + time * 1.25 - phase * 4.1);
+        let plasma = mix(swirl1, swirl2, 0.42);
+
+        // Restrained optical field membrane with subtle spiral ripples & crisp inner seating line
+        let edge_soft = smoothstep(1.0, 0.92, r);
+        let rim_glow = exp(-pow((r - 0.91) / 0.065, 2.0)) * 0.38;
+        let rim_line = 1.0 - smoothstep(0.024, 0.024 + fw_r * 1.5, abs(r - 0.94));
+        let spiral_body = (0.12 + 0.34 * plasma) * smoothstep(0.08, 0.72, r) * (1.0 - smoothstep(0.86, 0.98, r));
+        let core_well = exp(-r * r * 4.5) * 0.16;
+
+        let alpha = clamp(
+            (core_well + spiral_body * 0.62 + rim_glow + rim_line * 0.44)
+                * edge_soft
+                * v.tint.a
+                * (1.0 + 0.24 * highlight),
+            0.0,
+            select(0.58, 0.72, highlight > 0.75),
+        );
+        if (alpha < 0.008) {
+            discard;
+        }
+
+        let deep_core = v.tint.rgb * 0.24;
+        let bright_crest = mix(v.tint.rgb, vec3<f32>(0.86, 0.95, 1.0), 0.45);
+        var rgb = mix(deep_core, v.tint.rgb, clamp(r * 0.80 + plasma * 0.38, 0.0, 1.0));
+        rgb = mix(rgb, bright_crest, clamp(rim_glow * 0.40 + rim_line * 0.62 + plasma * spiral_body * 0.28, 0.0, 0.78));
+        return vec4<f32>(to_output_space(rgb, u.faction_tint.w), alpha);
+    } else if (kind < 1.5) {
+        // Superhighway: restrained emerald-teal accelerator aperture with clean concentric pulses
+        if (r > 1.0) {
+            discard;
+        }
+        let ang = atan2(v.local.y, v.local.x);
+        let flow_dir = select(-1.0, 1.0, phase >= 0.0);
+        let wave_p = fract(r * 2.8 - time * 1.05 * flow_dir + abs(phase));
+        let pulse_ring = pow(max(1.0 - abs(wave_p * 2.0 - 1.0), 0.0), 3.6) * smoothstep(0.08, 0.30, r);
+        let ang_shimmer = 0.88 + 0.12 * sin(ang * 6.0 - time * 2.2 * flow_dir);
+
+        let edge_soft = smoothstep(1.0, 0.92, r);
+        let rim_glow = exp(-pow((r - 0.90) / 0.065, 2.0)) * 0.40;
+        let rim_line = 1.0 - smoothstep(0.026, 0.026 + fw_r * 1.5, abs(r - 0.94));
+        let iris_fill = (0.10 + 0.30 * pulse_ring * ang_shimmer) * (1.0 - smoothstep(0.84, 0.98, r));
+        let center_dot = exp(-r * r * 14.0) * 0.22;
+
+        let alpha = clamp(
+            (iris_fill + center_dot + rim_glow + rim_line * 0.48)
+                * edge_soft
+                * v.tint.a
+                * (1.0 + 0.24 * highlight),
+            0.0,
+            select(0.60, 0.74, highlight > 0.75),
+        );
+        if (alpha < 0.008) {
+            discard;
+        }
+
+        let hot_aqua = mix(v.tint.rgb, vec3<f32>(0.88, 0.98, 0.96), 0.46);
+        var rgb = mix(v.tint.rgb * 0.30, v.tint.rgb, clamp(0.35 + r * 0.65, 0.0, 1.0));
+        rgb = mix(rgb, hot_aqua, clamp(pulse_ring * 0.48 + rim_line * 0.60 + center_dot * 0.38, 0.0, 0.80));
+        return vec4<f32>(to_output_space(rgb, u.faction_tint.w), alpha);
+    } else {
+        // 3D Horizontal Approach-Lane Ribbon: crisp understated technical guide rails
+        let u_abs = abs(v.local.x);
+        let fade_in = smoothstep(0.0, 0.10, t_lane);
+        let fade_out = 1.0 - smoothstep(0.35, 1.0, t_lane);
+        let env = fade_in * fade_out;
+
+        // Crisp hairline outer lane guide rails (minimal bloom)
+        let rail = 1.0 - smoothstep(0.036, 0.036 + fw_u * 1.5, abs(u_abs - 0.78));
+        let rail_glow = exp(-pow((u_abs - 0.78) / 0.09, 2.0)) * 0.08;
+        let center_wash = exp(-u_abs * u_abs * 4.2) * 0.07;
+
+        // Subtle directional flow ticks (superhighway) or dashed centerline (jumpgate)
+        var pattern = 0.0;
+        if (abs(phase) > 0.5) {
+            let flow_dir = select(-1.0, 1.0, phase > 0.0);
+            let chev_coord = t_lane * 3.2 - time * 0.85 * flow_dir + u_abs * 0.78 * flow_dir;
+            let chev_d = abs(fract(chev_coord) - 0.5);
+            let chev_line = 1.0 - smoothstep(0.048, 0.048 + fw_t * 2.2, chev_d);
+            pattern = chev_line * smoothstep(0.72, 0.50, u_abs) * 0.46;
+        } else {
+            let dash_coord = t_lane * 4.0;
+            let dash_d = abs(fract(dash_coord) - 0.5);
+            let center_line = (1.0 - smoothstep(0.040, 0.040 + fw_u * 1.4, u_abs))
+                * (1.0 - smoothstep(0.20, 0.20 + fw_t * 1.6, dash_d));
+            pattern = center_line * 0.36;
+        }
+
+        let alpha = clamp(
+            (rail * 0.44 + rail_glow + center_wash + pattern)
+                * env
+                * v.tint.a
+                * (1.0 + 0.40 * highlight),
+            0.0,
+            select(0.46, 0.62, highlight > 0.75),
+        );
+        if (alpha < 0.008) {
+            discard;
+        }
+
+        let hot = mix(v.tint.rgb, vec3<f32>(0.90, 0.96, 1.0), 0.38);
+        let rgb = mix(v.tint.rgb, hot, clamp(rail * 0.38 + pattern * 0.50, 0.0, 0.75));
+        return vec4<f32>(to_output_space(rgb, u.faction_tint.w), alpha);
+    }
+}
+"#;
+
 const BLIT_SHADER: &str = r#"
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
 @group(0) @binding(1) var src_samp: sampler;
@@ -1017,6 +1390,50 @@ impl OffscreenTargets {
     }
 }
 
+// ── Static Uploaded 3D Lit Mesh Buffers ────────────────────────────────────
+
+struct GpuLitMesh {
+    vb: wgpu::Buffer,
+    ib: wgpu::Buffer,
+    index_count: u32,
+}
+
+impl GpuLitMesh {
+    fn upload(device: &wgpu::Device, label: &str, mesh: &LitMesh) -> Self {
+        let vert_bytes = bytemuck::cast_slice(&mesh.vertices);
+        let vb_size = ((vert_bytes.len() + 3) & !3).max(4) as u64;
+        let vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("{label}_vb")),
+            size: vb_size,
+            usage: wgpu::BufferUsages::VERTEX,
+            mapped_at_creation: true,
+        });
+        vb.slice(..vert_bytes.len() as u64)
+            .get_mapped_range_mut()
+            .copy_from_slice(vert_bytes);
+        vb.unmap();
+
+        let idx_bytes = bytemuck::cast_slice(&mesh.indices);
+        let ib_size = ((idx_bytes.len() + 3) & !3).max(4) as u64;
+        let ib = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("{label}_ib")),
+            size: ib_size,
+            usage: wgpu::BufferUsages::INDEX,
+            mapped_at_creation: true,
+        });
+        ib.slice(..idx_bytes.len() as u64)
+            .get_mapped_range_mut()
+            .copy_from_slice(idx_bytes);
+        ib.unmap();
+
+        Self {
+            vb,
+            ib,
+            index_count: mesh.indices.len() as u32,
+        }
+    }
+}
+
 // ── Main GPU Scene Resource ────────────────────────────────────────────────
 
 pub struct GpuScene {
@@ -1029,10 +1446,20 @@ pub struct GpuScene {
     halo_pipeline: wgpu::RenderPipeline,
     stem_pipeline: wgpu::RenderPipeline,
     foot_pipeline: wgpu::RenderPipeline,
+    gate_mesh_pipeline: wgpu::RenderPipeline,
+    portal_vortex_pipeline: wgpu::RenderPipeline,
+
+    jumpgate_mesh: GpuLitMesh,
+    superhighway_mesh: GpuLitMesh,
+    chevron_mesh: GpuLitMesh,
 
     stem_ib: wgpu::Buffer,
     foot_ib: wgpu::Buffer,
     halo_ib: wgpu::Buffer,
+    jumpgate_ib: wgpu::Buffer,
+    superhighway_ib: wgpu::Buffer,
+    chevron_ib: wgpu::Buffer,
+    portal_ib: wgpu::Buffer,
 
     blit_bgl: wgpu::BindGroupLayout,
     blit_sampler: wgpu::Sampler,
@@ -1300,11 +1727,135 @@ impl GpuScene {
                 cull_mode: None,
                 ..Default::default()
             },
-            depth_stencil: Some(rev_z_no_write),
+            depth_stencil: Some(rev_z_no_write.clone()),
             multisample: msaa_state,
             multiview_mask: None,
             cache: None,
         });
+
+        // 6. Sculpted lit 3D Gate, Superhighway & Transit Chevron mesh pipeline (TRUE Reversed-Z depth write)
+        let rev_z_write = wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+            stencil: Default::default(),
+            bias: Default::default(),
+        };
+        let gate_mesh_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("3d_gate_mesh_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(GATE_MESH_SHADER.into()),
+        });
+        let gate_mesh_vbl = [
+            wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<LitVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![
+                    0 => Float32x3,
+                    1 => Float32x3,
+                    2 => Float32x4
+                ],
+            },
+            wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<GateMeshInstance>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &wgpu::vertex_attr_array![
+                    3 => Float32x3,
+                    4 => Float32,
+                    5 => Float32x3,
+                    6 => Float32,
+                    7 => Float32x3,
+                    8 => Float32,
+                    9 => Float32x3,
+                    10 => Float32,
+                    11 => Float32x4
+                ],
+            },
+        ];
+        let gate_mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("3d_gate_mesh_pipeline"),
+            layout: Some(&scene_layout),
+            vertex: wgpu::VertexState {
+                module: &gate_mesh_mod,
+                entry_point: Some("vs"),
+                buffers: &gate_mesh_vbl,
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &gate_mesh_mod,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(rev_z_write),
+            multisample: msaa_state,
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // 7. Instanced 3D event-horizon portal vortex discs & approach-lane ribbons (depth-tested against 3D rings)
+        let portal_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("3d_portal_vortex_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(PORTAL_VORTEX_SHADER.into()),
+        });
+        let portal_vbl = [wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<PortalInstance>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![
+                0 => Float32x3,
+                1 => Float32,
+                2 => Float32x3,
+                3 => Float32,
+                4 => Float32x3,
+                5 => Float32,
+                6 => Float32x4,
+                7 => Float32
+            ],
+        }];
+        let portal_vortex_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("3d_portal_vortex_pipeline"),
+                layout: Some(&scene_layout),
+                vertex: wgpu::VertexState {
+                    module: &portal_mod,
+                    entry_point: Some("vs"),
+                    buffers: &portal_vbl,
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &portal_mod,
+                    entry_point: Some("fs"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(rev_z_no_write),
+                multisample: msaa_state,
+                multiview_mask: None,
+                cache: None,
+            });
+
+        // Upload static procedural 3D meshes once at scene creation
+        let jumpgate_mesh = GpuLitMesh::upload(device, "3d_jumpgate_mesh", &jumpgate_mesh());
+        let superhighway_mesh =
+            GpuLitMesh::upload(device, "3d_superhighway_mesh", &superhighway_mesh());
+        let chevron_mesh = GpuLitMesh::upload(device, "3d_chevron_mesh", &transit_chevron_mesh());
 
         let stem_ib = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("3d_stem_ib"),
@@ -1323,6 +1874,33 @@ impl GpuScene {
         let halo_ib = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("3d_halo_ib"),
             size: (MAX_HALO_INSTANCES * std::mem::size_of::<HaloInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let gate_ib_size =
+            (MAX_GATE_MESH_INSTANCES * std::mem::size_of::<GateMeshInstance>()) as u64;
+        let jumpgate_ib = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("3d_jumpgate_ib"),
+            size: gate_ib_size,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let superhighway_ib = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("3d_superhighway_ib"),
+            size: gate_ib_size,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let chevron_ib = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("3d_chevron_ib"),
+            size: gate_ib_size,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let portal_ib = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("3d_portal_ib"),
+            size: (MAX_PORTAL_INSTANCES * std::mem::size_of::<PortalInstance>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1399,9 +1977,18 @@ impl GpuScene {
             halo_pipeline,
             stem_pipeline,
             foot_pipeline,
+            gate_mesh_pipeline,
+            portal_vortex_pipeline,
+            jumpgate_mesh,
+            superhighway_mesh,
+            chevron_mesh,
             stem_ib,
             foot_ib,
             halo_ib,
+            jumpgate_ib,
+            superhighway_ib,
+            chevron_ib,
+            portal_ib,
             blit_bgl,
             blit_sampler,
             blit_pipeline,
@@ -1536,6 +2123,54 @@ impl egui_wgpu::CallbackTrait for SceneCallback {
             );
         }
 
+        let jumpgate_count = self
+            .params
+            .jumpgate_instances
+            .len()
+            .min(MAX_GATE_MESH_INSTANCES);
+        if jumpgate_count > 0 {
+            queue.write_buffer(
+                &scene.jumpgate_ib,
+                0,
+                bytemuck::cast_slice(&self.params.jumpgate_instances[..jumpgate_count]),
+            );
+        }
+
+        let superhighway_count = self
+            .params
+            .superhighway_instances
+            .len()
+            .min(MAX_GATE_MESH_INSTANCES);
+        if superhighway_count > 0 {
+            queue.write_buffer(
+                &scene.superhighway_ib,
+                0,
+                bytemuck::cast_slice(&self.params.superhighway_instances[..superhighway_count]),
+            );
+        }
+
+        let chevron_count = self
+            .params
+            .chevron_instances
+            .len()
+            .min(MAX_GATE_MESH_INSTANCES);
+        if chevron_count > 0 {
+            queue.write_buffer(
+                &scene.chevron_ib,
+                0,
+                bytemuck::cast_slice(&self.params.chevron_instances[..chevron_count]),
+            );
+        }
+
+        let portal_count = self.params.portals.len().min(MAX_PORTAL_INSTANCES);
+        if portal_count > 0 {
+            queue.write_buffer(
+                &scene.portal_ib,
+                0,
+                bytemuck::cast_slice(&self.params.portals[..portal_count]),
+            );
+        }
+
         let Some(targets) = scene.targets.as_ref() else {
             return vec![];
         };
@@ -1605,6 +2240,54 @@ impl egui_wgpu::CallbackTrait for SceneCallback {
             pass.draw(0..6, 0..stem_count as u32);
         }
 
+        // 6. Sculpted lit 3D Jumpgate, Superhighway & Transit Chevron meshes (Reversed-Z depth write)
+        if jumpgate_count > 0 || superhighway_count > 0 || chevron_count > 0 {
+            pass.set_pipeline(&scene.gate_mesh_pipeline);
+            pass.set_bind_group(0, Some(&scene.frame_bg), &[]);
+
+            if jumpgate_count > 0 {
+                pass.set_vertex_buffer(0, scene.jumpgate_mesh.vb.slice(..));
+                pass.set_vertex_buffer(1, scene.jumpgate_ib.slice(..));
+                pass.set_index_buffer(scene.jumpgate_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                pass.draw_indexed(
+                    0..scene.jumpgate_mesh.index_count,
+                    0,
+                    0..jumpgate_count as u32,
+                );
+            }
+            if superhighway_count > 0 {
+                pass.set_vertex_buffer(0, scene.superhighway_mesh.vb.slice(..));
+                pass.set_vertex_buffer(1, scene.superhighway_ib.slice(..));
+                pass.set_index_buffer(
+                    scene.superhighway_mesh.ib.slice(..),
+                    wgpu::IndexFormat::Uint16,
+                );
+                pass.draw_indexed(
+                    0..scene.superhighway_mesh.index_count,
+                    0,
+                    0..superhighway_count as u32,
+                );
+            }
+            if chevron_count > 0 {
+                pass.set_vertex_buffer(0, scene.chevron_mesh.vb.slice(..));
+                pass.set_vertex_buffer(1, scene.chevron_ib.slice(..));
+                pass.set_index_buffer(scene.chevron_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                pass.draw_indexed(
+                    0..scene.chevron_mesh.index_count,
+                    0,
+                    0..chevron_count as u32,
+                );
+            }
+        }
+
+        // 7. 3D Event-Horizon Portal Vortex discs & Approach-Lane ribbons (depth-tested against 3D rings)
+        if portal_count > 0 {
+            pass.set_pipeline(&scene.portal_vortex_pipeline);
+            pass.set_bind_group(0, Some(&scene.frame_bg), &[]);
+            pass.set_vertex_buffer(0, scene.portal_ib.slice(..));
+            pass.draw(0..6, 0..portal_count as u32);
+        }
+
         vec![]
     }
 
@@ -1638,6 +2321,11 @@ mod tests {
         assert_eq!(std::mem::size_of::<FootInstance>(), 48);
         assert_eq!(std::mem::size_of::<FootInstance>() % 16, 0);
         assert_eq!(std::mem::size_of::<HaloInstance>(), 48);
+        assert_eq!(std::mem::size_of::<LitVertex>(), 40);
+        assert_eq!(std::mem::size_of::<GateMeshInstance>(), 80);
+        assert_eq!(std::mem::size_of::<GateMeshInstance>() % 16, 0);
+        assert_eq!(std::mem::size_of::<PortalInstance>(), 80);
+        assert_eq!(std::mem::size_of::<PortalInstance>() % 16, 0);
     }
 
     #[test]
@@ -1806,9 +2494,102 @@ mod tests {
                 _pad: [0.0; 2],
             },
         ];
+        let sample_jumpgates = [GateMeshInstance {
+            pos: [60.0, 6.0, 0.0],
+            scale: 7.5,
+            basis_x: [0.0, 0.0, 1.0],
+            kind: 0.0,
+            basis_y: [0.0, 1.0, 0.0],
+            highlight: 1.0,
+            basis_z: [-1.0, 0.0, 0.0],
+            emissive_mul: 1.15,
+            tint: [0.984, 0.749, 0.141, 1.0],
+        }];
+        let sample_superhighways = [GateMeshInstance {
+            pos: [-55.0, -4.0, 20.0],
+            scale: 6.5,
+            basis_x: [0.0, 0.0, -1.0],
+            kind: 1.0,
+            basis_y: [0.0, 1.0, 0.0],
+            highlight: 0.5,
+            basis_z: [1.0, 0.0, 0.0],
+            emissive_mul: 1.0,
+            tint: [0.176, 0.831, 0.749, 1.0],
+        }];
+        let sample_chevrons = [
+            GateMeshInstance {
+                pos: [48.0, 6.0, 0.0],
+                scale: 3.2,
+                basis_x: [0.0, 0.0, 1.0],
+                kind: 2.0,
+                basis_y: [0.0, 1.0, 0.0],
+                highlight: 1.0,
+                basis_z: [-1.0, 0.0, 0.0],
+                emissive_mul: 1.15,
+                tint: [0.984, 0.749, 0.141, 1.0],
+            },
+            GateMeshInstance {
+                pos: [-65.0, -4.0, 20.0],
+                scale: 2.9,
+                basis_x: [0.0, 0.0, 1.0],
+                kind: 2.0,
+                basis_y: [0.0, 1.0, 0.0],
+                highlight: 0.5,
+                basis_z: [-1.0, 0.0, 0.0],
+                emissive_mul: 1.0,
+                tint: [0.176, 0.831, 0.749, 1.0],
+            },
+        ];
+        let sample_portals = [
+            PortalInstance {
+                pos: [60.0, 6.0, 0.0],
+                radius: 6.0,
+                basis_x: [0.0, 0.0, 1.0],
+                kind: 0.0,
+                basis_y: [0.0, 1.0, 0.0],
+                phase: 0.15,
+                tint: [0.376, 0.580, 0.957, 0.88],
+                highlight: 1.0,
+                _pad: [0.0; 3],
+            },
+            PortalInstance {
+                pos: [-55.0, -4.0, 20.0],
+                radius: 5.2,
+                basis_x: [0.0, 0.0, -1.0],
+                kind: 1.0,
+                basis_y: [0.0, 1.0, 0.0],
+                phase: 1.0,
+                tint: [0.176, 0.831, 0.749, 0.88],
+                highlight: 0.5,
+                _pad: [0.0; 3],
+            },
+            PortalInstance {
+                pos: [-55.0, -4.0, 20.0],
+                radius: 6.5,
+                basis_x: [0.0, 0.0, -1.0],
+                kind: 2.0,
+                basis_y: [-1.0, 0.0, 0.0],
+                phase: 1.0,
+                tint: [0.176, 0.831, 0.749, 0.72],
+                highlight: 0.5,
+                _pad: [0.0; 3],
+            },
+        ];
         queue.write_buffer(&scene.stem_ib, 0, bytemuck::cast_slice(&sample_stems));
         queue.write_buffer(&scene.foot_ib, 0, bytemuck::cast_slice(&sample_feet));
         queue.write_buffer(&scene.halo_ib, 0, bytemuck::cast_slice(&sample_halos));
+        queue.write_buffer(
+            &scene.jumpgate_ib,
+            0,
+            bytemuck::cast_slice(&sample_jumpgates),
+        );
+        queue.write_buffer(
+            &scene.superhighway_ib,
+            0,
+            bytemuck::cast_slice(&sample_superhighways),
+        );
+        queue.write_buffer(&scene.chevron_ib, 0, bytemuck::cast_slice(&sample_chevrons));
+        queue.write_buffer(&scene.portal_ib, 0, bytemuck::cast_slice(&sample_portals));
 
         // Verify offscreen render pass + blit pipeline compile & submit cleanly
         let blit_target = device.create_texture(&wgpu::TextureDescriptor {
@@ -1867,6 +2648,37 @@ mod tests {
             pass.set_pipeline(&scene.stem_pipeline);
             pass.set_vertex_buffer(0, scene.stem_ib.slice(..));
             pass.draw(0..6, 0..sample_stems.len() as u32);
+            pass.set_pipeline(&scene.gate_mesh_pipeline);
+            pass.set_vertex_buffer(0, scene.jumpgate_mesh.vb.slice(..));
+            pass.set_vertex_buffer(1, scene.jumpgate_ib.slice(..));
+            pass.set_index_buffer(scene.jumpgate_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+            pass.draw_indexed(
+                0..scene.jumpgate_mesh.index_count,
+                0,
+                0..sample_jumpgates.len() as u32,
+            );
+            pass.set_vertex_buffer(0, scene.superhighway_mesh.vb.slice(..));
+            pass.set_vertex_buffer(1, scene.superhighway_ib.slice(..));
+            pass.set_index_buffer(
+                scene.superhighway_mesh.ib.slice(..),
+                wgpu::IndexFormat::Uint16,
+            );
+            pass.draw_indexed(
+                0..scene.superhighway_mesh.index_count,
+                0,
+                0..sample_superhighways.len() as u32,
+            );
+            pass.set_vertex_buffer(0, scene.chevron_mesh.vb.slice(..));
+            pass.set_vertex_buffer(1, scene.chevron_ib.slice(..));
+            pass.set_index_buffer(scene.chevron_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+            pass.draw_indexed(
+                0..scene.chevron_mesh.index_count,
+                0,
+                0..sample_chevrons.len() as u32,
+            );
+            pass.set_pipeline(&scene.portal_vortex_pipeline);
+            pass.set_vertex_buffer(0, scene.portal_ib.slice(..));
+            pass.draw(0..6, 0..sample_portals.len() as u32);
         }
         {
             let targets = scene.targets.as_ref().unwrap();
