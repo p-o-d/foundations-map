@@ -149,7 +149,7 @@ pub struct GateMeshInstance {
     pub basis_y: [f32; 3],
     pub highlight: f32, // 0.0 = normal, 0.5 = hovered, 1.0 = selected
     pub basis_z: [f32; 3],
-    pub emissive_mul: f32, // 1.0 = normal, > 1.0 = boosted glow
+    pub emissive_mul: f32, // 0.0 = dormant/inactive, 1.0 = normal active, > 1.0 = boosted
     pub tint: [f32; 4],    // RGB tint + A intensity
 }
 
@@ -1023,50 +1023,68 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
     let time = u.cam_forward.w;
     let kind = v.params.x;
     let highlight = v.params.y;
-    let emissive_mul = max(v.params.z, 0.25);
+    let is_dormant = v.params.z < 0.05;
+    let emissive_mul = select(max(v.params.z, 0.25), 0.0, is_dormant);
     let is_chevron = kind > 1.5;
     let is_selected = highlight > 0.75;
     let sel_pulse = select(1.0, 0.95 + 0.07 * sin(time * 3.8), is_selected);
 
-    // Precision architectural lighting rig (matte/brushed gunmetal-titanium response)
+    // Precision architectural lighting rig (brushed steel-titanium with clean separation from deep space)
     let L_key = normalize(vec3<f32>(0.46, 0.78, 0.42));
-    let L_fill = normalize(vec3<f32>(-0.62, -0.32, -0.71));
+    let L_fill = normalize(vec3<f32>(-0.64, -0.24, -0.73));
     let ndl_key = max(dot(N, L_key), 0.0);
     let ndl_fill = max(dot(N, L_fill), 0.0);
+    let ndl_cam = max(dot(N, V), 0.0);
 
     let H = normalize(L_key + V);
-    let spec = pow(max(dot(N, H), 0.0), 26.0) * 0.38;
-    let fresnel = pow(1.0 - clamp(abs(dot(N, V)), 0.0, 1.0), 3.0);
+    let spec_sharp = pow(max(dot(N, H), 0.0), 32.0) * 0.56;
+    let spec_broad = pow(max(dot(N, H), 0.0), 8.0) * 0.16;
+    let spec = spec_sharp + spec_broad;
+    let fresnel = pow(1.0 - clamp(abs(dot(N, V)), 0.0, 1.0), 2.4);
 
-    let hemi = mix(vec3<f32>(0.10, 0.13, 0.20), vec3<f32>(0.26, 0.34, 0.46), N.y * 0.5 + 0.5);
-    let key_col = vec3<f32>(0.96, 0.98, 1.0) * 0.92;
-    let fill_col = vec3<f32>(0.32, 0.48, 0.72) * 0.34;
+    let hemi = mix(vec3<f32>(0.22, 0.27, 0.36), vec3<f32>(0.44, 0.53, 0.66), N.y * 0.5 + 0.5);
+    let key_col = vec3<f32>(0.97, 0.99, 1.0) * 0.96;
+    let fill_col = vec3<f32>(0.38, 0.54, 0.78) * 0.42;
+    let cam_fill = vec3<f32>(0.34, 0.44, 0.58) * (0.24 * ndl_cam);
 
     let emissive = clamp(1.0 - v.col.a, 0.0, 1.0);
 
     var rgb = vec3<f32>(0.0);
     if (is_chevron) {
-        // Sculpted 3D transit chevron prism: crisp brushed faceted shading in gate tint
-        let facet_shade = 0.52 + 0.48 * ndl_key + 0.16 * ndl_fill;
+        // Sculpted 3D transit chevron prism: crisp brushed metallic-enamel finish in gate tint
+        let facet_shade = 0.66 + 0.42 * ndl_key + 0.18 * ndl_fill + 0.14 * ndl_cam;
         let luma = dot(v.col.rgb, vec3<f32>(0.30, 0.59, 0.11));
-        let base_chev = mix(v.tint.rgb * 0.42, v.tint.rgb, clamp(luma * 1.08, 0.22, 1.0));
-        let edge_lift = mix(v.tint.rgb, vec3<f32>(0.94, 0.97, 1.0), 0.42);
-        rgb = base_chev * facet_shade * (0.86 + 0.22 * emissive) * emissive_mul * sel_pulse
-            + edge_lift * (spec * 0.42 + fresnel * (0.20 + 0.24 * highlight));
+        let enamel_hi = mix(v.tint.rgb, vec3<f32>(0.92, 0.97, 1.0), 0.28);
+        let base_chev = mix(v.tint.rgb * 0.58, enamel_hi, clamp(luma * 1.12, 0.28, 1.0));
+        let edge_lift = mix(v.tint.rgb, vec3<f32>(0.95, 0.98, 1.0), 0.48);
+        rgb = base_chev * facet_shade * (0.94 + 0.24 * emissive) * emissive_mul * sel_pulse
+            + edge_lift * (spec_sharp * 0.52 + fresnel * (0.28 + 0.26 * highlight));
+    } else if (is_dormant) {
+        // Dormant / inactive gate: unpowered dark-slate steel ring with darkened graphite emitter groove
+        let luma = dot(v.col.rgb, vec3<f32>(0.30, 0.59, 0.11));
+        let slate_base = vec3<f32>(luma * 0.66, luma * 0.73, luma * 0.84);
+        let groove_col = vec3<f32>(0.13, 0.16, 0.22);
+        let albedo = mix(slate_base, groove_col, emissive);
+        let lit_hull = albedo * (hemi * 0.76 + key_col * ndl_key * 0.68 + fill_col * ndl_fill * 0.55 + cam_fill * 0.70)
+            + vec3<f32>(0.62, 0.70, 0.82) * (spec_sharp * 0.34 + spec_broad * 0.20) * (1.0 - emissive * 0.6);
+        let rim_col = mix(vec3<f32>(0.42, 0.50, 0.64), v.tint.rgb, select(0.18, 0.85, highlight > 0.25));
+        let rim_strength = (0.24 + 0.38 * highlight) * sel_pulse;
+        rgb = lit_hull + rim_col * fresnel * rim_strength;
     } else {
-        // Brushed dark gunmetal-titanium hull + restrained recessed technical emitter accents
-        let hull_tint_mix = select(0.05, 0.18, highlight > 0.25);
+        // Brushed metallic steel-titanium hull + crisp recessed emitter ring (serious architectural finish)
+        let hull_tint_mix = select(0.08, 0.22, highlight > 0.25);
         let albedo = mix(v.col.rgb, v.tint.rgb, hull_tint_mix);
-        let shaded_hull = albedo * (hemi + key_col * ndl_key + fill_col * ndl_fill)
-            + mix(vec3<f32>(0.78, 0.86, 0.95), v.tint.rgb, 0.22) * spec;
+        let shaded_hull = albedo * (hemi + key_col * ndl_key + fill_col * ndl_fill + cam_fill)
+            + mix(vec3<f32>(0.84, 0.91, 0.98), v.tint.rgb, 0.24) * spec;
 
-        // Recessed inner emitter strip shifts cleanly into instance tint on select/hover
-        let accent_col = mix(v.col.rgb, v.tint.rgb, select(0.42, 0.82, highlight > 0.25));
-        let accent_lit = accent_col * (0.76 + 0.26 * ndl_key + 0.18 * spec) * emissive_mul * sel_pulse;
+        // Crisp recessed inner emitter strip shifts cleanly into instance tint on select/hover
+        let accent_col = mix(v.col.rgb, v.tint.rgb, select(0.55, 0.86, highlight > 0.25));
+        let accent_lit = accent_col * (0.94 + 0.26 * ndl_key + 0.24 * spec_sharp) * emissive_mul * sel_pulse;
 
-        // Subtle, restrained grazing-angle Fresnel rim highlight (serious architectural feel)
-        let rim_strength = (0.20 + 0.34 * highlight) * sel_pulse;
-        let rim_glow = v.tint.rgb * fresnel * rim_strength;
+        // Clean cool silver-blue/teal edge-rim definition separating geometry from #060910 deep space
+        let rim_col = mix(vec3<f32>(0.68, 0.80, 0.94), v.tint.rgb, select(0.48, 0.85, highlight > 0.25));
+        let rim_strength = (0.34 + 0.36 * highlight) * sel_pulse;
+        let rim_glow = rim_col * fresnel * rim_strength;
 
         rgb = mix(shaded_hull, accent_lit, emissive) + rim_glow * (1.0 - emissive * 0.45);
     }
@@ -1135,8 +1153,8 @@ fn vs(@builtin(vertex_index) vid: u32, inst: InstIn) -> VOut {
         // 3D horizontal approach-lane ribbon extending outward from the gate rim
         let t = q.y * 0.5 + 0.5;
         world = inst.inst_pos
-            + inst.basis_x * (q.x * inst.inst_radius * 0.62)
-            + inst.basis_y * ((0.72 + t * 2.85) * inst.inst_radius);
+            + inst.basis_x * (q.x * inst.inst_radius * 0.68)
+            + inst.basis_y * ((0.74 + t * 3.05) * inst.inst_radius);
     }
     return VOut(
         u.vp * vec4<f32>(world, 1.0),
@@ -1161,7 +1179,7 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
     let highlight = v.params.z;
 
     if (kind < 0.5) {
-        // Jumpgate: crisp low-opacity cobalt-cyan event-horizon membrane
+        // Jumpgate: crisp cobalt-cyan event-horizon membrane legible at overview distance
         if (r > 1.0) {
             discard;
         }
@@ -1170,105 +1188,105 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
         let swirl2 = 0.5 + 0.5 * cos(ang * 5.0 + r * 7.0 + time * 1.25 - phase * 4.1);
         let plasma = mix(swirl1, swirl2, 0.42);
 
-        // Restrained optical field membrane with subtle spiral ripples & crisp inner seating line
+        // Clean optical field membrane with subtle spiral ripples & crisp inner seating line
         let edge_soft = smoothstep(1.0, 0.92, r);
-        let rim_glow = exp(-pow((r - 0.91) / 0.065, 2.0)) * 0.38;
-        let rim_line = 1.0 - smoothstep(0.024, 0.024 + fw_r * 1.5, abs(r - 0.94));
-        let spiral_body = (0.12 + 0.34 * plasma) * smoothstep(0.08, 0.72, r) * (1.0 - smoothstep(0.86, 0.98, r));
-        let core_well = exp(-r * r * 4.5) * 0.16;
+        let rim_glow = exp(-pow((r - 0.91) / 0.06, 2.0)) * 0.46;
+        let rim_line = 1.0 - smoothstep(0.028, 0.028 + fw_r * 1.5, abs(r - 0.94));
+        let spiral_body = (0.22 + 0.40 * plasma) * smoothstep(0.06, 0.65, r) * (1.0 - smoothstep(0.86, 0.98, r));
+        let core_well = exp(-r * r * 3.8) * 0.28;
 
         let alpha = clamp(
-            (core_well + spiral_body * 0.62 + rim_glow + rim_line * 0.44)
+            (core_well + spiral_body * 0.72 + rim_glow + rim_line * 0.62)
                 * edge_soft
                 * v.tint.a
-                * (1.0 + 0.24 * highlight),
+                * (1.0 + 0.22 * highlight),
             0.0,
-            select(0.58, 0.72, highlight > 0.75),
+            select(0.72, 0.84, highlight > 0.75),
         );
         if (alpha < 0.008) {
             discard;
         }
 
-        let deep_core = v.tint.rgb * 0.24;
-        let bright_crest = mix(v.tint.rgb, vec3<f32>(0.86, 0.95, 1.0), 0.45);
-        var rgb = mix(deep_core, v.tint.rgb, clamp(r * 0.80 + plasma * 0.38, 0.0, 1.0));
-        rgb = mix(rgb, bright_crest, clamp(rim_glow * 0.40 + rim_line * 0.62 + plasma * spiral_body * 0.28, 0.0, 0.78));
+        let deep_core = v.tint.rgb * 0.30;
+        let bright_crest = mix(v.tint.rgb, vec3<f32>(0.88, 0.96, 1.0), 0.48);
+        var rgb = mix(deep_core, v.tint.rgb, clamp(r * 0.82 + plasma * 0.40, 0.0, 1.0));
+        rgb = mix(rgb, bright_crest, clamp(rim_glow * 0.42 + rim_line * 0.66 + plasma * spiral_body * 0.30, 0.0, 0.82));
         return vec4<f32>(to_output_space(rgb, u.faction_tint.w), alpha);
     } else if (kind < 1.5) {
-        // Superhighway: restrained emerald-teal accelerator aperture with clean concentric pulses
+        // Superhighway: crisp emerald-teal accelerator aperture with clean concentric pulses
         if (r > 1.0) {
             discard;
         }
         let ang = atan2(v.local.y, v.local.x);
         let flow_dir = select(-1.0, 1.0, phase >= 0.0);
         let wave_p = fract(r * 2.8 - time * 1.05 * flow_dir + abs(phase));
-        let pulse_ring = pow(max(1.0 - abs(wave_p * 2.0 - 1.0), 0.0), 3.6) * smoothstep(0.08, 0.30, r);
+        let pulse_ring = pow(max(1.0 - abs(wave_p * 2.0 - 1.0), 0.0), 3.4) * smoothstep(0.08, 0.30, r);
         let ang_shimmer = 0.88 + 0.12 * sin(ang * 6.0 - time * 2.2 * flow_dir);
 
         let edge_soft = smoothstep(1.0, 0.92, r);
-        let rim_glow = exp(-pow((r - 0.90) / 0.065, 2.0)) * 0.40;
-        let rim_line = 1.0 - smoothstep(0.026, 0.026 + fw_r * 1.5, abs(r - 0.94));
-        let iris_fill = (0.10 + 0.30 * pulse_ring * ang_shimmer) * (1.0 - smoothstep(0.84, 0.98, r));
-        let center_dot = exp(-r * r * 14.0) * 0.22;
+        let rim_glow = exp(-pow((r - 0.90) / 0.06, 2.0)) * 0.48;
+        let rim_line = 1.0 - smoothstep(0.030, 0.030 + fw_r * 1.5, abs(r - 0.94));
+        let iris_fill = (0.18 + 0.40 * pulse_ring * ang_shimmer) * (1.0 - smoothstep(0.84, 0.98, r));
+        let center_dot = exp(-r * r * 12.0) * 0.34;
 
         let alpha = clamp(
-            (iris_fill + center_dot + rim_glow + rim_line * 0.48)
+            (iris_fill + center_dot + rim_glow + rim_line * 0.66)
                 * edge_soft
                 * v.tint.a
-                * (1.0 + 0.24 * highlight),
+                * (1.0 + 0.22 * highlight),
             0.0,
-            select(0.60, 0.74, highlight > 0.75),
+            select(0.74, 0.86, highlight > 0.75),
         );
         if (alpha < 0.008) {
             discard;
         }
 
-        let hot_aqua = mix(v.tint.rgb, vec3<f32>(0.88, 0.98, 0.96), 0.46);
-        var rgb = mix(v.tint.rgb * 0.30, v.tint.rgb, clamp(0.35 + r * 0.65, 0.0, 1.0));
-        rgb = mix(rgb, hot_aqua, clamp(pulse_ring * 0.48 + rim_line * 0.60 + center_dot * 0.38, 0.0, 0.80));
+        let hot_aqua = mix(v.tint.rgb, vec3<f32>(0.90, 0.99, 0.97), 0.48);
+        var rgb = mix(v.tint.rgb * 0.34, v.tint.rgb, clamp(0.38 + r * 0.62, 0.0, 1.0));
+        rgb = mix(rgb, hot_aqua, clamp(pulse_ring * 0.52 + rim_line * 0.64 + center_dot * 0.42, 0.0, 0.84));
         return vec4<f32>(to_output_space(rgb, u.faction_tint.w), alpha);
     } else {
-        // 3D Horizontal Approach-Lane Ribbon: crisp understated technical guide rails
+        // 3D Horizontal Approach-Lane Ribbon: crisp technical guide rails (minimal bloom)
         let u_abs = abs(v.local.x);
-        let fade_in = smoothstep(0.0, 0.10, t_lane);
-        let fade_out = 1.0 - smoothstep(0.35, 1.0, t_lane);
+        let fade_in = smoothstep(0.0, 0.09, t_lane);
+        let fade_out = 1.0 - smoothstep(0.38, 1.0, t_lane);
         let env = fade_in * fade_out;
 
-        // Crisp hairline outer lane guide rails (minimal bloom)
-        let rail = 1.0 - smoothstep(0.036, 0.036 + fw_u * 1.5, abs(u_abs - 0.78));
-        let rail_glow = exp(-pow((u_abs - 0.78) / 0.09, 2.0)) * 0.08;
-        let center_wash = exp(-u_abs * u_abs * 4.2) * 0.07;
+        // Crisp hairline outer lane guide rails (readable at overview zoom, zero neon haze)
+        let rail = 1.0 - smoothstep(0.048, 0.048 + fw_u * 1.6, abs(u_abs - 0.78));
+        let rail_glow = exp(-pow((u_abs - 0.78) / 0.09, 2.0)) * 0.10;
+        let center_wash = exp(-u_abs * u_abs * 4.2) * 0.09;
 
-        // Subtle directional flow ticks (superhighway) or dashed centerline (jumpgate)
+        // Crisp directional flow ticks (superhighway) or dashed centerline (jumpgate)
         var pattern = 0.0;
         if (abs(phase) > 0.5) {
             let flow_dir = select(-1.0, 1.0, phase > 0.0);
             let chev_coord = t_lane * 3.2 - time * 0.85 * flow_dir + u_abs * 0.78 * flow_dir;
             let chev_d = abs(fract(chev_coord) - 0.5);
-            let chev_line = 1.0 - smoothstep(0.048, 0.048 + fw_t * 2.2, chev_d);
-            pattern = chev_line * smoothstep(0.72, 0.50, u_abs) * 0.46;
+            let chev_line = 1.0 - smoothstep(0.060, 0.060 + fw_t * 2.2, chev_d);
+            pattern = chev_line * smoothstep(0.72, 0.48, u_abs) * 0.66;
         } else {
             let dash_coord = t_lane * 4.0;
             let dash_d = abs(fract(dash_coord) - 0.5);
-            let center_line = (1.0 - smoothstep(0.040, 0.040 + fw_u * 1.4, u_abs))
-                * (1.0 - smoothstep(0.20, 0.20 + fw_t * 1.6, dash_d));
-            pattern = center_line * 0.36;
+            let center_line = (1.0 - smoothstep(0.052, 0.052 + fw_u * 1.5, u_abs))
+                * (1.0 - smoothstep(0.22, 0.22 + fw_t * 1.6, dash_d));
+            pattern = center_line * 0.56;
         }
 
         let alpha = clamp(
-            (rail * 0.44 + rail_glow + center_wash + pattern)
+            (rail * 0.72 + rail_glow + center_wash + pattern)
                 * env
                 * v.tint.a
-                * (1.0 + 0.40 * highlight),
+                * (1.0 + 0.32 * highlight),
             0.0,
-            select(0.46, 0.62, highlight > 0.75),
+            select(0.64, 0.78, highlight > 0.75),
         );
         if (alpha < 0.008) {
             discard;
         }
 
-        let hot = mix(v.tint.rgb, vec3<f32>(0.90, 0.96, 1.0), 0.38);
-        let rgb = mix(v.tint.rgb, hot, clamp(rail * 0.38 + pattern * 0.50, 0.0, 0.75));
+        let hot = mix(v.tint.rgb, vec3<f32>(0.92, 0.97, 1.0), 0.42);
+        let rgb = mix(v.tint.rgb, hot, clamp(rail * 0.42 + pattern * 0.54, 0.0, 0.78));
         return vec4<f32>(to_output_space(rgb, u.faction_tint.w), alpha);
     }
 }
@@ -2494,17 +2512,31 @@ mod tests {
                 _pad: [0.0; 2],
             },
         ];
-        let sample_jumpgates = [GateMeshInstance {
-            pos: [60.0, 6.0, 0.0],
-            scale: 7.5,
-            basis_x: [0.0, 0.0, 1.0],
-            kind: 0.0,
-            basis_y: [0.0, 1.0, 0.0],
-            highlight: 1.0,
-            basis_z: [-1.0, 0.0, 0.0],
-            emissive_mul: 1.15,
-            tint: [0.984, 0.749, 0.141, 1.0],
-        }];
+        let sample_jumpgates = [
+            GateMeshInstance {
+                pos: [60.0, 6.0, 0.0],
+                scale: 7.5,
+                basis_x: [0.0, 0.0, 1.0],
+                kind: 0.0,
+                basis_y: [0.0, 1.0, 0.0],
+                highlight: 1.0,
+                basis_z: [-1.0, 0.0, 0.0],
+                emissive_mul: 1.15,
+                tint: [0.984, 0.749, 0.141, 1.0],
+            },
+            // Dormant / inactive gate ring (emissive_mul == 0.0)
+            GateMeshInstance {
+                pos: [0.0, 0.0, 70.0],
+                scale: 7.0,
+                basis_x: [1.0, 0.0, 0.0],
+                kind: 0.0,
+                basis_y: [0.0, 1.0, 0.0],
+                highlight: 0.0,
+                basis_z: [0.0, 0.0, -1.0],
+                emissive_mul: 0.0,
+                tint: [0.41, 0.46, 0.56, 1.0],
+            },
+        ];
         let sample_superhighways = [GateMeshInstance {
             pos: [-55.0, -4.0, 20.0],
             scale: 6.5,

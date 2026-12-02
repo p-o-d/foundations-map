@@ -67,6 +67,17 @@ pub fn sector_frame_positions(sector: &Sector, world: Option<&World>) -> Vec<Vec
     pts
 }
 
+/// Returns `true` when a gate or superhighway is marked inactive/dormant via
+/// its `details` metadata (e.g. `("Status", "Inactive")`).
+fn is_gate_inactive(obj: &StaticObject) -> bool {
+    obj.details.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("Status")
+            && (v.eq_ignore_ascii_case("Inactive")
+                || v.eq_ignore_ascii_case("Dormant")
+                || v.eq_ignore_ascii_case("Disabled"))
+    })
+}
+
 /// Resolve the destination sector for a gate or superhighway `StaticObject`,
 /// if it matches a connection from `sector` in `universe`.
 fn resolve_gate_destination(
@@ -187,9 +198,10 @@ impl SectorView3D {
         });
         let has_gates = settings.show_3d_gates
             && sector.is_some_and(|s| {
-                s.static_objects
-                    .iter()
-                    .any(|o| matches!(o.kind, StaticObjectKind::Gate | StaticObjectKind::Highway))
+                s.static_objects.iter().any(|o| {
+                    matches!(o.kind, StaticObjectKind::Gate | StaticObjectKind::Highway)
+                        && !is_gate_inactive(o)
+                })
             });
         if camera.tick(dt) {
             ui.ctx().request_repaint();
@@ -720,6 +732,7 @@ impl SectorView3D {
                                 obj.kind,
                                 StaticObjectKind::Gate | StaticObjectKind::Highway
                             )
+                            && !is_gate_inactive(obj)
                             && let Some((dest_id, _)) = resolve_gate_destination(obj, sec, universe)
                         {
                             jump_to_sector = Some(dest_id);
@@ -1137,11 +1150,14 @@ fn build_stems_and_feet(
         }
         let is_sel = selected_obj == Some(obj.id);
         let is_hov = hovered == Some(ClickedTarget::Static(obj.id));
+        let is_inactive_gate = is_gate && is_gate_inactive(obj);
         let is_static_station = matches!(obj.kind, StaticObjectKind::Station);
         let is_anomaly = matches!(obj.kind, StaticObjectKind::Anomaly);
 
         let col = if is_sel {
             theme::SELECTION
+        } else if is_inactive_gate {
+            theme::WRECK_SLATE
         } else if matches!(obj.kind, StaticObjectKind::Highway) {
             theme::GATE_GREEN
         } else if matches!(obj.kind, StaticObjectKind::Gate) {
@@ -1156,6 +1172,8 @@ fn build_stems_and_feet(
 
         let (style, is_major, a_top, a_bot, fr, half_w_px) = if is_sel {
             (3.0, true, 0.96, 0.62, foot_r_major * 1.45, 3.0)
+        } else if is_inactive_gate {
+            (1.0, false, 0.50, 0.20, foot_r_minor * 1.12, 1.45)
         } else if is_gate || is_static_station {
             (2.0, true, 0.78, 0.36, foot_r_major, 2.1)
         } else if is_anomaly {
@@ -1739,7 +1757,7 @@ fn pick_target(
                 let world_per_px = dist * fov_factor / safe_vh;
                 let gate_px = gate_world_radius(obj.position, cam_eye, safe_vh, sector_radius)
                     / world_per_px.max(1e-4);
-                (gate_px * 1.35).clamp(22.0, 54.0)
+                (gate_px * 1.40).clamp(26.0, 78.0)
             } else {
                 22.0
             };
@@ -1967,14 +1985,21 @@ fn draw_hover_card(
                 let kind_str = static_kind_label(&obj.kind);
                 let elev = format!(" · Y {:+.1} km", obj.position.y);
                 lines.push((format!("{kind_str}{elev}"), theme::TEXT_SECONDARY, false));
-                if matches!(obj.kind, StaticObjectKind::Gate | StaticObjectKind::Highway)
-                    && let Some((_, dest_name)) = resolve_gate_destination(obj, sector, universe)
-                {
-                    lines.push((
-                        format!("→ {dest_name} (Double-click to jump)"),
-                        theme::ACCENT,
-                        false,
-                    ));
+                if matches!(obj.kind, StaticObjectKind::Gate | StaticObjectKind::Highway) {
+                    if is_gate_inactive(obj) {
+                        let status_line = resolve_gate_destination(obj, sector, universe)
+                            .map(|(_, dest_name)| format!("⊘ Inactive · {dest_name}"))
+                            .unwrap_or_else(|| "⊘ Inactive Gate (Dormant)".to_string());
+                        lines.push((status_line, theme::TEXT_MUTED, false));
+                    } else if let Some((_, dest_name)) =
+                        resolve_gate_destination(obj, sector, universe)
+                    {
+                        lines.push((
+                            format!("→ {dest_name} (Double-click to jump)"),
+                            theme::ACCENT,
+                            false,
+                        ));
+                    }
                 }
                 project_point(vp, view_rect, obj.position, 1.3)
             } else {
@@ -2229,13 +2254,14 @@ fn gate_orthonormal_basis(pos: Vec3, sector_center: Vec3) -> (Vec3, Vec3, Vec3) 
     (right, up, forward)
 }
 
-/// Hybrid world-space radius (in km) for a 3D sculpted gate so it looks
-/// architectural and substantial both at sector overview and zoomed close up.
+/// Hybrid world-space radius (in km) for a 3D sculpted gate so its ring,
+/// pylons, and twin-ring accelerator silhouette remain unmistakably legible
+/// across 200–450 km X4 sectors at overview zoom as well as close up.
 fn gate_world_radius(pos: Vec3, cam_eye: Vec3, view_h: f32, sector_radius: f32) -> f32 {
     let fov_factor = 2.0 * 30.0_f32.to_radians().tan();
     let dist_to_cam = (pos - cam_eye).length().max(1.0);
-    let max_r = (sector_radius * 0.14).max(4.0);
-    (dist_to_cam * fov_factor / view_h.max(1.0) * 14.5).clamp(2.8, max_r)
+    let max_r = (sector_radius * 0.22).max(10.0);
+    (dist_to_cam * fov_factor / view_h.max(1.0) * 23.5).clamp(3.6, max_r)
 }
 
 type Gate3DBatch = (
@@ -2248,6 +2274,10 @@ type Gate3DBatch = (
 /// Build GPU instanced 3D sculpted Jumpgates, twin-ring Superhighway
 /// accelerators, 3D directional transit chevrons, swirling event-horizon
 /// portal vortex discs, and horizontal 3D approach-lane ribbons.
+///
+/// Inactive/dormant gates (flagged via `("Status", "Inactive")`) render as
+/// unpowered dark-slate rings without event-horizon membranes, transit
+/// chevrons, or approach-lane ribbons.
 #[allow(clippy::too_many_arguments)]
 fn build_gates_3d(
     sector: &Sector,
@@ -2269,6 +2299,7 @@ fn build_gates_3d(
         }
         let (right, up, forward) = gate_orthonormal_basis(obj.position, sector_center);
         let is_superhighway = matches!(obj.kind, StaticObjectKind::Highway);
+        let is_inactive = is_gate_inactive(obj);
         let is_outbound = is_superhighway
             && obj
                 .details
@@ -2295,6 +2326,12 @@ fn build_gates_3d(
 
         let base_col = if is_selected {
             theme::SELECTION
+        } else if is_inactive {
+            if is_hovered {
+                theme::TEXT_SECONDARY
+            } else {
+                Color32::from_rgb(104, 118, 142)
+            }
         } else if is_superhighway {
             if is_hovered {
                 theme::lerp_color(theme::GATE_GREEN, Color32::WHITE, 0.35)
@@ -2302,7 +2339,7 @@ fn build_gates_3d(
                 theme::GATE_GREEN
             }
         } else {
-            let cobalt = theme::lerp_color(theme::GATE_BLUE, theme::ACCENT, 0.28);
+            let cobalt = theme::lerp_color(theme::GATE_BLUE, theme::ACCENT, 0.32);
             if is_hovered {
                 theme::lerp_color(cobalt, Color32::WHITE, 0.35)
             } else {
@@ -2314,12 +2351,14 @@ fn build_gates_3d(
             base_col.g() as f32 / 255.0,
             base_col.b() as f32 / 255.0,
         ];
-        let emissive_mul = if is_selected {
-            1.12
+        let emissive_mul = if is_inactive {
+            0.0
+        } else if is_selected {
+            1.22
         } else if is_hovered {
-            1.06
+            1.12
         } else {
-            1.0
+            1.04
         };
 
         // 1. Main sculpted 3D Jumpgate ring or twin-ring Superhighway accelerator
@@ -2340,9 +2379,22 @@ fn build_gates_3d(
             jumpgates.push(ring_inst);
         }
 
+        // Dormant / inactive gates render strictly as unpowered dark-slate rings:
+        // no event-horizon portal membrane, no 3D transit chevrons, no approach lane.
+        if is_inactive {
+            continue;
+        }
+
         // 2. Sculpted 3D transit chevron(s) indicating bidirectional vs directional flow
-        let chev_scale = gate_r * 0.44;
-        let chev_offset = gate_r * 1.48;
+        let chev_scale = gate_r * 0.56;
+        let chev_offset = gate_r * 1.56;
+        let chev_emissive = if is_selected {
+            1.22
+        } else if is_hovered {
+            1.14
+        } else {
+            1.08
+        };
         if is_superhighway {
             // Single directional 3D chevron positioned on the outer approach side:
             // Outbound points -forward (exiting sector), Inbound points +forward (entering sector)
@@ -2360,7 +2412,7 @@ fn build_gates_3d(
                 basis_y: up.to_array(),
                 highlight,
                 basis_z: cz.to_array(),
-                emissive_mul,
+                emissive_mul: chev_emissive,
                 tint: [tint_rgb[0], tint_rgb[1], tint_rgb[2], 1.0],
             });
         } else {
@@ -2374,7 +2426,7 @@ fn build_gates_3d(
                 basis_y: up.to_array(),
                 highlight,
                 basis_z: forward.to_array(),
-                emissive_mul,
+                emissive_mul: chev_emissive,
                 tint: [tint_rgb[0], tint_rgb[1], tint_rgb[2], 1.0],
             });
             let out_pos = obj.position - forward * chev_offset;
@@ -2386,7 +2438,7 @@ fn build_gates_3d(
                 basis_y: up.to_array(),
                 highlight,
                 basis_z: (-forward).to_array(),
-                emissive_mul,
+                emissive_mul: chev_emissive,
                 tint: [tint_rgb[0], tint_rgb[1], tint_rgb[2], 1.0],
             });
         }
@@ -2402,9 +2454,10 @@ fn build_gates_3d(
         } else {
             phase_seed
         };
+        let portal_r = gate_r * if is_superhighway { 0.78 } else { 0.77 };
         portals.push(PortalInstance {
             pos: obj.position.to_array(),
-            radius: gate_r * 0.80,
+            radius: portal_r,
             basis_x: right.to_array(),
             kind: if is_superhighway { 1.0 } else { 0.0 },
             basis_y: up.to_array(),
@@ -2413,13 +2466,19 @@ fn build_gates_3d(
                 tint_rgb[0],
                 tint_rgb[1],
                 tint_rgb[2],
-                if is_selected { 0.78 } else { 0.66 },
+                if is_selected {
+                    0.88
+                } else if is_hovered {
+                    0.82
+                } else {
+                    0.78
+                },
             ],
             highlight,
             _pad: [0.0; 3],
         });
 
-        // 4. Subtle 3D horizontal approach-lane ribbon extending outward toward sector boundary
+        // 4. Crisp 3D horizontal approach-lane ribbon extending outward toward sector boundary
         let lane_dir_phase = if is_superhighway {
             if is_outbound { 1.0 } else { -1.0 }
         } else {
@@ -2437,11 +2496,11 @@ fn build_gates_3d(
                 tint_rgb[1],
                 tint_rgb[2],
                 if is_selected {
-                    0.58
+                    0.78
                 } else if is_hovered {
-                    0.48
+                    0.68
                 } else {
-                    0.36
+                    0.56
                 },
             ],
             highlight,
@@ -2486,6 +2545,7 @@ fn draw_gate_overlays_2d(
         };
 
         let is_superhighway = matches!(obj.kind, StaticObjectKind::Highway);
+        let is_inactive = is_gate_inactive(obj);
         let is_outbound = is_superhighway
             && obj
                 .details
@@ -2496,6 +2556,12 @@ fn draw_gate_overlays_2d(
 
         let tag_col = if is_selected {
             theme::SELECTION
+        } else if is_inactive {
+            if is_hovered {
+                theme::TEXT_SECONDARY
+            } else {
+                theme::TEXT_MUTED
+            }
         } else if is_superhighway {
             if is_hovered {
                 theme::lerp_color(theme::GATE_GREEN, Color32::WHITE, 0.35)
@@ -2519,7 +2585,7 @@ fn draw_gate_overlays_2d(
         };
         let gate_world_r =
             gate_world_radius(obj.position, cam_eye, safe_vh, sector_radius) * scale_boost;
-        let ring_px = (gate_world_r / world_per_px.max(1e-4)).clamp(11.0, 52.0);
+        let ring_px = (gate_world_r / world_per_px.max(1e-4)).clamp(14.0, 74.0);
 
         // Reserve the 3D gate's projected footprint so neighbouring gate tags never cover it
         obstacles.push(Rect::from_center_size(
@@ -2531,29 +2597,35 @@ fn draw_gate_overlays_2d(
             icons::draw_selection_reticle(
                 painter,
                 s_center,
-                ring_px + 3.0,
+                ring_px + 3.5,
                 theme::SELECTION,
                 pulse,
             );
         } else if is_hovered {
-            icons::draw_hover_ring(painter, s_center, ring_px + 2.5, tag_col);
+            icons::draw_hover_ring(painter, s_center, ring_px + 3.0, tag_col);
         }
 
         // Queue destination tag for anti-overlap layout
         if show_labels {
-            let label = resolve_gate_destination(obj, sector, universe)
-                .map(|(_, name)| {
-                    if is_superhighway {
-                        if is_outbound {
-                            format!("⇒ {name}")
+            let label = if is_inactive {
+                resolve_gate_destination(obj, sector, universe)
+                    .map(|(_, name)| format!("⊘ {name}"))
+                    .unwrap_or_else(|| "⊘ Inactive Gate".to_string())
+            } else {
+                resolve_gate_destination(obj, sector, universe)
+                    .map(|(_, name)| {
+                        if is_superhighway {
+                            if is_outbound {
+                                format!("⇒ {name}")
+                            } else {
+                                format!("⇐ {name}")
+                            }
                         } else {
-                            format!("⇐ {name}")
+                            format!("→ {name}")
                         }
-                    } else {
-                        format!("→ {name}")
-                    }
-                })
-                .unwrap_or_else(|| obj.name.clone());
+                    })
+                    .unwrap_or_else(|| obj.name.clone())
+            };
             if !label.is_empty() && view_rect.contains(s_center) {
                 let font = FontId::proportional(10.0);
                 let galley = painter.layout_no_wrap(label, font, tag_col);
@@ -2884,5 +2956,74 @@ mod tests {
         assert_eq!(portals[4].kind, 1.0);
         assert_eq!(portals[5].kind, 2.0);
         assert!(portals[5].phase < -0.5);
+    }
+
+    #[test]
+    fn build_gates_3d_renders_inactive_gate_as_dormant_ring_only() {
+        let sector = Sector {
+            id: SectorId(2),
+            name: "Watchful Gaze".into(),
+            faction: None,
+            map_position: glam::Vec2::ZERO,
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+            static_objects: vec![
+                StaticObject {
+                    id: ObjectId(20),
+                    kind: StaticObjectKind::Gate,
+                    position: Vec3::new(150.0, 0.0, 0.0),
+                    faction: None,
+                    name: "Active Gate".into(),
+                    rotation: None,
+                    details: vec![("Status".into(), "Active".into())],
+                },
+                StaticObject {
+                    id: ObjectId(21),
+                    kind: StaticObjectKind::Gate,
+                    position: Vec3::new(-160.0, 5.0, 40.0),
+                    faction: None,
+                    name: "Dormant Gate".into(),
+                    rotation: None,
+                    details: vec![("Status".into(), "Inactive".into())],
+                },
+            ],
+        };
+        assert!(!is_gate_inactive(&sector.static_objects[0]));
+        assert!(is_gate_inactive(&sector.static_objects[1]));
+
+        let (jg, sh, chev, portals) = build_gates_3d(
+            &sector,
+            Vec3::ZERO,
+            200.0,
+            Vec3::new(0.0, 180.0, -420.0),
+            850.0,
+            None,
+            None,
+        );
+        // Both jumpgates emit physical 3D rings
+        assert_eq!(jg.len(), 2);
+        assert!(sh.is_empty());
+        // Active gate has powered emitters; inactive gate has emissive_mul == 0.0
+        assert!(jg[0].emissive_mul >= 1.0);
+        assert_eq!(jg[1].emissive_mul, 0.0);
+        // ONLY the active gate emits chevrons (2) and portal + approach lane (2)
+        assert_eq!(chev.len(), 2);
+        assert_eq!(portals.len(), 2);
+    }
+
+    #[test]
+    fn gate_world_radius_keeps_gates_prominent_on_large_x4_sectors() {
+        let fov_factor = 2.0 * 30.0_f32.to_radians().tan();
+        let view_h = 850.0;
+        let cam_eye = Vec3::new(0.0, 220.0, -460.0);
+        let gate_pos = Vec3::new(180.0, 0.0, 0.0);
+        let r = gate_world_radius(gate_pos, cam_eye, view_h, 200.0);
+        let dist = (gate_pos - cam_eye).length();
+        let px = r / (dist * fov_factor / view_h);
+        assert!(
+            (22.0..=26.0).contains(&px),
+            "overview gate radius should target ~22-26px on 400km X4 sector, got {px:.2}px"
+        );
     }
 }
