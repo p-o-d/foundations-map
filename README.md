@@ -123,4 +123,8 @@ cargo test --workspace
 
 ## License
 
-Released under the [MIT License](LICENSE).
+Foundations Map source code is released under the [MIT License](LICENSE).
+
+Third-party bundled fonts:
+- `crates/map-app/assets/font.ttf` (**DejaVu Sans Mono 2.37**) — [Bitstream Vera / DejaVu License](crates/map-app/assets/FONT_LICENSE.txt) (DejaVu additions are in the public domain).
+- Default UI fonts bundled via `egui`/`epaint` (**Ubuntu Light** under UFL 1.0, **Hack** under MIT / Bitstream Vera, **Noto Emoji** under SIL OFL 1.1).
