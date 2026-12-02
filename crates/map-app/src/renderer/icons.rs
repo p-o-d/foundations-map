@@ -339,7 +339,8 @@ pub fn draw_docked_badge(
     let galley = painter.layout_no_wrap(text, font, fg);
     let pill_w = (galley.rect.width() + 6.0).max(13.5);
     let pill_h = 12.0;
-    let anchor = Pos2::new(center.x + half + 1.0, center.y - half - 1.0);
+    let nudge = if selected { 6.0 } else { 1.0 };
+    let anchor = Pos2::new(center.x + half + nudge, center.y - half - nudge);
     let rect = Rect::from_center_size(anchor, Vec2::new(pill_w, pill_h));
     let cr = CornerRadius::same(6);
     painter.rect_filled(rect, cr, theme::with_alpha(theme::BG_VOID, 236));

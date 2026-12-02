@@ -533,6 +533,24 @@ impl SectorView3D {
             );
         }
 
+        // Hover Tooltip Card (clamped cleanly inside view_rect, above HUD bar).
+        // Drawn before stem altitude pills so pills can flip cleanly away from it.
+        let hover_card_rect = if let (Some(target), Some(sec)) = (hovered, sector) {
+            draw_hover_card(
+                &view_painter,
+                view_rect,
+                vp,
+                sec,
+                world,
+                universe,
+                &fid_to_str,
+                target,
+                hud_guard_rect,
+            )
+        } else {
+            None
+        };
+
         // Stem-midpoint altitude callout pills for selected & hovered objects (when |Y| >= 1.0 km)
         if settings.show_3d_stems
             && let Some(sec) = sector
@@ -549,21 +567,7 @@ impl SectorView3D {
                 settings,
                 compass_rect,
                 hud_guard_rect,
-            );
-        }
-
-        // Hover Tooltip Card (clamped cleanly inside view_rect, above HUD bar)
-        if let (Some(target), Some(sec)) = (hovered, sector) {
-            draw_hover_card(
-                &view_painter,
-                view_rect,
-                vp,
-                sec,
-                world,
-                universe,
-                &fid_to_str,
-                target,
-                hud_guard_rect,
+                hover_card_rect,
             );
         }
 
@@ -1281,6 +1285,7 @@ fn draw_stem_altitude_callouts(
     settings: &AppSettings,
     compass_rect: Rect,
     hud_guard_rect: Rect,
+    hover_card_rect: Option<Rect>,
 ) {
     let selected_target = selected_obj
         .map(ClickedTarget::Static)
@@ -1301,6 +1306,9 @@ fn draw_stem_altitude_callouts(
 
     let safe_rect = view_rect.shrink(8.0);
     let mut occupied: Vec<Rect> = vec![compass_rect.expand(6.0), hud_guard_rect.expand(6.0)];
+    if let Some(hc) = hover_card_rect {
+        occupied.push(hc.expand(6.0));
+    }
     let font = FontId::monospace(9.5);
     let bg_col = theme::with_alpha(theme::BG_VOID, 232);
 
@@ -1898,7 +1906,7 @@ fn draw_hover_card(
     fid_to_str: &HashMap<FactionId, &str>,
     target: ClickedTarget,
     hud_guard_rect: Rect,
-) {
+) -> Option<Rect> {
     let mut lines: Vec<(String, Color32, bool)> = Vec::new();
     let anchor_pos: Option<Pos2> = match target {
         ClickedTarget::Static(obj_id) => {
@@ -2003,10 +2011,10 @@ fn draw_hover_card(
     };
 
     let Some(anchor) = anchor_pos else {
-        return;
+        return None;
     };
     if lines.is_empty() {
-        return;
+        return None;
     }
 
     let pad_x = 10.0;
@@ -2064,6 +2072,7 @@ fn draw_hover_card(
         let p = card_rect.min + Vec2::new(pad_x, pad_y + i as f32 * line_h);
         painter.text(p, egui::Align2::LEFT_TOP, text, font, *color);
     }
+    Some(card_rect)
 }
 
 struct GateTagPlacement {

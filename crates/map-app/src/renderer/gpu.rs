@@ -550,8 +550,8 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
         let mist = pow(smoothstep(1.0, 0.08, rw), 1.45) * 0.58;
         let core = exp(-r * r * 6.5) * 0.42;
         let rim = smoothstep(0.95, 0.86, rw) * smoothstep(0.70, 0.84, rw) * 0.34;
-        // Subtle radial speckle modulation
-        let grain = 0.88 + 0.12 * sin(r * 18.0 - v.phase + cos(ang * 4.0) * 1.5);
+        // Subtle radial speckle modulation (faded near center to avoid pinch)
+        let grain = 0.88 + 0.12 * sin(r * 18.0 - v.phase + cos(ang * 4.0) * 1.5 * smoothstep(0.0, 0.28, r));
         let a = clamp((mist + core + rim) * grain, 0.0, 1.0) * v.col.a;
         if (a < 0.006) {
             discard;
