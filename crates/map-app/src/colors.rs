@@ -16,12 +16,24 @@ pub fn faction_color(universe: &Universe, id: FactionId) -> egui::Color32 {
         .unwrap_or(crate::theme::TEXT_MUTED)
 }
 
-pub fn faction_name<'a>(universe: &'a Universe, id: FactionId) -> &'a str {
+pub fn faction_name(universe: &Universe, id: FactionId) -> &str {
     universe
         .faction_table
         .get(&id)
         .map(|m| m.display_name.as_str())
         .unwrap_or("Unknown")
+}
+
+/// Resolve a raw location string from `SnapshotMeta.player_location_name`
+/// (typically a `{page,text}` ref like `"{20004,310011}"`) into the current
+/// locale's sector name. Falls back to the raw string if empty.
+pub fn resolve_location_name(raw: &str, universe: &Universe) -> String {
+    let resolved = x4_display_name(raw, &universe.translations);
+    if resolved.is_empty() {
+        raw.to_string()
+    } else {
+        resolved
+    }
 }
 
 /// Strip the trailing `_macro` suffix (case-insensitive) and replace underscores
@@ -32,7 +44,24 @@ pub fn strip_macro(s: &str) -> String {
     s.replace('_', " ")
 }
 
-/// Resolve the class-name portion of an entity label via lookups only.
+/// Look up a localized X4 translation entry, falling back to `fallback` when
+/// the translation table lacks the entry or resolves empty.
+fn localized_or(
+    translations: &std::collections::HashMap<(u32, u32), String>,
+    page: u32,
+    text: u32,
+    fallback: &str,
+) -> String {
+    if let Some(raw) = translations.get(&(page, text)) {
+        let display = x4_display_name(raw, translations);
+        if !display.is_empty() && !display.starts_with('{') {
+            return display;
+        }
+    }
+    fallback.to_string()
+}
+
+/// Resolve the class-name portion of a non-station entity label via lookups only.
 ///
 /// Tries:
 ///   1. The entity's per-instance `display_name_ref` from the save (may be a
@@ -47,16 +76,6 @@ fn resolve_class_name(
     eid: map_domain::world::EntityId,
     macro_name: &str,
 ) -> Option<String> {
-    // Stations: prefer the production module's identification (e.g.
-    // "Microchip Production") over the generic basename ("Factory").
-    if let Some(prod_macro) = world.production_modules.get(&eid) {
-        if let Some(prod_ref) = universe.macro_identifications.get(prod_macro) {
-            let display = x4_display_name(prod_ref, &universe.translations);
-            if !display.is_empty() && !display.starts_with('{') {
-                return Some(display);
-            }
-        }
-    }
     if let Some(raw) = world.display_name_refs.get(&eid) {
         let display = x4_display_name(raw, &universe.translations);
         if !display.is_empty() && !display.starts_with('{') {
@@ -73,6 +92,16 @@ fn resolve_class_name(
         }
     }
     None
+}
+
+/// Returns `true` when `raw` is a generic X4 factory basename placeholder
+/// (`{20102,1001}` or `{20102,1701}`, or resolves to plain `"Factory"`), which
+/// X4 replaces with the station's build/trade/production-derived name.
+fn is_generic_factory_name(raw: &str, resolved: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed == "{20102,1001}"
+        || trimmed == "{20102,1701}"
+        || resolved.eq_ignore_ascii_case("Factory")
 }
 
 /// Convert 1-based `n` to a Roman numeral (e.g. 1 → "I", 4 → "IV"). The game
@@ -107,25 +136,187 @@ fn roman(mut n: u32) -> Option<String> {
     Some(out)
 }
 
-/// For a station, resolve the factory name the game derives from its primary
-/// production ware: production-module macro → ware id → `wares.xml`
-/// `factoryname` (e.g. "Solar Power Plant"). `None` when the station has no
-/// tracked production module or the ware lacks a factory name.
-fn station_factory_name(
+/// For a station, resolve the factory or complex name X4 derives from ALL of
+/// its production modules using `libraries/waregroups.xml` priority:
+/// - 1 distinct produced ware → `wares.xml` `factoryname` (e.g. `"Solar Power Plant"`).
+/// - ≥2 distinct produced wares → find the highest-priority ware group:
+///   - 1 distinct ware in that winning group → that ware's `factoryname`
+///     (e.g. `"Medical Supply Factory"` even when Energy Cells are also produced).
+///   - ≥2 distinct wares in that winning group → the group's `factoryname`
+///     (e.g. `"High Tech Factory"`, `"Refined Goods Complex"`).
+/// - Fallback when `prod_module_wares` is absent (e.g. test fixtures): use
+///   `macro_identifications` of the station's production modules (preferring
+///   non-energy modules over solar panels).
+fn station_production_name(
     world: &map_domain::world::World,
     universe: &map_domain::universe::Universe,
     eid: map_domain::world::EntityId,
 ) -> Option<String> {
-    let prod_macro = world.production_modules.get(&eid)?;
-    let ware = universe.prod_module_wares.get(prod_macro)?;
-    universe.ware_factory_names.get(ware).cloned()
+    let prod_macros = world.production_modules.get(&eid)?;
+    if prod_macros.is_empty() {
+        return None;
+    }
+
+    // Collect distinct produced wares preserving construction order.
+    let mut wares: Vec<&str> = Vec::new();
+    for pm in prod_macros {
+        if let Some(ware) = universe.prod_module_wares.get(pm)
+            && !wares.contains(&ware.as_str())
+        {
+            wares.push(ware.as_str());
+        }
+    }
+
+    if wares.len() == 1 {
+        if let Some(fname) = universe.ware_factory_names.get(wares[0])
+            && !fname.is_empty()
+        {
+            return Some(fname.clone());
+        }
+    } else if wares.len() >= 2 {
+        // Group wares by ware group and pick the highest-priority group
+        // (tie-breaking deterministically by first-seen order in `wares`).
+        let mut group_order: Vec<&str> = Vec::new();
+        let mut group_wares: std::collections::HashMap<&str, Vec<&str>> =
+            std::collections::HashMap::new();
+        for &w in &wares {
+            if let Some(g) = universe.ware_to_group.get(w) {
+                let g_str = g.as_str();
+                if !group_wares.contains_key(g_str) {
+                    group_order.push(g_str);
+                }
+                group_wares.entry(g_str).or_default().push(w);
+            }
+        }
+
+        if let Some(&best_group) = group_order
+            .iter()
+            .max_by_key(|&&g| universe.ware_groups.get(g).map(|m| m.priority).unwrap_or(0))
+        {
+            let members = &group_wares[best_group];
+            if members.len() == 1 {
+                if let Some(fname) = universe.ware_factory_names.get(members[0])
+                    && !fname.is_empty()
+                {
+                    return Some(fname.clone());
+                }
+            } else if let Some(meta) = universe.ware_groups.get(best_group)
+                && !meta.factory_name.is_empty()
+            {
+                return Some(meta.factory_name.clone());
+            }
+            if let Some(fname) = members
+                .first()
+                .and_then(|&w| universe.ware_factory_names.get(w))
+                && !fname.is_empty()
+            {
+                return Some(fname.clone());
+            }
+        }
+
+        // Fallback when waregroups metadata isn't populated: prefer any non-energy
+        // ware's factory name before falling back to energycells.
+        for &w in wares
+            .iter()
+            .filter(|&&w| w != "energycells")
+            .chain(wares.iter().filter(|&&w| w == "energycells"))
+        {
+            if let Some(fname) = universe.ware_factory_names.get(w)
+                && !fname.is_empty()
+            {
+                return Some(fname.clone());
+            }
+        }
+    }
+
+    // Fallback when `prod_module_wares` has no entry for the module: resolve
+    // the module's `<identification>` (preferring non-energy modules).
+    let preferred_macros = prod_macros
+        .iter()
+        .filter(|m| !m.contains("energycells"))
+        .chain(prod_macros.iter().filter(|m| m.contains("energycells")));
+    for pm in preferred_macros {
+        if let Some(prod_ref) = universe.macro_identifications.get(pm) {
+            let display = x4_display_name(prod_ref, &universe.translations);
+            if !display.is_empty() && !display.starts_with('{') {
+                return Some(display);
+            }
+        }
+    }
+
+    None
+}
+
+/// Resolve the body name for a station following X4's in-game precedence:
+///   1. Explicit non-generic `{p,t}` `display_name_ref` (`name=` or `basename=`,
+///      e.g. Headquarters, Woodworm Scrubs, Split War Forge, Defence Platform).
+///   2. Build / trade station capabilities (`Shipyard`, `Wharf`, `Trading Station`).
+///   3. Production modules via `waregroups.xml` priority + `wares.xml` `factoryname`.
+///   4. Defence platform fallback (`defence_*` modules).
+///   5. Station macro identification / generic basename / stripped macro.
+fn resolve_station_body(
+    world: &map_domain::world::World,
+    universe: &map_domain::universe::Universe,
+    eid: map_domain::world::EntityId,
+    macro_name: &str,
+) -> String {
+    // 1. Explicit non-generic `{p,t}` name/basename from the save.
+    let mut generic_ref_fallback: Option<String> = None;
+    if let Some(raw) = world.display_name_refs.get(&eid) {
+        let display = x4_display_name(raw, &universe.translations);
+        if !display.is_empty() && !display.starts_with('{') {
+            if !is_generic_factory_name(raw, &display) {
+                return display;
+            }
+            generic_ref_fallback = Some(display);
+        }
+    }
+
+    // 2. Build & trade stations take precedence over incidental production modules
+    //    (e.g. a player Shipyard/Wharf megacomplex with solar panels).
+    if world.shipyard_stations.contains(&eid) {
+        return localized_or(&universe.translations, 20102, 1071, "Shipyard");
+    }
+    if world.wharf_stations.contains(&eid) {
+        return localized_or(&universe.translations, 20102, 1081, "Wharf");
+    }
+    if world.trade_stations.contains(&eid) {
+        return localized_or(&universe.translations, 20102, 1051, "Trading Station");
+    }
+
+    // 3. Production modules (single-ware factory name or highest-priority group).
+    if let Some(prod_name) = station_production_name(world, universe, eid) {
+        return prod_name;
+    }
+
+    // 4. Defence platform fallback.
+    if world.defence_stations.contains(&eid) {
+        return localized_or(&universe.translations, 20102, 1041, "Defence Platform");
+    }
+
+    // 5. Station macro identification → generic basename → stripped macro.
+    if let Some(macro_ref) = universe
+        .macro_identifications
+        .get(&macro_name.to_lowercase())
+    {
+        let display = x4_display_name(macro_ref, &universe.translations);
+        if !display.is_empty() && !display.starts_with('{') {
+            return display;
+        }
+    }
+    if let Some(generic) = generic_ref_fallback {
+        return generic;
+    }
+    strip_macro(macro_name)
 }
 
 /// Compose the full label minus the trailing `(CODE)`. Mirrors the game's
 /// generated names:
 ///   - Player-renamed entities (literal `name=`): the custom name verbatim.
-///   - Stations: `{faction short} {factory name | class name} {roman(nameindex)}`.
-///   - Ships:    `{faction short} {job name} {class name (incl. variation)} {roman}`.
+///   - Stations: `{faction short?} {resolved station name} {roman(nameindex)}`.
+///   - Ships:    `{faction short?} {job name} {class name (incl. variation)} {roman}`.
+///
+/// Player-owned entities omit the `"PL"` faction prefix just as X4 does in-game.
 /// Empty pieces are dropped; falls back to the raw macro if nothing resolves.
 fn compose_body(
     world: &map_domain::world::World,
@@ -135,32 +326,30 @@ fn compose_body(
 ) -> String {
     // A literal (non-ref) save name is a player-assigned custom name: show it
     // alone, exactly as the game does.
-    if let Some(raw) = world.display_name_refs.get(&eid) {
-        if !raw.trim_start().starts_with('{') {
-            return raw.clone();
-        }
+    if let Some(raw) = world.display_name_refs.get(&eid)
+        && !raw.trim_start().starts_with('{')
+    {
+        return raw.clone();
     }
 
     let mut parts: Vec<String> = Vec::new();
 
-    // Owner faction short name ("ARG").
-    if let Some(meta) = world
-        .factions
-        .get(&eid)
-        .and_then(|fid| universe.faction_table.get(fid))
+    // Owner faction short name ("ARG"). X4 never prefixes player-owned assets
+    // with "PL" (its `prefixname` is deliberately blank in `factions.xml`).
+    let player_fid = universe.faction_strings.get("player").copied();
+    if let Some(&fid) = world.factions.get(&eid)
+        && Some(fid) != player_fid
+        && let Some(meta) = universe.faction_table.get(&fid)
+        && !meta.short_name.is_empty()
     {
-        if !meta.short_name.is_empty() {
-            parts.push(meta.short_name.clone());
-        }
+        parts.push(meta.short_name.clone());
     }
 
     use map_domain::world::LiveObjectKind;
     let is_station = matches!(world.kinds.get(&eid), Some(LiveObjectKind::Station));
 
     if is_station {
-        let body = station_factory_name(world, universe, eid)
-            .or_else(|| resolve_class_name(world, universe, eid, macro_name))
-            .unwrap_or_else(|| strip_macro(macro_name));
+        let body = resolve_station_body(world, universe, eid, macro_name);
         if !body.is_empty() {
             parts.push(body);
         }
@@ -170,10 +359,9 @@ fn compose_body(
             .entity_jobs
             .get(&eid)
             .and_then(|j| universe.job_names.get(j))
+            && !job.is_empty()
         {
-            if !job.is_empty() {
-                parts.push(job.clone());
-            }
+            parts.push(job.clone());
         }
         let body = resolve_class_name(world, universe, eid, macro_name)
             .unwrap_or_else(|| strip_macro(macro_name));
@@ -246,8 +434,11 @@ mod tests {
     use map_domain::world::{LiveObjectKind, World};
 
     fn sample_universe() -> Universe {
-        let mut u = Universe::default();
-        u.translations = sample_translations();
+        let mut u = Universe {
+            translations: sample_translations(),
+            current_locale: 44,
+            ..Default::default()
+        };
         // Add additional translations for the macro-identification test cases.
         u.translations.insert((20101, 30801), "Helios".into());
         u.translations.insert((20111, 5462), "E".into());
@@ -255,7 +446,6 @@ mod tests {
             (20101, 30804),
             "(Helios E){20101,30801} {20111,5462}".into(),
         );
-        u.current_locale = 44;
         // Map "ship_par_l_trans_container_03_a_macro" to its identification ref.
         u.macro_identifications.insert(
             "ship_par_l_trans_container_03_a_macro".into(),
@@ -437,7 +627,7 @@ mod tests {
         );
         w.display_name_refs.insert(7, "{20102,1701}".into());
         w.production_modules
-            .insert(7, "prod_gen_microchips_macro".into());
+            .insert(7, vec!["prod_gen_microchips_macro".into()]);
         assert_eq!(
             resolve_entity_label(&w, &u, 7),
             "Microchip Production (FAC-001)"
@@ -528,7 +718,7 @@ mod tests {
             Some("BPF-030".into()),
         );
         w.production_modules
-            .insert(8, "prod_gen_energycells_macro".into());
+            .insert(8, vec!["prod_gen_energycells_macro".into()]);
         w.name_index.insert(8, 1);
         assert_eq!(
             resolve_entity_label(&w, &u, 8),
@@ -546,5 +736,283 @@ mod tests {
         w.factions.insert(2, FactionId(1));
         w.entity_jobs.insert(2, "somejob".into());
         assert_eq!(resolve_entity_label(&w, &u, 2), "My Best Ship (MBS-001)");
+    }
+
+    /// Universe with Player + Argon factions, wares, and waregroups matching X4.
+    fn universe_with_waregroups() -> Universe {
+        use map_domain::universe::{FactionMeta, WareGroupMeta};
+        let mut u = universe_with_argon();
+        u.faction_strings.insert("argon".into(), FactionId(1));
+        u.faction_strings.insert("player".into(), FactionId(2));
+        u.faction_table.insert(
+            FactionId(2),
+            FactionMeta {
+                display_name: "Player".into(),
+                short_name: "PL".into(),
+                color: [0, 220, 220, 255],
+            },
+        );
+        u.translations.insert((20102, 2011), "Headquarters".into());
+        u.translations.insert((20102, 1071), "Shipyard".into());
+        u.translations.insert((20102, 1081), "Wharf".into());
+        u.translations
+            .insert((20102, 1051), "Trading Station".into());
+        u.translations
+            .insert((20102, 1041), "Defence Platform".into());
+        u.translations
+            .insert((20102, 9901), "Woodworm Scrubs".into());
+
+        // Production modules → wares
+        for (mac, ware) in [
+            ("prod_gen_energycells_macro", "energycells"),
+            ("prod_gen_water_macro", "water"),
+            ("prod_gen_wheat_macro", "wheat"),
+            ("prod_gen_foodrations_macro", "foodrations"),
+            ("prod_gen_medicalsupplies_macro", "medicalsupplies"),
+            ("prod_gen_microchips_macro", "microchips"),
+            ("prod_gen_quantumtubes_macro", "quantumtubes"),
+        ] {
+            u.prod_module_wares.insert(mac.into(), ware.into());
+        }
+        // Wares → factory names
+        for (ware, fname) in [
+            ("energycells", "Solar Power Plant"),
+            ("water", "Water Refinery"),
+            ("wheat", "Wheat Farm"),
+            ("foodrations", "Food Ration Factory"),
+            ("medicalsupplies", "Medical Supply Factory"),
+            ("microchips", "Microchip Factory"),
+            ("quantumtubes", "Quantum Tube Factory"),
+        ] {
+            u.ware_factory_names.insert(ware.into(), fname.into());
+        }
+        // Wares → groups
+        for (ware, grp) in [
+            ("energycells", "energy"),
+            ("water", "water"),
+            ("wheat", "agricultural"),
+            ("foodrations", "food"),
+            ("medicalsupplies", "pharmaceutical"),
+            ("microchips", "hightech"),
+            ("quantumtubes", "hightech"),
+        ] {
+            u.ware_to_group.insert(ware.into(), grp.into());
+        }
+        // Ware groups → priority + complex factory name (exact X4 priorities)
+        for (grp, prio, fname) in [
+            ("energy", 1, "Energy Complex"),
+            ("water", 4, "Water Refinery"),
+            ("agricultural", 5, "Agricultural Goods Factory"),
+            ("food", 6, "Farm"),
+            ("pharmaceutical", 7, "Pharmaceutical Goods Factory"),
+            ("hightech", 11, "High Tech Factory"),
+        ] {
+            u.ware_groups.insert(
+                grp.into(),
+                WareGroupMeta {
+                    priority: prio,
+                    factory_name: fname.into(),
+                },
+            );
+        }
+        u
+    }
+
+    #[test]
+    fn player_shipyard_megacomplex_with_solar_panels_is_shipyard_without_pl_prefix() {
+        let u = universe_with_waregroups();
+        let mut w = World::new();
+        // Mirrors real player station IZI-246: Shipyard + Wharf + solar panel first.
+        w.insert_entity(
+            10,
+            "station_gen_factory_base_01_macro".into(),
+            LiveObjectKind::Station,
+            Some(FactionId(2)), // player
+            glam::Vec3::ZERO,
+            SectorId(1),
+            None,
+            Some("IZI-246".into()),
+        );
+        w.shipyard_stations.insert(10);
+        w.wharf_stations.insert(10);
+        w.production_modules.insert(
+            10,
+            vec![
+                "prod_gen_energycells_macro".into(),
+                "prod_gen_microchips_macro".into(),
+            ],
+        );
+        w.name_index.insert(10, 1);
+        assert_eq!(resolve_entity_label(&w, &u, 10), "Shipyard I (IZI-246)");
+    }
+
+    #[test]
+    fn player_multi_ware_complex_with_solar_panel_uses_highest_priority_group() {
+        let u = universe_with_waregroups();
+        let mut w = World::new();
+        // Mirrors real player station FDH-717: energycells first, plus water,
+        // wheat, foodrations, medicalsupplies (highest group = pharmaceutical = 7, 1 ware).
+        w.insert_entity(
+            11,
+            "station_gen_factory_base_01_macro".into(),
+            LiveObjectKind::Station,
+            Some(FactionId(2)), // player
+            glam::Vec3::ZERO,
+            SectorId(1),
+            None,
+            Some("FDH-717".into()),
+        );
+        w.production_modules.insert(
+            11,
+            vec![
+                "prod_gen_energycells_macro".into(),
+                "prod_gen_water_macro".into(),
+                "prod_gen_wheat_macro".into(),
+                "prod_gen_foodrations_macro".into(),
+                "prod_gen_medicalsupplies_macro".into(),
+            ],
+        );
+        w.name_index.insert(11, 1);
+        assert_eq!(
+            resolve_entity_label(&w, &u, 11),
+            "Medical Supply Factory I (FDH-717)"
+        );
+
+        // Multi-ware complex with 2 wares in highest-priority group (hightech=11)
+        // → uses the group's complex factory name ("High Tech Factory").
+        w.insert_entity(
+            12,
+            "station_gen_factory_base_01_macro".into(),
+            LiveObjectKind::Station,
+            Some(FactionId(1)), // argon
+            glam::Vec3::ZERO,
+            SectorId(1),
+            None,
+            Some("SUX-856".into()),
+        );
+        w.production_modules.insert(
+            12,
+            vec![
+                "prod_gen_energycells_macro".into(),
+                "prod_gen_microchips_macro".into(),
+                "prod_gen_quantumtubes_macro".into(),
+            ],
+        );
+        w.name_index.insert(12, 3);
+        assert_eq!(
+            resolve_entity_label(&w, &u, 12),
+            "ARG High Tech Factory III (SUX-856)"
+        );
+    }
+
+    #[test]
+    fn player_hq_and_special_npc_basenames_beat_production_modules() {
+        let u = universe_with_waregroups();
+        let mut w = World::new();
+        // Unrenamed Player HQ with a solar panel attached.
+        w.insert_entity(
+            13,
+            "station_gen_factory_base_01_macro".into(),
+            LiveObjectKind::Station,
+            Some(FactionId(2)), // player
+            glam::Vec3::ZERO,
+            SectorId(1),
+            None,
+            Some("PHQ-001".into()),
+        );
+        w.display_name_refs.insert(13, "{20102,2011}".into());
+        w.production_modules
+            .insert(13, vec!["prod_gen_energycells_macro".into()]);
+        assert_eq!(resolve_entity_label(&w, &u, 13), "Headquarters (PHQ-001)");
+
+        // Special NPC station with explicit basename + production module.
+        w.insert_entity(
+            14,
+            "station_gen_factory_base_01_macro".into(),
+            LiveObjectKind::Station,
+            Some(FactionId(1)), // argon
+            glam::Vec3::ZERO,
+            SectorId(1),
+            None,
+            Some("JHG-313".into()),
+        );
+        w.display_name_refs.insert(14, "{20102,9901}".into());
+        w.production_modules
+            .insert(14, vec!["prod_gen_wheat_macro".into()]);
+        assert_eq!(
+            resolve_entity_label(&w, &u, 14),
+            "ARG Woodworm Scrubs (JHG-313)"
+        );
+    }
+
+    #[test]
+    fn player_defence_platform_and_pure_solar_power_plant_named_correctly() {
+        let u = universe_with_waregroups();
+        let mut w = World::new();
+
+        // Player defence station (no prod modules, has defence_*).
+        w.insert_entity(
+            15,
+            "station_gen_factory_base_01_macro".into(),
+            LiveObjectKind::Station,
+            Some(FactionId(2)),
+            glam::Vec3::ZERO,
+            SectorId(1),
+            None,
+            Some("DEF-001".into()),
+        );
+        w.defence_stations.insert(15);
+        w.name_index.insert(15, 1);
+        assert_eq!(
+            resolve_entity_label(&w, &u, 15),
+            "Defence Platform I (DEF-001)"
+        );
+
+        // Player single-ware Solar Power Plant (really only produces energycells).
+        w.insert_entity(
+            16,
+            "station_gen_factory_base_01_macro".into(),
+            LiveObjectKind::Station,
+            Some(FactionId(2)),
+            glam::Vec3::ZERO,
+            SectorId(1),
+            None,
+            Some("SPP-001".into()),
+        );
+        w.production_modules
+            .insert(16, vec!["prod_gen_energycells_macro".into()]);
+        w.name_index.insert(16, 1);
+        assert_eq!(
+            resolve_entity_label(&w, &u, 16),
+            "Solar Power Plant I (SPP-001)"
+        );
+
+        // Player custom-named station.
+        w.insert_entity(
+            17,
+            "station_gen_factory_base_01_macro".into(),
+            LiveObjectKind::Station,
+            Some(FactionId(2)),
+            glam::Vec3::ZERO,
+            SectorId(1),
+            None,
+            Some("CUS-001".into()),
+        );
+        w.display_name_refs.insert(17, "Heretic Megahub".into());
+        w.production_modules
+            .insert(17, vec!["prod_gen_energycells_macro".into()]);
+        assert_eq!(
+            resolve_entity_label(&w, &u, 17),
+            "Heretic Megahub (CUS-001)"
+        );
+    }
+
+    #[test]
+    fn resolve_location_name_translates_sector_ref_and_passes_literals() {
+        let mut u = Universe::default();
+        u.translations
+            .insert((20004, 310011), "Heretic's End".into());
+        assert_eq!(resolve_location_name("{20004,310011}", &u), "Heretic's End");
+        assert_eq!(resolve_location_name("Argon Prime", &u), "Argon Prime");
     }
 }

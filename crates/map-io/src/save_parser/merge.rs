@@ -5,7 +5,18 @@ use std::collections::HashMap;
 use map_domain::ids::{FactionId, SectorId};
 use map_domain::world::World;
 
-use super::types::EntityRecord;
+use super::types::{EntityRecord, GateRecord};
+
+/// Populate `world.gate_states` from per-sector Stage 3 gate records.
+pub fn merge_gates(world: &mut World, gate_batches: Vec<Vec<GateRecord>>) {
+    for batch in gate_batches {
+        for g in batch {
+            world
+                .gate_states
+                .insert((g.sector_macro, g.gate_conn), g.state);
+        }
+    }
+}
 
 /// Combine all per-worker entity lists into a single `World`. Resolves each
 /// record's `sector_macro` via `sector_macros` (drops records whose sector
@@ -39,8 +50,9 @@ pub fn merge(
             let entity_id = r.id;
             let trade_offers = r.trade_offers;
             let display_name_ref = r.display_name_ref;
-            let production_module_macro = r.production_module_macro;
-            let (is_wharf, is_shipyard, is_trade) = (r.is_wharf, r.is_shipyard, r.is_trade);
+            let production_module_macros = r.production_module_macros;
+            let (is_wharf, is_shipyard, is_trade, is_defence) =
+                (r.is_wharf, r.is_shipyard, r.is_trade, r.is_defence);
             // Add the enclosing zone's sector-relative position (km) so live
             // objects share the same frame as static gates. Named static zones
             // carry a zero save offset and get their position from here; dynamic
@@ -68,10 +80,14 @@ pub fn merge(
             if let Some(name_ref) = display_name_ref {
                 world.display_name_refs.insert(entity_id, name_ref);
             }
-            if let Some(mc) = production_module_macro {
-                world
-                    .production_modules
-                    .insert(entity_id, mc.to_lowercase());
+            if !production_module_macros.is_empty() {
+                world.production_modules.insert(
+                    entity_id,
+                    production_module_macros
+                        .into_iter()
+                        .map(|m| m.to_lowercase())
+                        .collect(),
+                );
             }
             if is_wharf {
                 world.wharf_stations.insert(entity_id);
@@ -81,6 +97,9 @@ pub fn merge(
             }
             if is_trade {
                 world.trade_stations.insert(entity_id);
+            }
+            if is_defence {
+                world.defence_stations.insert(entity_id);
             }
             if let Some(ni) = r.name_index {
                 world.name_index.insert(entity_id, ni);
@@ -120,10 +139,11 @@ mod tests {
                 zone_macro: None,
                 trade_offers: vec![],
                 display_name_ref: None,
-                production_module_macro: None,
+                production_module_macros: vec![],
                 is_wharf: false,
                 is_shipyard: false,
                 is_trade: false,
+                is_defence: false,
                 name_index: None,
                 job: None,
                 is_wreck: false,
@@ -140,10 +160,11 @@ mod tests {
                 zone_macro: None,
                 trade_offers: vec![],
                 display_name_ref: None,
-                production_module_macro: None,
+                production_module_macros: vec![],
                 is_wharf: false,
                 is_shipyard: false,
                 is_trade: false,
+                is_defence: false,
                 name_index: None,
                 job: None,
                 is_wreck: false,
@@ -177,10 +198,11 @@ mod tests {
             zone_macro: None,
             trade_offers: vec![],
             display_name_ref: None,
-            production_module_macro: None,
+            production_module_macros: vec![],
             is_wharf: false,
             is_shipyard: false,
             is_trade: false,
+            is_defence: false,
             name_index: None,
             job: None,
             is_wreck: false,
@@ -207,10 +229,11 @@ mod tests {
             zone_macro: None,
             trade_offers: vec![],
             display_name_ref: None,
-            production_module_macro: None,
+            production_module_macros: vec![],
             is_wharf: false,
             is_shipyard: false,
             is_trade: false,
+            is_defence: false,
             name_index: None,
             job: None,
             is_wreck: false,
@@ -243,10 +266,11 @@ mod tests {
                 desired: 1200,
             }],
             display_name_ref: None,
-            production_module_macro: None,
+            production_module_macros: vec![],
             is_wharf: false,
             is_shipyard: false,
             is_trade: false,
+            is_defence: false,
             name_index: None,
             job: None,
             is_wreck: false,
@@ -277,10 +301,14 @@ mod tests {
             zone_macro: None,
             trade_offers: vec![],
             display_name_ref: None,
-            production_module_macro: Some("prod_gen_microchips_macro".into()),
+            production_module_macros: vec![
+                "prod_gen_energycells_macro".into(),
+                "prod_gen_microchips_macro".into(),
+            ],
             is_wharf: false,
             is_shipyard: false,
             is_trade: false,
+            is_defence: false,
             name_index: None,
             job: None,
             is_wreck: false,
@@ -292,8 +320,13 @@ mod tests {
         let zp = HashMap::new();
         let world = merge(vec![records], Some(&sm), &zp, &mut fs, &mut next);
         assert_eq!(
-            world.production_modules.get(&0x77).map(String::as_str),
-            Some("prod_gen_microchips_macro")
+            world.production_modules.get(&0x77).map(Vec::as_slice),
+            Some(
+                &[
+                    "prod_gen_energycells_macro".to_string(),
+                    "prod_gen_microchips_macro".to_string()
+                ][..]
+            )
         );
     }
 
@@ -312,10 +345,11 @@ mod tests {
                 zone_macro: None,
                 trade_offers: vec![],
                 display_name_ref: None,
-                production_module_macro: None,
+                production_module_macros: vec![],
                 is_wharf: true,
                 is_shipyard: false,
                 is_trade: false,
+                is_defence: false,
                 name_index: None,
                 job: None,
                 is_wreck: false,
@@ -332,10 +366,11 @@ mod tests {
                 zone_macro: None,
                 trade_offers: vec![],
                 display_name_ref: None,
-                production_module_macro: None,
+                production_module_macros: vec![],
                 is_wharf: false,
                 is_shipyard: true,
                 is_trade: false,
+                is_defence: false,
                 name_index: None,
                 job: None,
                 is_wreck: false,
@@ -367,10 +402,11 @@ mod tests {
                 zone_macro: None,
                 trade_offers: vec![],
                 display_name_ref: None,
-                production_module_macro: None,
+                production_module_macros: vec![],
                 is_wharf: false,
                 is_shipyard: false,
                 is_trade: false,
+                is_defence: false,
                 name_index: None,
                 job: None,
                 is_wreck: true,
@@ -387,10 +423,11 @@ mod tests {
                 zone_macro: None,
                 trade_offers: vec![],
                 display_name_ref: None,
-                production_module_macro: None,
+                production_module_macros: vec![],
                 is_wharf: false,
                 is_shipyard: false,
                 is_trade: false,
+                is_defence: false,
                 name_index: None,
                 job: None,
                 is_wreck: false,
@@ -420,10 +457,11 @@ mod tests {
             zone_macro: None,
             trade_offers: vec![],
             display_name_ref: Some("{20101,122701}".into()),
-            production_module_macro: None,
+            production_module_macros: vec![],
             is_wharf: false,
             is_shipyard: false,
             is_trade: false,
+            is_defence: false,
             name_index: None,
             job: None,
             is_wreck: false,

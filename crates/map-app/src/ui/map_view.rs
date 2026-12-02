@@ -386,10 +386,51 @@ fn stroke_route_path(painter: &egui::Painter, pts: &[Pos2], stroke: Stroke) {
     }
 }
 
+/// Stroke a polyline with crisp arc-length-parameterised dashes (used for
+/// inactive/dormant jumpgate connections so they never read as active routes).
+fn stroke_dashed_route_path(
+    painter: &egui::Painter,
+    pts: &[Pos2],
+    stroke: Stroke,
+    dash_len: f32,
+    gap_len: f32,
+) {
+    if pts.len() < 2 || dash_len <= 0.0 {
+        return;
+    }
+    let period = dash_len + gap_len.max(0.5);
+    let mut dist = 0.0_f32;
+    for seg in pts.windows(2) {
+        let a = seg[0];
+        let b = seg[1];
+        let d = b - a;
+        let seg_len = d.length();
+        if seg_len < 1e-4 {
+            continue;
+        }
+        let dir = d / seg_len;
+        let mut cursor = 0.0_f32;
+        while cursor < seg_len {
+            let phase = (dist + cursor) % period;
+            if phase < dash_len {
+                let take = (dash_len - phase).min(seg_len - cursor);
+                let p0 = a + dir * cursor;
+                let p1 = a + dir * (cursor + take);
+                painter.line_segment([p0, p1], stroke);
+                cursor += take;
+            } else {
+                cursor += (period - phase).min(seg_len - cursor);
+            }
+        }
+        dist += seg_len;
+    }
+}
+
 struct PreparedRoute {
     from: SectorId,
     to: SectorId,
     gate_type: GateType,
+    active: bool,
     bidirectional_sh: bool,
     a_from: Pos2,
     a_to: Pos2,
@@ -450,6 +491,7 @@ fn prepare_route(
         from: route.from,
         to: route.to,
         gate_type: route.gate_type.clone(),
+        active: route.active,
         bidirectional_sh: route.bidirectional_sh,
         a_from,
         a_to,
@@ -468,6 +510,25 @@ fn draw_jumpgate_route(painter: &egui::Painter, route: &PreparedRoute, hex_r: f3
     }
     let pts = sample_route_points(route.a_from, route.ctrl, route.a_to);
     let curve_len = polyline_length(&pts);
+
+    if !route.active {
+        let alpha = if route.is_highlighted {
+            155
+        } else {
+            scale_alpha(78, dim)
+        };
+        stroke_dashed_route_path(
+            painter,
+            &pts,
+            Stroke::new(
+                if route.is_highlighted { 1.3 } else { 1.05 },
+                theme::with_alpha(theme::WRECK_SLATE, alpha),
+            ),
+            4.5,
+            4.5,
+        );
+        return;
+    }
 
     if route.is_highlighted {
         // Subtle hairline lift on active/hovered jumpgates — crisp and understated
@@ -709,6 +770,23 @@ fn draw_gate_socket_pip(
     };
 
     match route.gate_type {
+        GateType::Standard if !route.active => {
+            let slate_alpha = if is_highlighted {
+                175
+            } else {
+                scale_alpha(105, dim)
+            };
+            painter.circle_filled(
+                pos,
+                pip_r + 0.8,
+                theme::with_alpha(theme::BG_VOID, scale_alpha(200, dim.max(0.5))),
+            );
+            painter.circle_stroke(
+                pos,
+                pip_r * 0.9,
+                Stroke::new(1.1, theme::with_alpha(theme::WRECK_SLATE, slate_alpha)),
+            );
+        }
         GateType::Standard => {
             let dot_col = if is_active_sector_end && is_highlighted {
                 theme::SELECTION
@@ -784,6 +862,7 @@ struct CachedRoute {
     from: SectorId,
     to: SectorId,
     gate_type: GateType,
+    active: bool,
     bidirectional_sh: bool,
     ctrl_u: Option<GVec2>,
 }
@@ -802,7 +881,7 @@ pub struct MapView {
     pending_focus_sector: Option<SectorId>,
 
     // Cached obstacle-avoiding connection routes in universe space
-    route_cache_key: (usize, usize),
+    route_cache_key: (usize, usize, u64),
     cached_routes: Vec<CachedRoute>,
 
     // Screen rects occupied by floating HUD overlays on the previous frame,
@@ -822,7 +901,7 @@ impl Default for MapView {
             anim_goal_pan: None,
             anim_goal_zoom: None,
             pending_focus_sector: None,
-            route_cache_key: (0, 0),
+            route_cache_key: (0, 0, 0),
             cached_routes: Vec::new(),
             last_hud_rects: Vec::new(),
         }
@@ -890,7 +969,11 @@ impl MapView {
     }
 
     fn ensure_route_cache(&mut self, universe: &Universe) {
-        let key = (universe.sectors.len(), universe.connections.len());
+        let key = (
+            universe.sectors.len(),
+            universe.connections.len(),
+            universe.route_revision,
+        );
         if self.route_cache_key == key && !self.cached_routes.is_empty() {
             return;
         }
@@ -938,6 +1021,7 @@ impl MapView {
                 from: conn.from,
                 to: conn.to,
                 gate_type: conn.gate_type.clone(),
+                active: conn.active,
                 bidirectional_sh: reverse_exists,
                 ctrl_u,
             });
@@ -2221,5 +2305,49 @@ mod tests {
         assert_eq!(pts.len(), ROUTE_BEZIER_SEGMENTS + 1);
         assert_eq!(pts.first().copied(), Some(p0));
         assert_eq!(pts.last().copied(), Some(p1));
+    }
+
+    #[test]
+    fn route_cache_invalidates_when_route_revision_changes() {
+        use map_domain::universe::{Connection, Sector};
+        let mut u = Universe::default();
+        u.sectors.push(Sector {
+            id: SectorId(1),
+            name: "A".into(),
+            faction: None,
+            map_position: GVec2::new(0.0, 0.0),
+            static_objects: vec![],
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+        });
+        u.sectors.push(Sector {
+            id: SectorId(2),
+            name: "B".into(),
+            faction: None,
+            map_position: GVec2::new(20.0, 0.0),
+            static_objects: vec![],
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+        });
+        u.connections.push(Connection {
+            from: SectorId(1),
+            to: SectorId(2),
+            gate_type: GateType::Standard,
+            active: true,
+        });
+
+        let mut mv = MapView::default();
+        mv.ensure_route_cache(&u);
+        assert_eq!(mv.cached_routes.len(), 1);
+        assert!(mv.cached_routes[0].active);
+
+        // Flip active state & bump route_revision (as apply_gate_overrides does).
+        u.connections[0].active = false;
+        u.route_revision += 1;
+        mv.ensure_route_cache(&u);
+        assert_eq!(mv.cached_routes.len(), 1);
+        assert!(!mv.cached_routes[0].active);
     }
 }

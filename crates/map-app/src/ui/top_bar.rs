@@ -860,13 +860,16 @@ impl TopBar {
 
                     // Clickable Player Location button (full pill wide, compact ◎ icon narrow)
                     if !meta.player_location_name.is_empty() {
+                        let loc_name = crate::colors::resolve_location_name(
+                            &meta.player_location_name,
+                            universe,
+                        );
                         let loc_lbl = if show_player_label {
-                            format!("◎ {}", meta.player_location_name)
+                            format!("◎ {loc_name}")
                         } else {
                             "◎".to_string()
                         };
-                        let loc_tip =
-                            format!("Jump to player sector: {}", meta.player_location_name);
+                        let loc_tip = format!("Jump to player sector: {loc_name}");
                         if ui
                             .add(
                                 egui::Button::new(

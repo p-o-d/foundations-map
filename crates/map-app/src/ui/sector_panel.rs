@@ -324,17 +324,26 @@ impl SectorPanel {
                 .show(ui, |ui| {
                     for obj in statics {
                         let is_sel = selected_obj == Some(obj.id);
-                        let accent = match obj.kind {
-                            StaticObjectKind::Highway => theme::GATE_GREEN,
-                            StaticObjectKind::Gate => theme::GATE_BLUE,
-                            _ => theme::TEXT_MUTED,
+                        let is_inactive = obj.is_inactive();
+                        let accent = if is_inactive {
+                            theme::WRECK_SLATE
+                        } else {
+                            match obj.kind {
+                                StaticObjectKind::Highway => theme::GATE_GREEN,
+                                StaticObjectKind::Gate => theme::GATE_BLUE,
+                                _ => theme::TEXT_MUTED,
+                            }
                         };
-                        let badge = match obj.kind {
-                            StaticObjectKind::Gate => "GATE",
-                            StaticObjectKind::Highway => "HWY",
-                            StaticObjectKind::Anomaly => "ANOM",
-                            StaticObjectKind::ResourceZone => "RES",
-                            StaticObjectKind::Station => "STN",
+                        let badge = if is_inactive {
+                            "INACT"
+                        } else {
+                            match obj.kind {
+                                StaticObjectKind::Gate => "GATE",
+                                StaticObjectKind::Highway => "HWY",
+                                StaticObjectKind::Anomaly => "ANOM",
+                                StaticObjectKind::ResourceZone => "RES",
+                                StaticObjectKind::Station => "STN",
+                            }
                         };
                         if selectable_object_row(
                             ui,
@@ -621,6 +630,13 @@ fn show_2d_sector_dashboard(
         neighbours.sort_by_key(|id| id.0);
         neighbours.dedup();
         let conns = universe.connections_for(sector.id);
+        // Sort active connections ahead of dormant/inactive ones.
+        neighbours.sort_by_key(|nb_id| {
+            let is_active = conns
+                .iter()
+                .any(|c| (c.from == *nb_id || c.to == *nb_id) && c.active);
+            (!is_active, nb_id.0)
+        });
 
         theme::section_label(ui, &format!("CONNECTIONS ({})", neighbours.len()));
         ui.add_space(4.0);
@@ -635,15 +651,42 @@ fn show_2d_sector_dashboard(
 
         for nb_id in &neighbours {
             if let Some(nb) = universe.sector(*nb_id) {
-                let gate_type = conns
+                let is_sh = conns.iter().any(|c| {
+                    (c.from == *nb_id || c.to == *nb_id)
+                        && matches!(c.gate_type, GateType::Superhighway)
+                });
+                let is_active = conns
                     .iter()
-                    .find(|c| c.from == *nb_id || c.to == *nb_id)
-                    .map(|c| &c.gate_type);
-                let is_sh = matches!(gate_type, Some(GateType::Superhighway));
+                    .any(|c| (c.from == *nb_id || c.to == *nb_id) && c.active);
                 let f_col = nb
                     .faction
                     .map(|fid| crate::colors::faction_color(universe, fid))
                     .unwrap_or(theme::TEXT_MUTED);
+                let (arrow, arrow_col, tag, tag_col, name_col) = if !is_active {
+                    (
+                        "⊘",
+                        theme::WRECK_SLATE,
+                        "INACTIVE",
+                        theme::WRECK_SLATE,
+                        theme::TEXT_MUTED,
+                    )
+                } else if is_sh {
+                    (
+                        "⇒",
+                        theme::GATE_GREEN,
+                        "HWY",
+                        theme::GATE_GREEN,
+                        theme::TEXT_PRIMARY,
+                    )
+                } else {
+                    (
+                        "→",
+                        theme::GATE_BLUE,
+                        "GATE",
+                        theme::TEXT_FAINT,
+                        theme::TEXT_PRIMARY,
+                    )
+                };
 
                 // Reserve a background shape slot BEFORE painting row text so the
                 // hover fill renders cleanly behind the label and direction arrow.
@@ -656,21 +699,19 @@ fn show_2d_sector_dashboard(
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new(if is_sh { "⇒" } else { "→" })
+                                egui::RichText::new(arrow)
                                     .size(12.0)
                                     .strong()
-                                    .color(if is_sh {
-                                        theme::GATE_GREEN
-                                    } else {
-                                        theme::GATE_BLUE
-                                    }),
+                                    .color(arrow_col),
                             );
-                            ui.label(egui::RichText::new("●").size(8.5).color(f_col));
+                            ui.label(egui::RichText::new("●").size(8.5).color(if is_active {
+                                f_col
+                            } else {
+                                theme::with_alpha(f_col, 110)
+                            }));
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(&nb.name)
-                                        .size(12.5)
-                                        .color(theme::TEXT_PRIMARY),
+                                    egui::RichText::new(&nb.name).size(12.5).color(name_col),
                                 )
                                 .truncate()
                                 .selectable(false),
@@ -679,14 +720,10 @@ fn show_2d_sector_dashboard(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.label(
-                                        egui::RichText::new(if is_sh { "HWY" } else { "GATE" })
+                                        egui::RichText::new(tag)
                                             .size(9.5)
                                             .monospace()
-                                            .color(if is_sh {
-                                                theme::GATE_GREEN
-                                            } else {
-                                                theme::TEXT_FAINT
-                                            }),
+                                            .color(tag_col),
                                     );
                                 },
                             );
@@ -952,10 +989,14 @@ fn render_selected_static_card(
         ui.horizontal_wrapped(|ui| {
             let kind_col = match obj.kind {
                 StaticObjectKind::Highway => theme::GATE_GREEN,
+                StaticObjectKind::Gate if obj.is_inactive() => theme::WRECK_SLATE,
                 StaticObjectKind::Gate => theme::GATE_BLUE,
                 _ => theme::ACCENT,
             };
             theme::pill_badge(ui, static_kind_label(&obj.kind), kind_col);
+            if obj.is_inactive() {
+                theme::pill_badge(ui, "INACTIVE", theme::WRECK_SLATE);
+            }
             if let Some(f) = obj.faction {
                 theme::pill_badge(
                     ui,

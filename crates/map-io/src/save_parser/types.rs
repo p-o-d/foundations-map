@@ -1,6 +1,6 @@
 //! Shared types for the parallel save parser.
 
-use map_domain::world::{LiveObjectKind, TradeOffer};
+use map_domain::world::{LiveGateState, LiveObjectKind, TradeOffer};
 use std::ops::Range;
 
 /// Map sector_macro (lowercase) → faction owner string from `<sector owner="...">`.
@@ -35,19 +35,37 @@ pub struct EntityRecord {
     pub zone_macro: Option<String>,
     pub trade_offers: Vec<TradeOffer>,
     pub display_name_ref: Option<String>,
-    pub production_module_macro: Option<String>,
+    /// All distinct `prod_*` macros (lowercase, in construction order) on a station.
+    pub production_module_macros: Vec<String>,
     /// Station carries a wharf build-module (builds S/M ships).
     pub is_wharf: bool,
     /// Station carries a shipyard build-module (builds L/XL ships / carriers).
     pub is_shipyard: bool,
     /// Station macro identifies it as a trading station (`tradestation`).
     pub is_trade: bool,
+    /// Station carries `defence_*` modules in its construction sequence.
+    pub is_defence: bool,
     /// `nameindex` attribute → trailing roman numeral on generated names.
     pub name_index: Option<u32>,
     /// `job` id (lowercase) → job-name prefix for NPC ships.
     pub job: Option<String>,
     /// Entity carries `state="wreck"` — a destroyed hull, not a live ship.
     pub is_wreck: bool,
+}
+
+/// Live gate state extracted from one `<component class="gate">` inside a sector chunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateRecord {
+    pub sector_macro: String, // lowercase
+    pub gate_conn: String,    // lowercase e.g. "connection_clustergate008to704"
+    pub state: LiveGateState,
+}
+
+/// Combined output of parsing one sector chunk in Stage 3.
+#[derive(Debug, Default)]
+pub struct SectorChunkResult {
+    pub entities: Vec<EntityRecord>,
+    pub gates: Vec<GateRecord>,
 }
 
 #[cfg(test)]
@@ -79,10 +97,11 @@ mod tests {
             zone_macro: None,
             trade_offers: vec![],
             display_name_ref: Some("{20102,1701}".into()),
-            production_module_macro: None,
+            production_module_macros: vec![],
             is_wharf: false,
             is_shipyard: false,
             is_trade: false,
+            is_defence: false,
             name_index: None,
             job: None,
             is_wreck: false,
@@ -90,6 +109,6 @@ mod tests {
         assert_eq!(e.id, 0x100);
         assert_eq!(e.display_name_ref.as_deref(), Some("{20102,1701}"));
         assert!(e.trade_offers.is_empty());
-        assert_eq!(e.production_module_macro, None);
+        assert!(e.production_module_macros.is_empty());
     }
 }
