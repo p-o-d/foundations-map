@@ -6,4 +6,5 @@ pub mod macro_index;
 pub mod save_parser;
 pub mod save_watcher;
 pub mod vfs;
+pub mod xml_diff;
 pub mod xml_parser;

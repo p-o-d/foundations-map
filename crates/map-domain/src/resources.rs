@@ -20,7 +20,7 @@ pub enum ResourceTier {
 impl ResourceTier {
     /// Parse the tier token from a `resourcearea` ref (e.g. `"veryhigh"`).
     pub fn parse(s: &str) -> Option<Self> {
-        Some(match s {
+        Some(match s.to_ascii_lowercase().as_str() {
             "verylow" => ResourceTier::VeryLow,
             "low" => ResourceTier::Low,
             "medium" => ResourceTier::Medium,
@@ -54,22 +54,21 @@ pub struct SectorResource {
 }
 
 /// Collapse all areas of the same ware into one row: richest tier + summed
-/// amount. Result sorted by ware id for stable display order.
+/// amount (saturating to prevent overflow on huge modded counts). Ware IDs are
+/// lowercased consistently and results are sorted by ware id for stable display
+/// order.
 pub fn combine_resources(areas: &[SectorResource]) -> Vec<SectorResource> {
     use std::collections::BTreeMap;
-    let mut by_ware: BTreeMap<&str, (ResourceTier, u32)> = BTreeMap::new();
+    let mut by_ware: BTreeMap<String, (ResourceTier, u32)> = BTreeMap::new();
     for a in areas {
-        let entry = by_ware.entry(a.ware.as_str()).or_insert((a.tier, 0));
+        let ware = a.ware.to_lowercase();
+        let entry = by_ware.entry(ware).or_insert((a.tier, 0));
         entry.0 = entry.0.max(a.tier);
-        entry.1 += a.amount;
+        entry.1 = entry.1.saturating_add(a.amount);
     }
     by_ware
         .into_iter()
-        .map(|(ware, (tier, amount))| SectorResource {
-            ware: ware.to_string(),
-            tier,
-            amount,
-        })
+        .map(|(ware, (tier, amount))| SectorResource { ware, tier, amount })
         .collect()
 }
 
@@ -81,6 +80,10 @@ mod tests {
     fn tier_parse_and_order() {
         assert_eq!(
             ResourceTier::parse("veryhigh"),
+            Some(ResourceTier::VeryHigh)
+        );
+        assert_eq!(
+            ResourceTier::parse("VeryHigh"),
             Some(ResourceTier::VeryHigh)
         );
         assert_eq!(ResourceTier::parse("nope"), None);
@@ -127,6 +130,45 @@ mod tests {
                 ware: "ore".into(),
                 tier: ResourceTier::High,
                 amount: 7
+            }
+        );
+    }
+
+    #[test]
+    fn combine_lowercases_ware_and_saturates_huge_amounts() {
+        let areas = vec![
+            SectorResource {
+                ware: "Ore".into(),
+                tier: ResourceTier::Low,
+                amount: u32::MAX - 10,
+            },
+            SectorResource {
+                ware: "ORE".into(),
+                tier: ResourceTier::VeryHigh,
+                amount: 500,
+            },
+            SectorResource {
+                ware: "Silicon".into(),
+                tier: ResourceTier::Medium,
+                amount: 12,
+            },
+        ];
+        let out = combine_resources(&areas);
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            out[0],
+            SectorResource {
+                ware: "ore".into(),
+                tier: ResourceTier::VeryHigh,
+                amount: u32::MAX
+            }
+        );
+        assert_eq!(
+            out[1],
+            SectorResource {
+                ware: "silicon".into(),
+                tier: ResourceTier::Medium,
+                amount: 12
             }
         );
     }

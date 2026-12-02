@@ -1,13 +1,17 @@
 //! Shared helper for resolving X4 translation refs into human display names.
 //!
 //! `x4_display_name` applies X4's display conventions uniformly:
-//!   - Text starting with `(NAME)`: NAME is the display (translator-asserted
-//!     composite name); the rest is X4 internal composition.
-//!   - Text starting with `{p,t}` or plain text: substitute each `{p,t}`
-//!     recursively via the same function (so sub-refs strip their own
-//!     trailing translator parens), then strip any trailing unescaped
-//!     `(description)` from the result.
-//!   - `\(` and `\)` escape sequences are unescaped in the final output.
+//!   - X4 color escape sequences (`\x1bR`, `\033G`, `#RRGGBB#`, `#AARRGGBB#`)
+//!     are stripped cleanly.
+//!   - Text that is solely `(NAME)` preserves `NAME`.
+//!   - Text starting with `(HINT)body…` prefers the substituted `body` (so
+//!     localized refs win over English hints), falling back to `HINT` if `body`
+//!     contains unresolved `{p,t}` refs or resolves to empty.
+//!   - `{p,t}` refs are substituted recursively; an unclosed `{` before a valid
+//!     `{p,t}` does not swallow the valid ref.
+//!   - Inline and multiple trailing unescaped `(...)` translator comments are
+//!     stripped, while `\(` and `\)` are unescaped to literal parentheses at the
+//!     top level.
 
 use std::collections::HashMap;
 
@@ -16,7 +20,8 @@ const MAX_RECURSION_DEPTH: u32 = 6;
 /// Resolve an X4 translation entry into a clean human display name.
 /// `translations` maps `(page_id, text_id)` → raw entry text.
 pub fn x4_display_name(text: &str, translations: &HashMap<(u32, u32), String>) -> String {
-    x4_display_name_inner(text, translations, 0)
+    let raw = x4_display_name_inner(text, translations, 0);
+    unescape_parens(raw.trim())
 }
 
 fn x4_display_name_inner(
@@ -24,27 +29,32 @@ fn x4_display_name_inner(
     translations: &HashMap<(u32, u32), String>,
     depth: u32,
 ) -> String {
-    let trimmed = text.trim();
+    let no_color = strip_color_codes(text);
+    let trimmed = no_color.trim();
 
-    if let Some(rest) = trimmed.strip_prefix('(') {
-        if let Some(close) = find_unescaped(rest, ')') {
-            let inner = rest[..close].trim();
-            let after = rest[close + 1..].trim();
-            if after.is_empty() {
-                // Pure `(NAME)` — the parenthetical is the display.
-                return unescape_parens(inner);
-            }
-            // `(HINT)body…` — the leading paren is the translator's English
-            // hint for what `body` will resolve to. Always prefer the
-            // substituted body so localized refs win over the English hint.
-            let substituted = if depth >= MAX_RECURSION_DEPTH {
-                after.to_string()
-            } else {
-                substitute_refs(after, translations, depth)
-            };
-            let stripped = strip_trailing_paren(substituted.trim());
-            return unescape_parens(stripped.trim());
+    if let Some(rest) = trimmed.strip_prefix('(')
+        && let Some(close) = find_matching_unescaped_close_paren(rest)
+    {
+        let inner = rest[..close].trim();
+        let after = rest[close + 1..].trim();
+        if after.is_empty() {
+            // Pure `(NAME)` — the parenthetical itself is the display.
+            return inner.to_string();
         }
+        // `(HINT)body…` — the leading paren is the translator's hint for what
+        // `body` resolves to. Prefer the substituted body so localized refs win,
+        // but fall back to the readable hint when `body` leaves unresolved
+        // `{p,t}` refs or strips to empty.
+        let substituted = if depth >= MAX_RECURSION_DEPTH {
+            after.to_string()
+        } else {
+            substitute_refs(after, translations, depth)
+        };
+        let stripped = strip_unescaped_parens(&substituted);
+        if (stripped.is_empty() || has_unresolved_ref(&stripped)) && !inner.is_empty() {
+            return inner.to_string();
+        }
+        return stripped;
     }
 
     let substituted = if depth >= MAX_RECURSION_DEPTH {
@@ -53,12 +63,108 @@ fn x4_display_name_inner(
         substitute_refs(trimmed, translations, depth)
     };
 
-    let stripped = strip_trailing_paren(substituted.trim());
-    unescape_parens(stripped.trim())
+    strip_unescaped_parens(&substituted)
+}
+
+/// Strip X4 color escape codes:
+/// - Raw ESC sequences: `\x1b#AARRGGBB#`, `\x1b#RRGGBB#`, `\x1bR`..`\x1bX`
+/// - Literal octal ESC sequences from XML text: `\033#AARRGGBB#`, `\033#RRGGBB#`, `\033R`..`\033X`
+/// - Standalone hex color tags: `#RRGGBB#` (6 hex digits) and `#AARRGGBB#` (8 hex digits)
+fn strip_color_codes(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // Raw ESC byte (`0x1B`).
+        if bytes[i] == 0x1B {
+            i += 1;
+            if let Some(hex_len) = match_hex_color_tag(&bytes[i..]) {
+                i += hex_len;
+            } else if i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Literal `\033` sequence followed by hex tag or ASCII letter.
+        if bytes[i..].starts_with(b"\\033") {
+            let after = i + 4;
+            if let Some(hex_len) = match_hex_color_tag(&bytes[after..]) {
+                i = after + hex_len;
+                continue;
+            }
+            if after < bytes.len() && bytes[after].is_ascii_alphabetic() {
+                i = after + 1;
+                continue;
+            }
+        }
+
+        // Standalone `#RRGGBB#` or `#AARRGGBB#`.
+        if bytes[i] == b'#'
+            && let Some(hex_len) = match_hex_color_tag(&bytes[i..])
+        {
+            i += hex_len;
+            continue;
+        }
+
+        // Copy full UTF-8 character.
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+/// Match `#RRGGBB#` (len 8) or `#AARRGGBB#` (len 10) at the start of `bytes`.
+fn match_hex_color_tag(bytes: &[u8]) -> Option<usize> {
+    if bytes.first() != Some(&b'#') {
+        return None;
+    }
+    for hex_digits in [8usize, 6usize] {
+        let total = 1 + hex_digits + 1;
+        if bytes.len() >= total
+            && bytes[1 + hex_digits] == b'#'
+            && bytes[1..1 + hex_digits]
+                .iter()
+                .all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(total);
+        }
+    }
+    None
+}
+
+/// Parse `inner` as a strict `page,id` pair (no nested braces).
+fn parse_ref_inner(inner: &str) -> Option<(u32, u32)> {
+    if inner.contains('{') || inner.contains('}') {
+        return None;
+    }
+    let (a, b) = inner.split_once(',')?;
+    Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+}
+
+/// Returns `true` if `s` still contains an unresolved `{page,id}` reference.
+fn has_unresolved_ref(s: &str) -> bool {
+    let mut rest = s;
+    while let Some(open) = rest.find('{') {
+        let after_open = &rest[open + 1..];
+        let Some(close_rel) = after_open.find('}') else {
+            return false;
+        };
+        let inner = &after_open[..close_rel];
+        if parse_ref_inner(inner).is_some() {
+            return true;
+        }
+        rest = after_open;
+    }
+    false
 }
 
 /// Substitute each `{page,id}` substring with the recursive display of the
-/// referenced entry. Unknown refs and malformed brace groups stay verbatim.
+/// referenced entry. Unknown refs and malformed brace groups stay verbatim;
+/// an unclosed `{` before a valid `{p,t}` advances past only the first `{`.
 fn substitute_refs(s: &str, translations: &HashMap<(u32, u32), String>, depth: u32) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -78,23 +184,26 @@ fn substitute_refs(s: &str, translations: &HashMap<(u32, u32), String>, depth: u
                     }
                     Some(close_rel) => {
                         let inner = &after_open[..close_rel];
-                        let parsed: Option<(u32, u32)> =
-                            inner.split_once(',').and_then(|(a, b)| {
-                                Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
-                            });
-                        match parsed.and_then(|(p, t)| translations.get(&(p, t))) {
-                            Some(referenced) => {
-                                let resolved =
-                                    x4_display_name_inner(referenced, translations, depth + 1);
-                                out.push_str(&resolved);
+                        if let Some((p, t)) = parse_ref_inner(inner) {
+                            match translations.get(&(p, t)) {
+                                Some(referenced) => {
+                                    let resolved =
+                                        x4_display_name_inner(referenced, translations, depth + 1);
+                                    out.push_str(&resolved);
+                                }
+                                None => {
+                                    out.push('{');
+                                    out.push_str(inner);
+                                    out.push('}');
+                                }
                             }
-                            None => {
-                                out.push('{');
-                                out.push_str(inner);
-                                out.push('}');
-                            }
+                            rest = &after_open[close_rel + 1..];
+                        } else {
+                            // Not a valid `{p,t}` (e.g. unclosed `{` before a valid
+                            // `{p,t}` or `{not,a,ref}`): advance past ONLY the first `{`.
+                            out.push('{');
+                            rest = after_open;
                         }
-                        rest = &after_open[close_rel + 1..];
                     }
                 }
             }
@@ -103,67 +212,70 @@ fn substitute_refs(s: &str, translations: &HashMap<(u32, u32), String>, depth: u
     out
 }
 
-/// Find the first UNESCAPED occurrence of `target` byte in `text`. A `target`
-/// char preceded by an odd number of backslashes is considered escaped.
-fn find_unescaped(text: &str, target: char) -> Option<usize> {
-    let bytes = text.as_bytes();
+/// Returns `true` if the byte at `idx` in `bytes` is preceded by an odd number
+/// of backslashes.
+fn is_escaped(bytes: &[u8], idx: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut j = idx;
+    while j > 0 && bytes[j - 1] == b'\\' {
+        backslashes += 1;
+        j -= 1;
+    }
+    backslashes % 2 == 1
+}
+
+/// Given the slice immediately after an opening unescaped `(`, find the byte
+/// offset of its matching balanced unescaped `)`.
+fn find_matching_unescaped_close_paren(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    let mut depth: i32 = 1;
     for (i, &b) in bytes.iter().enumerate() {
-        if b as char != target {
+        if b != b'(' && b != b')' {
             continue;
         }
-        let mut backslashes = 0;
-        let mut j = i;
-        while j > 0 && bytes[j - 1] == b'\\' {
-            backslashes += 1;
-            j -= 1;
+        if is_escaped(bytes, i) {
+            continue;
         }
-        if backslashes % 2 == 0 {
-            return Some(i);
+        if b == b'(' {
+            depth += 1;
+        } else {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
         }
     }
     None
 }
 
-/// Strip a single trailing unescaped `(...)` from `s` if present.
-/// Returns the substring before the opening unescaped `(` of the last
-/// top-level paren group. If no trailing paren exists, returns `s` unchanged.
-fn strip_trailing_paren(s: &str) -> String {
-    let s = s.trim_end();
-    if !s.ends_with(')') {
-        return s.to_string();
-    }
-    // Find the matching unescaped `(`. We walk from the end and balance.
+/// Strip ALL balanced unescaped `(...)` translator comment groups from `s`
+/// (both inline and multiple trailing groups), preserving escaped `\(` / `\)`
+/// and unbalanced `(`.
+fn strip_unescaped_parens(s: &str) -> String {
     let bytes = s.as_bytes();
-    let mut depth: i32 = 0;
-    let mut i = bytes.len();
-    while i > 0 {
-        i -= 1;
-        let c = bytes[i] as char;
-        if c != '(' && c != ')' {
-            continue;
-        }
-        // Check if escaped (odd backslashes before it).
-        let mut backslashes = 0;
-        let mut j = i;
-        while j > 0 && bytes[j - 1] == b'\\' {
-            backslashes += 1;
-            j -= 1;
-        }
-        if backslashes % 2 == 1 {
-            continue;
-        }
-        if c == ')' {
-            depth += 1;
-        } else {
-            depth -= 1;
-            if depth == 0 {
-                // i is the opening `(`. Return everything before it.
-                return s[..i].trim_end().to_string();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'('
+            && !is_escaped(bytes, i)
+            && let Some(close_rel) = find_matching_unescaped_close_paren(&s[i + 1..])
+        {
+            let after_close = i + 1 + close_rel + 1;
+            // Avoid double spaces when an inline `(comment)` sat between two spaces.
+            if out.ends_with(' ') && bytes.get(after_close) == Some(&b' ') {
+                i = after_close + 1;
+            } else {
+                i = after_close;
             }
+            continue;
         }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
-    // Unbalanced; leave as-is.
-    s.to_string()
+
+    out.trim().to_string()
 }
 
 /// Unescape `\(` → `(` and `\)` → `)`. Other backslash sequences pass through
@@ -207,7 +319,6 @@ mod tests {
         m.insert((20101, 10801), "Drill".into());
         m.insert((20111, 3101), "\\(Mineral\\)".into());
         m.insert((20111, 1101), "Vanguard".into());
-        // We test the leading-paren form for this case explicitly below.
         m
     }
 
@@ -253,10 +364,6 @@ mod tests {
 
     #[test]
     fn leading_paren_with_escaped_inner_parens_unescaped() {
-        // Real X4 entry for `{20101,10802}` (Drill (Mineral) Vanguard) has
-        // three sub-refs after the leading parenthetical hint. The hint is
-        // English-only even in localized files, so we ignore it and compose
-        // the display from the refs.
         let t = ship_translations();
         assert_eq!(
             x4_display_name(
@@ -288,13 +395,11 @@ mod tests {
     #[test]
     fn ref_substitution_resolves_sub_refs_recursively() {
         let t = ship_translations();
-        // {20101,30804} → "(Helios E){20101,...} {20111,...}" → leading paren → "Helios E"
         assert_eq!(x4_display_name("{20101,30804}", &t), "Helios E");
     }
 
     #[test]
     fn refs_substituted_then_trailing_paren_stripped() {
-        // The Void of Opportunity case: trailing paren is translator hint.
         let t = sector_translations();
         assert_eq!(
             x4_display_name("{20005,6055}(Void of Opportunity)", &t),
@@ -304,8 +409,6 @@ mod tests {
 
     #[test]
     fn composite_sector_entry_resolves_via_recursive_substitution() {
-        // Each sub-ref is itself resolved through x4_display_name, so its
-        // trailing translator paren is stripped before interpolation.
         let t = sector_translations();
         assert_eq!(
             x4_display_name("{20003,10001} {20402,1}(Большая Биржа I)", &t),
@@ -316,7 +419,6 @@ mod tests {
     #[test]
     fn cluster_entry_via_ref_extracts_correctly() {
         let t = sector_translations();
-        // Lookup of cluster 10001 directly.
         assert_eq!(x4_display_name("{20003,10001}", &t), "Большая биржа");
     }
 
@@ -324,7 +426,6 @@ mod tests {
     fn unknown_ref_left_intact_inside_result() {
         let mut t = HashMap::new();
         t.insert((20101, 1), "Foo".into());
-        // {99999,1} stays verbatim; visible for debugging.
         assert_eq!(x4_display_name("{20101,1} {99999,1}", &t), "Foo {99999,1}");
     }
 
@@ -333,7 +434,6 @@ mod tests {
         let mut t = HashMap::new();
         t.insert((1, 1), "{1,1}".into());
         let result = x4_display_name("{1,1}", &t);
-        // Just need termination + bounded size.
         assert!(result.len() < 10_000);
     }
 
@@ -346,13 +446,9 @@ mod tests {
 
     #[test]
     fn leading_paren_hint_ignored_when_refs_follow() {
-        // X4 entries of the form `(English Hint){p,t} {p,t}` leave the
-        // parenthetical in English even in localized files; the refs ARE
-        // localized. Substituting refs and ignoring the hint produces the
-        // correct localized name.
         let mut t = HashMap::new();
-        t.insert((20202, 301), "Сплит".into()); // Split (faction adjective, RU)
-        t.insert((20104, 11501), "Производство медикаментов".into()); // RU
+        t.insert((20202, 301), "Сплит".into());
+        t.insert((20104, 11501), "Производство медикаментов".into());
         t.insert(
             (20104, 15001),
             "(Split Medical Supply Production){20202,301} {20104,11501}".into(),
@@ -365,13 +461,84 @@ mod tests {
 
     #[test]
     fn whitespace_around_comma_in_ref_tolerated() {
-        // X4 macro files often format identification refs with a space after
-        // the comma (e.g. `{20101, 21603}`) while save files use the compact
-        // form (`{20101,21603}`). Both must resolve.
         let mut t = HashMap::new();
         t.insert((20101, 21603), "Buzzard".into());
         assert_eq!(x4_display_name("{20101, 21603}", &t), "Buzzard");
         assert_eq!(x4_display_name("{20101,21603}", &t), "Buzzard");
         assert_eq!(x4_display_name("{ 20101 , 21603 }", &t), "Buzzard");
+    }
+
+    #[test]
+    fn unclosed_brace_before_valid_ref_does_not_swallow_ref() {
+        let t = ship_translations();
+        assert_eq!(
+            x4_display_name("{prefix {20101,10101}", &t),
+            "{prefix Discoverer"
+        );
+        assert_eq!(x4_display_name("{{20101,10101}", &t), "{Discoverer");
+        assert_eq!(
+            x4_display_name("{a {20101,10101} b}", &t),
+            "{a Discoverer b}"
+        );
+    }
+
+    #[test]
+    fn strips_inline_and_multiple_trailing_comments_preserving_sole_name() {
+        let t = HashMap::new();
+        assert_eq!(x4_display_name("(Pure Name)", &t), "Pure Name");
+        assert_eq!(
+            x4_display_name("Wayfinder(ALI)(Expedition ship)", &t),
+            "Wayfinder"
+        );
+        assert_eq!(
+            x4_display_name("Wayfinder (note 1) (note 2)", &t),
+            "Wayfinder"
+        );
+        assert_eq!(
+            x4_display_name("Argon (faction note) Prime(sector)", &t),
+            "Argon Prime"
+        );
+        assert_eq!(
+            x4_display_name("Energy(power) Cells(ware)", &t),
+            "Energy Cells"
+        );
+        // Unbalanced paren left intact.
+        assert_eq!(x4_display_name("Ship (Mk1", &t), "Ship (Mk1");
+    }
+
+    #[test]
+    fn strips_x4_color_escape_sequences() {
+        let t = HashMap::new();
+        assert_eq!(
+            x4_display_name("\x1bRRed\x1bX \x1bGGreen\x1bX", &t),
+            "Red Green"
+        );
+        assert_eq!(
+            x4_display_name("\\033RArgon\\033X \\033YPrime\\033X", &t),
+            "Argon Prime"
+        );
+        assert_eq!(
+            x4_display_name("#FF0000#Crimson#FFFFFF# #AA112233#Fleet", &t),
+            "Crimson Fleet"
+        );
+        assert_eq!(
+            x4_display_name("\\033#FF00AA00#Emerald\\033X(comment)", &t),
+            "Emerald"
+        );
+        // Non-hex `#` tokens stay untouched.
+        assert_eq!(x4_display_name("Sector #42", &t), "Sector #42");
+    }
+
+    #[test]
+    fn leading_hint_fallback_when_ref_unresolved() {
+        let t = HashMap::new();
+        assert_eq!(
+            x4_display_name("(Readable Hint){99999,1}", &t),
+            "Readable Hint"
+        );
+        assert_eq!(
+            x4_display_name("(Drill \\(Mineral\\) Mod){99999,1} {99999,2}", &t),
+            "Drill (Mineral) Mod"
+        );
     }
 }
