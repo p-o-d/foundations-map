@@ -145,9 +145,10 @@ pub fn classify_live(kind: LiveObjectKind, macro_name: &str, owner: Option<&str>
 }
 
 /// World-aware entity classifier that checks save-parsed `wharf_stations`,
-/// `shipyard_stations`, `trade_stations`, `defence_stations`, and
-/// `production_modules` in addition to macro names — checking specific station
-/// roles BEFORE generic `PlayerStation`.
+/// `shipyard_stations`, `trade_stations`, `production_modules`, and
+/// `defence_stations` in addition to macro names — matching X4's station role
+/// precedence so factories, equipment docks, and HQs that carry turret defence
+/// modules still display their primary role icon rather than Defence Platform.
 pub fn classify_live_entity(
     world: &World,
     eid: EntityId,
@@ -162,9 +163,6 @@ pub fn classify_live_entity(
         if world.trade_stations.contains(&eid) {
             return IconId::Trading;
         }
-        if world.defence_stations.contains(&eid) {
-            return IconId::Defense;
-        }
         let m = macro_name.to_lowercase();
         if m.contains("wharf") || m.contains("shipyard") {
             return IconId::WharfShipyard;
@@ -172,20 +170,27 @@ pub fn classify_live_entity(
         if m.contains("trading") || m.contains("tradestation") {
             return IconId::Trading;
         }
-        if m.contains("defence") || m.contains("defense") {
-            return IconId::Defense;
-        }
         if m.contains("equip") || m.contains("dock") {
             return IconId::EquipDock;
         }
         if m.contains("hq") || m.contains("admin") || m.contains("headquarter") {
             return IconId::HQ;
         }
+        if m.contains("defence") || m.contains("defense") {
+            return IconId::Defense;
+        }
+        let has_prod = !world.production_modules.get(&eid).is_none_or(Vec::is_empty);
         if owner == Some("player") {
+            if !has_prod && world.defence_stations.contains(&eid) {
+                return IconId::Defense;
+            }
             return IconId::PlayerStation;
         }
-        if !world.production_modules.get(&eid).is_none_or(Vec::is_empty) {
+        if has_prod {
             return IconId::Factory;
+        }
+        if world.defence_stations.contains(&eid) {
+            return IconId::Defense;
         }
         if m.contains("factory") || m.contains("refinery") || m.contains("production") {
             return IconId::Factory;
@@ -396,6 +401,76 @@ mod tests {
                 Some("argon")
             ),
             IconId::Small
+        );
+    }
+
+    #[test]
+    fn factories_equipdocks_and_hqs_with_defence_modules_keep_primary_icon() {
+        let mut w = World::new();
+        // NPC factory with turret defence discs attached.
+        w.production_modules
+            .insert(10, vec!["prod_gen_hullparts_macro".into()]);
+        w.defence_stations.insert(10);
+        // Equipment dock with turret defence discs attached.
+        w.defence_stations.insert(11);
+        // Player HQ with turret defence discs attached.
+        w.defence_stations.insert(12);
+        // Player factory with turret defence discs attached.
+        w.production_modules
+            .insert(13, vec!["prod_gen_energycells_macro".into()]);
+        w.defence_stations.insert(13);
+        // Pure NPC defence platform (no production modules).
+        w.defence_stations.insert(14);
+
+        assert_eq!(
+            classify_live_entity(
+                &w,
+                10,
+                LiveObjectKind::Station,
+                "station_gen_factory_base_01_macro",
+                Some("argon")
+            ),
+            IconId::Factory
+        );
+        assert_eq!(
+            classify_live_entity(
+                &w,
+                11,
+                LiveObjectKind::Station,
+                "station_arg_equipdock_01_macro",
+                Some("argon")
+            ),
+            IconId::EquipDock
+        );
+        assert_eq!(
+            classify_live_entity(
+                &w,
+                12,
+                LiveObjectKind::Station,
+                "station_pla_headquarters_base_01_macro",
+                Some("player")
+            ),
+            IconId::HQ
+        );
+        assert_eq!(
+            classify_live_entity(
+                &w,
+                13,
+                LiveObjectKind::Station,
+                "station_gen_factory_base_01_macro",
+                Some("player")
+            ),
+            IconId::PlayerStation
+        );
+        assert_eq!(
+            classify_live_entity(
+                &w,
+                14,
+                LiveObjectKind::Station,
+                "station_gen_factory_base_01_macro",
+                Some("argon")
+            ),
+            IconId::Defense
         );
     }
 }
