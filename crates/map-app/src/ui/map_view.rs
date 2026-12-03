@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Stroke, Vec2};
 use glam::Vec2 as GVec2;
@@ -10,6 +11,31 @@ use map_domain::world::{LiveObjectKind, World};
 
 use crate::settings::AppSettings;
 use crate::theme;
+
+/// Flat-top regular hexagon apothem ratio (`sqrt(3) / 2`).
+const SQRT_3_OVER_2: f32 = 0.866_025_4;
+
+/// Precomputed unit vertices for a flat-top regular hexagon at angles `k * π/3`
+/// (`k = 0..6`), matching the exact orientation of `FRAC_PI_3 * i` without
+/// per-frame `cos`/`sin` calls.
+const UNIT_HEX: [Vec2; 6] = [
+    Vec2::new(1.0, 0.0),
+    Vec2::new(0.5, SQRT_3_OVER_2),
+    Vec2::new(-0.5, SQRT_3_OVER_2),
+    Vec2::new(-1.0, 0.0),
+    Vec2::new(-0.5, -SQRT_3_OVER_2),
+    Vec2::new(0.5, -SQRT_3_OVER_2),
+];
+
+/// Build the 6 screen-space vertices of a flat-top regular hexagon.
+#[inline]
+fn hex_polygon(center: Pos2, radius: f32) -> Vec<Pos2> {
+    let mut pts = Vec::with_capacity(6);
+    for v in UNIT_HEX {
+        pts.push(Pos2::new(center.x + radius * v.x, center.y + radius * v.y));
+    }
+    pts
+}
 
 /// Pixel-space layout offset for a sector inside its cluster (safe for `total == 0`).
 #[allow(dead_code)]
@@ -223,6 +249,7 @@ pub(crate) struct GalaxyLayoutMetrics {
     pub cluster_positions: HashMap<ClusterId, GVec2>,
     pub sector_cluster_positions: HashMap<SectorId, GVec2>,
     pub cluster_sectors: HashMap<ClusterId, Vec<SectorId>>,
+    pub cluster_names: HashMap<ClusterId, String>,
     pub nn_spacing_u: f32,
 }
 
@@ -363,11 +390,18 @@ pub(crate) fn compute_galaxy_layout(universe: &Universe) -> GalaxyLayoutMetrics 
         sector_cluster_positions.insert(s.id, pos);
     }
 
+    let cluster_names: HashMap<ClusterId, String> = universe
+        .clusters
+        .iter()
+        .map(|c| (c.id, c.name.clone()))
+        .collect();
+
     let nn_spacing_u = nearest_neighbour_spacing(&nudged_pts);
     GalaxyLayoutMetrics {
         cluster_positions,
         sector_cluster_positions,
         cluster_sectors,
+        cluster_names,
         nn_spacing_u,
     }
 }
@@ -695,27 +729,73 @@ fn sample_quad_bezier_tangent(p0: Pos2, ctrl: Option<Pos2>, p1: Pos2, t: f32) ->
     }
 }
 
-fn sample_route_points(p0: Pos2, ctrl: Option<Pos2>, p1: Pos2) -> Vec<Pos2> {
-    match ctrl {
-        None => vec![p0, p1],
-        Some(_) => (0..=ROUTE_BEZIER_SEGMENTS)
-            .map(|i| {
-                let t = i as f32 / ROUTE_BEZIER_SEGMENTS as f32;
-                sample_quad_bezier(p0, ctrl, p1, t)
-            })
-            .collect(),
+/// Route geometry avoiding heap allocation for straight segments and allowing
+/// zero-copy ownership transfer into `Shape::line` for curved routes.
+enum RoutePath {
+    Straight([Pos2; 2]),
+    Curve(Vec<Pos2>),
+}
+
+impl RoutePath {
+    #[inline]
+    fn as_slice(&self) -> &[Pos2] {
+        match self {
+            Self::Straight(seg) => seg,
+            Self::Curve(pts) => pts,
+        }
     }
+}
+
+fn sample_route_path(p0: Pos2, ctrl: Option<Pos2>, p1: Pos2) -> RoutePath {
+    match ctrl {
+        None => RoutePath::Straight([p0, p1]),
+        Some(_) => RoutePath::Curve(
+            (0..=ROUTE_BEZIER_SEGMENTS)
+                .map(|i| {
+                    let t = i as f32 / ROUTE_BEZIER_SEGMENTS as f32;
+                    sample_quad_bezier(p0, ctrl, p1, t)
+                })
+                .collect(),
+        ),
+    }
+}
+
+#[cfg(test)]
+fn sample_route_points(p0: Pos2, ctrl: Option<Pos2>, p1: Pos2) -> Vec<Pos2> {
+    sample_route_path(p0, ctrl, p1).as_slice().to_vec()
 }
 
 fn polyline_length(pts: &[Pos2]) -> f32 {
     pts.windows(2).map(|w| (w[1] - w[0]).length()).sum()
 }
 
-fn stroke_route_path(painter: &egui::Painter, pts: &[Pos2], stroke: Stroke) {
-    if pts.len() == 2 {
-        painter.line_segment([pts[0], pts[1]], stroke);
-    } else if pts.len() > 2 {
-        painter.add(egui::Shape::line(pts.to_vec(), stroke));
+fn stroke_route_path_ref(painter: &egui::Painter, path: &RoutePath, stroke: Stroke) {
+    match path {
+        RoutePath::Straight(seg) => {
+            painter.line_segment(*seg, stroke);
+        }
+        RoutePath::Curve(pts) if pts.len() > 2 => {
+            painter.add(egui::Shape::line(pts.clone(), stroke));
+        }
+        RoutePath::Curve(pts) if pts.len() == 2 => {
+            painter.line_segment([pts[0], pts[1]], stroke);
+        }
+        RoutePath::Curve(_) => {}
+    }
+}
+
+fn stroke_route_path_owned(painter: &egui::Painter, path: RoutePath, stroke: Stroke) {
+    match path {
+        RoutePath::Straight(seg) => {
+            painter.line_segment(seg, stroke);
+        }
+        RoutePath::Curve(pts) if pts.len() > 2 => {
+            painter.add(egui::Shape::line(pts, stroke));
+        }
+        RoutePath::Curve(pts) if pts.len() == 2 => {
+            painter.line_segment([pts[0], pts[1]], stroke);
+        }
+        RoutePath::Curve(_) => {}
     }
 }
 
@@ -843,8 +923,8 @@ fn draw_jumpgate_route(painter: &egui::Painter, route: &PreparedRoute, hex_r: f3
     if !route.has_span {
         return;
     }
-    let pts = sample_route_points(route.a_from, route.ctrl, route.a_to);
-    let curve_len = polyline_length(&pts);
+    let path = sample_route_path(route.a_from, route.ctrl, route.a_to);
+    let curve_len = polyline_length(path.as_slice());
 
     if !route.active {
         let alpha = if route.is_highlighted {
@@ -854,7 +934,7 @@ fn draw_jumpgate_route(painter: &egui::Painter, route: &PreparedRoute, hex_r: f3
         };
         stroke_dashed_route_path(
             painter,
-            &pts,
+            path.as_slice(),
             Stroke::new(
                 if route.is_highlighted { 1.3 } else { 1.05 },
                 theme::with_alpha(theme::WRECK_SLATE, alpha),
@@ -867,20 +947,20 @@ fn draw_jumpgate_route(painter: &egui::Painter, route: &PreparedRoute, hex_r: f3
 
     if route.is_highlighted {
         // Subtle hairline lift on active/hovered jumpgates — crisp and understated
-        stroke_route_path(
+        stroke_route_path_ref(
             painter,
-            &pts,
+            &path,
             Stroke::new(3.8, theme::with_alpha(theme::ACCENT, 24)),
         );
-        stroke_route_path(
+        stroke_route_path_owned(
             painter,
-            &pts,
+            path,
             Stroke::new(2.0, theme::with_alpha(theme::ACCENT, 234)),
         );
     } else {
-        stroke_route_path(
+        stroke_route_path_owned(
             painter,
-            &pts,
+            path,
             Stroke::new(
                 1.3,
                 theme::with_alpha(theme::GATE_BLUE, scale_alpha(152, dim)),
@@ -935,7 +1015,7 @@ fn draw_bidirectional_superhighway(painter: &egui::Painter, route: &PreparedRout
     if !route.has_span {
         return;
     }
-    let pts = sample_route_points(route.a_from, route.ctrl, route.a_to);
+    let path = sample_route_path(route.a_from, route.ctrl, route.a_to);
 
     let (main_w, main_col, core_w, core_alpha) = if route.is_highlighted {
         (
@@ -960,17 +1040,17 @@ fn draw_bidirectional_superhighway(painter: &egui::Painter, route: &PreparedRout
 
     // Subtle hairline lift only when active/hovered (no heavy neon aura at rest)
     if route.is_highlighted {
-        stroke_route_path(
+        stroke_route_path_ref(
             painter,
-            &pts,
+            &path,
             Stroke::new(main_w + 2.4, theme::with_alpha(theme::GATE_GREEN, 28)),
         );
     }
     // Clean architectural emerald-teal conduit + razor-sharp inner rail filament
-    stroke_route_path(painter, &pts, Stroke::new(main_w, main_col));
-    stroke_route_path(
+    stroke_route_path_ref(painter, &path, Stroke::new(main_w, main_col));
+    stroke_route_path_owned(
         painter,
-        &pts,
+        path,
         Stroke::new(core_w, theme::with_alpha(core_tint, core_alpha)),
     );
 }
@@ -986,14 +1066,14 @@ fn draw_oneway_superhighway(
     if !route.has_span {
         return;
     }
-    let pts = sample_route_points(route.a_from, route.ctrl, route.a_to);
-    let curve_len = polyline_length(&pts);
+    let path = sample_route_path(route.a_from, route.ctrl, route.a_to);
+    let curve_len = polyline_length(path.as_slice());
 
     // Clean dimmed emerald base conduit rail (subtle hairline lift only on active/hovered)
     let (base_w, base_alpha) = if route.is_highlighted {
-        stroke_route_path(
+        stroke_route_path_ref(
             painter,
-            &pts,
+            &path,
             Stroke::new(3.6, theme::with_alpha(theme::GATE_GREEN, 22)),
         );
         (1.65, 142u8)
@@ -1001,9 +1081,9 @@ fn draw_oneway_superhighway(
         (1.3, scale_alpha(88, dim))
     };
 
-    stroke_route_path(
+    stroke_route_path_owned(
         painter,
-        &pts,
+        path,
         Stroke::new(base_w, theme::with_alpha(theme::GATE_GREEN, base_alpha)),
     );
 
@@ -1202,6 +1282,16 @@ struct CachedRoute {
     ctrl_u: Option<GVec2>,
 }
 
+/// Cache key for the tactical background grid mesh: `(rect_px_bits, pan_bits, zoom_bits)`.
+type GridCacheKey = ([u32; 4], [u32; 2], u32);
+
+/// Minimum screen-space step (px) for the tactical background grid.
+const MIN_GRID_STEP_PX: f32 = 32.0;
+
+/// Upper bound on grid intersection dots to guarantee bounded mesh vertices
+/// even on extreme zoom-out or oversized viewports.
+const MAX_GRID_INTERSECTIONS: usize = 8192;
+
 pub struct MapView {
     pub pan: Vec2,
     pub zoom: f32,
@@ -1219,6 +1309,10 @@ pub struct MapView {
     layout_cache_key: (usize, usize, u64),
     cached_layout: Option<GalaxyLayoutMetrics>,
 
+    // Cached multi-sector cluster packings keyed by `(layout_cache_key, hex_r.to_bits())`
+    cluster_pack_cache_key: Option<((usize, usize, u64), u32)>,
+    cached_cluster_layouts: HashMap<ClusterId, ClusterSectorLayout>,
+
     // Cached obstacle-avoiding connection routes in universe space
     route_cache_key: (usize, usize, u64),
     cached_routes: Vec<CachedRoute>,
@@ -1226,6 +1320,10 @@ pub struct MapView {
     // Cached per-sector badge counts `(total_non_wreck, player_ships)` keyed by `snapshot_gen`
     badge_cache_gen: Option<u64>,
     cached_badges: HashMap<SectorId, (usize, usize)>,
+
+    // Cached single `egui::Mesh` for the tactical background grid
+    grid_cache_key: Option<GridCacheKey>,
+    cached_grid_mesh: Option<Arc<egui::Mesh>>,
 
     // Screen rects occupied by floating HUD overlays on the previous frame,
     // used to block hover/drag/click-through onto the underlying map canvas.
@@ -1246,10 +1344,14 @@ impl Default for MapView {
             pending_focus_sector: None,
             layout_cache_key: (0, 0, 0),
             cached_layout: None,
+            cluster_pack_cache_key: None,
+            cached_cluster_layouts: HashMap::new(),
             route_cache_key: (0, 0, 0),
             cached_routes: Vec::new(),
             badge_cache_gen: None,
             cached_badges: HashMap::new(),
+            grid_cache_key: None,
+            cached_grid_mesh: None,
             last_hud_rects: Vec::new(),
         }
     }
@@ -1268,19 +1370,35 @@ impl MapView {
         (400.0_f32).max(self.fit_zoom * 40.0)
     }
 
-    /// Schedule a fit-to-universe reset on the next frame (used by `F` / `Fit` button
-    /// and galaxy reloads), also invalidating cached layout & route geometry.
-    pub fn request_fit(&mut self) {
+    /// Schedule a fit-to-universe camera reset on the next frame (used by the
+    /// `Fit` button / `F` shortcut) without clearing layout, cluster pack,
+    /// route, or badge caches.
+    pub fn reset_camera_fit(&mut self) {
         self.fit_pending = true;
         self.anim_goal_pan = None;
         self.anim_goal_zoom = None;
         self.pending_focus_sector = None;
+    }
+
+    /// Clear cached universe layout, packed cluster layouts, routes, badges,
+    /// and tactical grid mesh, and schedule a fit-to-universe reset on the next frame.
+    pub fn invalidate_universe_caches(&mut self) {
+        self.reset_camera_fit();
         self.layout_cache_key = (0, 0, 0);
         self.cached_layout = None;
+        self.cluster_pack_cache_key = None;
+        self.cached_cluster_layouts.clear();
         self.route_cache_key = (0, 0, 0);
         self.cached_routes.clear();
         self.badge_cache_gen = None;
         self.cached_badges.clear();
+        self.grid_cache_key = None;
+        self.cached_grid_mesh = None;
+    }
+
+    /// Backwards-compatible alias for [`Self::invalidate_universe_caches`].
+    pub fn request_fit(&mut self) {
+        self.invalidate_universe_caches();
     }
 
     /// Smoothly glide the 2D map to center and zoom comfortably onto `sector_id`.
@@ -1311,6 +1429,57 @@ impl MapView {
         }
         self.layout_cache_key = key;
         self.cached_layout = Some(compute_galaxy_layout(universe));
+        self.cluster_pack_cache_key = None;
+        self.cached_cluster_layouts.clear();
+    }
+
+    /// Ensure multi-sector cluster packings are cached for the current layout
+    /// and `hex_r`. Returns `true` when rebuilt, `false` on cache hit.
+    fn ensure_cluster_pack_cache(&mut self, universe: &Universe, hex_r: f32) -> bool {
+        self.ensure_layout_cache(universe);
+        let key = (self.layout_cache_key, hex_r.to_bits());
+        if self.cluster_pack_cache_key == Some(key) {
+            return false;
+        }
+        self.cluster_pack_cache_key = Some(key);
+        self.cached_cluster_layouts.clear();
+        if let Some(layout) = self.cached_layout.as_ref() {
+            self.cached_cluster_layouts
+                .reserve(layout.cluster_sectors.len());
+            for (&cid, sids) in &layout.cluster_sectors {
+                if sids.len() >= 2 {
+                    self.cached_cluster_layouts.insert(
+                        cid,
+                        pack_cluster_sectors(sids, &universe.sector_relative_positions, hex_r),
+                    );
+                }
+            }
+        }
+        true
+    }
+
+    /// Return the cached tactical background grid mesh for `(rect, pan, zoom)`,
+    /// rebuilding only when any of those inputs change.
+    fn ensure_tactical_grid_mesh(&mut self, rect: Rect) -> Arc<egui::Mesh> {
+        let key: GridCacheKey = (
+            [
+                rect.min.x.to_bits(),
+                rect.min.y.to_bits(),
+                rect.max.x.to_bits(),
+                rect.max.y.to_bits(),
+            ],
+            [self.pan.x.to_bits(), self.pan.y.to_bits()],
+            self.zoom.to_bits(),
+        );
+        if self.grid_cache_key == Some(key)
+            && let Some(mesh) = self.cached_grid_mesh.as_ref()
+        {
+            return Arc::clone(mesh);
+        }
+        let mesh = Arc::new(build_tactical_grid_mesh(rect, self.pan, self.zoom));
+        self.grid_cache_key = Some(key);
+        self.cached_grid_mesh = Some(Arc::clone(&mesh));
+        mesh
     }
 
     fn ensure_badge_cache(
@@ -1649,7 +1818,10 @@ impl MapView {
 
         // ── 1. Deep-Space Background + Subtle Tactical Coordinate Grid ────
         painter.rect_filled(rect, 0.0, theme::BG_VOID);
-        draw_tactical_grid(&painter, rect, self.pan, self.zoom);
+        let grid_mesh = self.ensure_tactical_grid_mesh(rect);
+        if !grid_mesh.is_empty() {
+            painter.add(egui::Shape::Mesh(grid_mesh));
+        }
 
         // Clean empty-state onboarding when no X4 installation was detected
         if universe.sectors.is_empty() {
@@ -1663,24 +1835,18 @@ impl MapView {
             };
         }
 
+        let hex_r = {
+            let layout = self.cached_layout.as_ref().unwrap();
+            compute_hex_r(self.zoom, layout.nn_spacing_u)
+        };
+        // Reuse cached packed layouts for multi-sector clusters (invalidated only
+        // when layout or `hex_r` changes, never during panning).
+        self.ensure_cluster_pack_cache(universe, hex_r);
+
         let layout = self.cached_layout.as_ref().unwrap();
+        let cluster_layouts = &self.cached_cluster_layouts;
         let player_faction_id = universe.faction_strings.get("player").copied();
         let ownerless_fid = universe.faction_strings.get("ownerless").copied();
-
-        let hex_r = compute_hex_r(self.zoom, layout.nn_spacing_u);
-
-        // Precompute packed layouts for multi-sector clusters and screen positions + radii
-        // for every sector.
-        let mut cluster_layouts: HashMap<ClusterId, ClusterSectorLayout> =
-            HashMap::with_capacity(layout.cluster_sectors.len());
-        for (&cid, sids) in &layout.cluster_sectors {
-            if sids.len() >= 2 {
-                cluster_layouts.insert(
-                    cid,
-                    pack_cluster_sectors(sids, &universe.sector_relative_positions, hex_r),
-                );
-            }
-        }
 
         let mut sector_pos_map: HashMap<SectorId, Pos2> =
             HashMap::with_capacity(universe.sectors.len());
@@ -1750,26 +1916,25 @@ impl MapView {
             if !rect.expand(r_pixels + 40.0).contains(center) {
                 continue;
             }
-            let pts: Vec<Pos2> = (0..6)
-                .map(|i| {
-                    let a = std::f32::consts::FRAC_PI_3 * i as f32;
-                    Pos2::new(center.x + r_pixels * a.cos(), center.y + r_pixels * a.sin())
-                })
-                .collect();
+            let pts = hex_polygon(center, r_pixels);
             painter.add(egui::Shape::convex_polygon(
                 pts,
                 Color32::from_rgba_unmultiplied(30, 44, 74, 34),
                 Stroke::new(1.0, Color32::from_rgba_unmultiplied(78, 102, 148, 76)),
             ));
             if settings.show_cluster_labels && hex_r >= 13.0 {
-                let top_apothem = r_pixels * 0.866_025_4;
-                painter.text(
-                    Pos2::new(center.x, center.y - top_apothem - 4.0),
-                    egui::Align2::CENTER_BOTTOM,
+                let top_apothem = r_pixels * SQRT_3_OVER_2;
+                let label_col = theme::with_alpha(theme::TEXT_MUTED, 190);
+                let galley = theme::layout_truncated_text(
+                    &painter,
                     &cluster.name,
                     FontId::proportional(10.0),
-                    theme::with_alpha(theme::TEXT_MUTED, 190),
+                    label_col,
+                    f32::INFINITY,
                 );
+                let anchor_pos = Pos2::new(center.x, center.y - top_apothem - 4.0);
+                let text_rect = egui::Align2::CENTER_BOTTOM.anchor_size(anchor_pos, galley.size());
+                painter.galley(text_rect.min, galley, label_col);
             }
         }
 
@@ -1857,18 +2022,12 @@ impl MapView {
             }
         }
 
-        if has_animated_sh {
+        if has_animated_sh && ui.ctx().input(|i| i.focused) {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(33));
         }
 
         // ── 4a. Sector Hexagons & Specular Bevels ─────────────────────────
-        let cluster_names: HashMap<ClusterId, &str> = universe
-            .clusters
-            .iter()
-            .map(|c| (c.id, c.name.as_str()))
-            .collect();
-
         for (sector, &(_, screen_pos, sec_r)) in universe.sectors.iter().zip(sector_screens.iter())
         {
             if !rect.expand(sec_r + 60.0).contains(screen_pos) {
@@ -1918,50 +2077,23 @@ impl MapView {
             // Outer glow ring for selected, filter-matched, or player sector
             if is_selected {
                 let outer_r = sec_r + (sec_r * 0.22).clamp(2.0, 4.5);
-                let outer_pts: Vec<Pos2> = (0..6)
-                    .map(|i| {
-                        let a = std::f32::consts::FRAC_PI_3 * i as f32;
-                        Pos2::new(
-                            screen_pos.x + outer_r * a.cos(),
-                            screen_pos.y + outer_r * a.sin(),
-                        )
-                    })
-                    .collect();
                 painter.add(egui::Shape::convex_polygon(
-                    outer_pts,
+                    hex_polygon(screen_pos, outer_r),
                     theme::with_alpha(theme::SELECTION, 28),
                     Stroke::new(1.2, theme::with_alpha(theme::SELECTION, 145)),
                 ));
             } else if is_player_here {
                 let outer_r = sec_r + (sec_r * 0.20).clamp(1.8, 4.0);
-                let outer_pts: Vec<Pos2> = (0..6)
-                    .map(|i| {
-                        let a = std::f32::consts::FRAC_PI_3 * i as f32;
-                        Pos2::new(
-                            screen_pos.x + outer_r * a.cos(),
-                            screen_pos.y + outer_r * a.sin(),
-                        )
-                    })
-                    .collect();
                 painter.add(egui::Shape::convex_polygon(
-                    outer_pts,
+                    hex_polygon(screen_pos, outer_r),
                     theme::with_alpha(theme::PLAYER_CYAN, 26),
                     Stroke::new(1.4, theme::with_alpha(theme::PLAYER_CYAN, 210)),
                 ));
             }
 
             // Sector flat-top hexagon
-            let pts: Vec<Pos2> = (0..6)
-                .map(|i| {
-                    let a = std::f32::consts::FRAC_PI_3 * i as f32;
-                    Pos2::new(
-                        screen_pos.x + sec_r * a.cos(),
-                        screen_pos.y + sec_r * a.sin(),
-                    )
-                })
-                .collect();
             painter.add(egui::Shape::convex_polygon(
-                pts,
+                hex_polygon(screen_pos, sec_r),
                 fill_color,
                 Stroke::new(border_width, border_color),
             ));
@@ -1969,27 +2101,19 @@ impl MapView {
             // Subtle inner hex bevel & upper-rim highlight for tactile depth
             if sec_r >= 13.0 && (is_selected || is_hovered || !filtered_out) {
                 let inner_r = (sec_r - 2.4).max(6.0);
-                let inner_pts: Vec<Pos2> = (0..6)
-                    .map(|i| {
-                        let a = std::f32::consts::FRAC_PI_3 * i as f32;
-                        Pos2::new(
-                            screen_pos.x + inner_r * a.cos(),
-                            screen_pos.y + inner_r * a.sin(),
-                        )
-                    })
-                    .collect();
                 if is_selected || is_hovered {
+                    let inner_pts = hex_polygon(screen_pos, inner_r);
+                    // Crisp top-edge specular bevel (left → top-left → top-right → right)
+                    let rim = vec![inner_pts[3], inner_pts[4], inner_pts[5], inner_pts[0]];
                     let inner_col = if is_selected {
                         theme::with_alpha(theme::SELECTION, 90)
                     } else {
                         Color32::from_rgba_unmultiplied(255, 255, 255, 58)
                     };
                     painter.add(egui::Shape::closed_line(
-                        inner_pts.clone(),
+                        inner_pts,
                         Stroke::new(1.0, inner_col),
                     ));
-                    // Crisp top-edge specular bevel (left → top-left → top-right → right)
-                    let rim = vec![inner_pts[3], inner_pts[4], inner_pts[5], inner_pts[0]];
                     painter.add(egui::Shape::line(
                         rim,
                         Stroke::new(
@@ -2003,8 +2127,25 @@ impl MapView {
                         ),
                     ));
                 } else if sec_r >= 19.0 {
-                    // Subtle resting bevel on larger zoomed-in tiles
-                    let rim = vec![inner_pts[3], inner_pts[4], inner_pts[5], inner_pts[0]];
+                    // Subtle resting bevel on larger zoomed-in tiles (only the 4 rim vertices)
+                    let rim = vec![
+                        Pos2::new(
+                            screen_pos.x + inner_r * UNIT_HEX[3].x,
+                            screen_pos.y + inner_r * UNIT_HEX[3].y,
+                        ),
+                        Pos2::new(
+                            screen_pos.x + inner_r * UNIT_HEX[4].x,
+                            screen_pos.y + inner_r * UNIT_HEX[4].y,
+                        ),
+                        Pos2::new(
+                            screen_pos.x + inner_r * UNIT_HEX[5].x,
+                            screen_pos.y + inner_r * UNIT_HEX[5].y,
+                        ),
+                        Pos2::new(
+                            screen_pos.x + inner_r * UNIT_HEX[0].x,
+                            screen_pos.y + inner_r * UNIT_HEX[0].y,
+                        ),
+                    ];
                     painter.add(egui::Shape::line(
                         rim,
                         Stroke::new(0.9, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
@@ -2092,7 +2233,7 @@ impl MapView {
                 let font_size = (sec_r * 0.42).clamp(8.5, 12.0);
                 let cluster_name = sector
                     .cluster_id
-                    .and_then(|cid| cluster_names.get(&cid).copied());
+                    .and_then(|cid| layout.cluster_names.get(&cid).map(String::as_str));
                 let raw_label = if is_selected || is_hovered {
                     sector.name.clone()
                 } else {
@@ -2111,14 +2252,13 @@ impl MapView {
                 } else {
                     (sec_r * 3.6).max(120.0)
                 };
-                let label_text = theme::truncate_text_to_width(
+                let galley = theme::layout_truncated_text(
                     &painter,
                     &raw_label,
                     FontId::proportional(font_size),
+                    label_col,
                     max_label_w,
                 );
-                let galley =
-                    painter.layout_no_wrap(label_text, FontId::proportional(font_size), label_col);
                 let pill_sz = galley.size() + Vec2::new(6.0, 2.0);
                 let pill_pos =
                     Pos2::new(screen_pos.x - pill_sz.x * 0.5, screen_pos.y + sec_r + 2.0);
@@ -2345,7 +2485,7 @@ impl MapView {
                     .on_hover_text("Fit entire galaxy (F)")
                     .clicked()
                 {
-                    self.request_fit();
+                    self.reset_camera_fit();
                     hud_button_clicked = true;
                 }
             });
@@ -2536,46 +2676,124 @@ fn draw_canvas_vignette(painter: &egui::Painter, rect: Rect) {
     }
 }
 
-/// Draw a subtle deep-space tactical dot/grid lattice behind the 2D universe map.
-fn draw_tactical_grid(painter: &egui::Painter, rect: Rect, pan: Vec2, zoom: f32) {
-    let mut step = (zoom * 14.0).clamp(28.0, 96.0);
-    while step < 32.0 {
+#[inline]
+fn push_mesh_quad(mesh: &mut egui::Mesh, p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, color: Color32) {
+    let base = mesh.vertices.len() as u32;
+    let uv = egui::epaint::WHITE_UV;
+    mesh.vertices
+        .push(egui::epaint::Vertex { pos: p0, uv, color });
+    mesh.vertices
+        .push(egui::epaint::Vertex { pos: p1, uv, color });
+    mesh.vertices
+        .push(egui::epaint::Vertex { pos: p2, uv, color });
+    mesh.vertices
+        .push(egui::epaint::Vertex { pos: p3, uv, color });
+    mesh.indices
+        .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+/// Build a single `egui::Mesh` containing all subtle deep-space tactical grid
+/// lines (1px 2-triangle quads) and intersection cross-dots (2-triangle diamond
+/// quads). Enforces a screen-space step floor and intersection cap so extreme
+/// zoom-out or oversized viewports never generate unbounded vertices.
+fn build_tactical_grid_mesh(rect: Rect, pan: Vec2, zoom: f32) -> egui::Mesh {
+    let mut mesh = egui::Mesh::default();
+    if !rect.width().is_finite()
+        || !rect.height().is_finite()
+        || rect.width() <= 0.0
+        || rect.height() <= 0.0
+        || !pan.x.is_finite()
+        || !pan.y.is_finite()
+    {
+        return mesh;
+    }
+
+    let safe_zoom = if zoom.is_finite() { zoom.max(0.0) } else { 0.0 };
+    let mut step = (safe_zoom * 14.0).clamp(28.0, 96.0);
+    while step < MIN_GRID_STEP_PX {
         step *= 2.0;
     }
+    while ((rect.width() / step).ceil() * (rect.height() / step).ceil())
+        > MAX_GRID_INTERSECTIONS as f32
+    {
+        step *= 2.0;
+    }
+
     let origin = rect.center() + pan;
     let start_x = rect.left() + ((origin.x - rect.left()).rem_euclid(step));
     let start_y = rect.top() + ((origin.y - rect.top()).rem_euclid(step));
 
+    let cols = if start_x < rect.right() {
+        (((rect.right() - start_x) / step).floor() as usize) + 1
+    } else {
+        0
+    };
+    let rows = if start_y < rect.bottom() {
+        (((rect.bottom() - start_y) / step).floor() as usize) + 1
+    } else {
+        0
+    };
+    let total_quads = cols + rows + cols.saturating_mul(rows);
+    mesh.vertices.reserve(total_quads * 4);
+    mesh.indices.reserve(total_quads * 6);
+
     let line_col = Color32::from_rgba_unmultiplied(30, 44, 72, 34);
     let dot_col = Color32::from_rgba_unmultiplied(74, 102, 148, 56);
+    let half_line = 0.5_f32;
+    let dot_r = 1.35_f32;
 
-    let mut x = start_x;
-    while x < rect.right() {
-        painter.line_segment(
-            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
-            Stroke::new(1.0, line_col),
-        );
-        x += step;
-    }
-    let mut y = start_y;
-    while y < rect.bottom() {
-        painter.line_segment(
-            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
-            Stroke::new(1.0, line_col),
-        );
-        y += step;
-    }
-
-    // Subtle intersection cross dots
-    let mut gx = start_x;
-    while gx < rect.right() {
-        let mut gy = start_y;
-        while gy < rect.bottom() {
-            painter.circle_filled(Pos2::new(gx, gy), 1.2, dot_col);
-            gy += step;
+    for col in 0..cols {
+        let x = start_x + col as f32 * step;
+        if x >= rect.right() {
+            break;
         }
-        gx += step;
+        push_mesh_quad(
+            &mut mesh,
+            Pos2::new(x - half_line, rect.top()),
+            Pos2::new(x + half_line, rect.top()),
+            Pos2::new(x + half_line, rect.bottom()),
+            Pos2::new(x - half_line, rect.bottom()),
+            line_col,
+        );
     }
+    for row in 0..rows {
+        let y = start_y + row as f32 * step;
+        if y >= rect.bottom() {
+            break;
+        }
+        push_mesh_quad(
+            &mut mesh,
+            Pos2::new(rect.left(), y - half_line),
+            Pos2::new(rect.right(), y - half_line),
+            Pos2::new(rect.right(), y + half_line),
+            Pos2::new(rect.left(), y + half_line),
+            line_col,
+        );
+    }
+
+    // Subtle intersection cross dots as 2-triangle diamonds aligned with grid axes
+    for col in 0..cols {
+        let gx = start_x + col as f32 * step;
+        if gx >= rect.right() {
+            break;
+        }
+        for row in 0..rows {
+            let gy = start_y + row as f32 * step;
+            if gy >= rect.bottom() {
+                break;
+            }
+            push_mesh_quad(
+                &mut mesh,
+                Pos2::new(gx, gy - dot_r),
+                Pos2::new(gx + dot_r, gy),
+                Pos2::new(gx, gy + dot_r),
+                Pos2::new(gx - dot_r, gy),
+                dot_col,
+            );
+        }
+    }
+
+    mesh
 }
 
 fn draw_empty_universe_overlay(ui: &mut egui::Ui, rect: Rect) {
@@ -3063,5 +3281,198 @@ mod tests {
         assert!((p1 - p2).length() > 1.0);
         assert!((p1 - p3).length() > 1.0);
         assert!((p2 - p3).length() > 1.0);
+    }
+
+    #[test]
+    fn unit_hex_matches_cos_sin_within_tolerance() {
+        for (i, v) in UNIT_HEX.iter().enumerate() {
+            let a = std::f32::consts::FRAC_PI_3 * i as f32;
+            let expected = Vec2::new(a.cos(), a.sin());
+            assert!(
+                (v.x - expected.x).abs() < 1e-5 && (v.y - expected.y).abs() < 1e-5,
+                "UNIT_HEX[{i}] = {v:?}, expected {expected:?}"
+            );
+        }
+        let center = Pos2::new(120.0, -45.0);
+        let r = 24.0;
+        let poly = hex_polygon(center, r);
+        assert_eq!(poly.len(), 6);
+        for (i, p) in poly.iter().enumerate() {
+            let a = std::f32::consts::FRAC_PI_3 * i as f32;
+            assert!((p.x - (center.x + r * a.cos())).abs() < 1e-4);
+            assert!((p.y - (center.y + r * a.sin())).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn tactical_grid_mesh_caches_invalidates_and_caps_vertices() {
+        let mut mv = MapView {
+            pan: Vec2::new(12.5, -8.0),
+            zoom: 4.0,
+            ..Default::default()
+        };
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+
+        // First call builds mesh; second call with identical state returns same Arc (cache hit)
+        let m1 = mv.ensure_tactical_grid_mesh(rect);
+        assert!(!m1.is_empty());
+        assert_eq!(m1.vertices.len() % 4, 0);
+        assert_eq!(m1.indices.len() % 6, 0);
+        for &idx in &m1.indices {
+            assert!((idx as usize) < m1.vertices.len());
+        }
+        let m2 = mv.ensure_tactical_grid_mesh(rect);
+        assert!(Arc::ptr_eq(&m1, &m2), "expected cached grid mesh Arc hit");
+
+        // Changing pan invalidates cache
+        mv.pan.x += 5.0;
+        let m_pan = mv.ensure_tactical_grid_mesh(rect);
+        assert!(!Arc::ptr_eq(&m1, &m_pan));
+
+        // Changing zoom invalidates cache
+        mv.zoom *= 1.5;
+        let m_zoom = mv.ensure_tactical_grid_mesh(rect);
+        assert!(!Arc::ptr_eq(&m_pan, &m_zoom));
+
+        // Changing rect invalidates cache
+        let rect2 = Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 900.0));
+        let m_rect = mv.ensure_tactical_grid_mesh(rect2);
+        assert!(!Arc::ptr_eq(&m_zoom, &m_rect));
+
+        // Extreme zoom-out and giant viewport stay strictly bounded by vertex cap
+        let max_expected_verts = (MAX_GRID_INTERSECTIONS + 256) * 4;
+        for (test_rect, test_zoom) in [
+            (rect, 1e-6_f32),
+            (rect, 0.0_f32),
+            (
+                Rect::from_min_size(Pos2::ZERO, Vec2::new(24_000.0, 16_000.0)),
+                0.001_f32,
+            ),
+        ] {
+            let mesh = build_tactical_grid_mesh(test_rect, Vec2::ZERO, test_zoom);
+            assert!(
+                !mesh.is_empty() && mesh.vertices.len() <= max_expected_verts,
+                "zoom={test_zoom}, rect={test_rect:?}: vertices={} exceeded cap {max_expected_verts}",
+                mesh.vertices.len()
+            );
+        }
+
+        // Degenerate / non-finite rects produce an empty mesh safely
+        assert!(
+            build_tactical_grid_mesh(Rect::from_min_size(Pos2::ZERO, Vec2::ZERO), Vec2::ZERO, 4.0)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn reset_camera_fit_preserves_caches_while_invalidate_clears_them() {
+        use map_domain::universe::{Cluster, Connection, Sector};
+
+        let mut u = Universe::default();
+        u.clusters.push(Cluster {
+            id: ClusterId(1),
+            name: "Hatikvah's Choice".into(),
+            map_position: GVec2::new(0.0, 0.0),
+            radius: 1.0,
+        });
+        for i in 0..2u32 {
+            u.sectors.push(Sector {
+                id: SectorId(10 + i),
+                name: format!("Hatikvah's Choice {}", i + 1),
+                faction: None,
+                map_position: GVec2::new(0.0, 0.0),
+                static_objects: vec![],
+                cluster_id: Some(ClusterId(1)),
+                index_in_cluster: i,
+                cluster_sector_count: 2,
+            });
+        }
+        u.connections.push(Connection {
+            from: SectorId(10),
+            to: SectorId(11),
+            gate_type: GateType::Standard,
+            active: true,
+        });
+
+        let mut mv = MapView::default();
+        mv.ensure_route_cache(&u);
+        mv.ensure_cluster_pack_cache(&u, 24.0);
+        mv.ensure_badge_cache(&u, None, 7);
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let _ = mv.ensure_tactical_grid_mesh(rect);
+        mv.fit_pending = false;
+
+        // Verify cluster_names is cached inside GalaxyLayoutMetrics
+        assert_eq!(
+            mv.cached_layout
+                .as_ref()
+                .unwrap()
+                .cluster_names
+                .get(&ClusterId(1))
+                .map(String::as_str),
+            Some("Hatikvah's Choice")
+        );
+
+        // `reset_camera_fit` schedules fit WITHOUT blowing away any caches
+        mv.reset_camera_fit();
+        assert!(mv.fit_pending);
+        assert!(mv.cached_layout.is_some());
+        assert!(!mv.cached_routes.is_empty());
+        assert!(!mv.cached_cluster_layouts.is_empty());
+        assert_eq!(mv.badge_cache_gen, Some(7));
+        assert!(mv.cached_grid_mesh.is_some());
+
+        // `invalidate_universe_caches` schedules fit AND clears all caches
+        mv.fit_pending = false;
+        mv.invalidate_universe_caches();
+        assert!(mv.fit_pending);
+        assert!(mv.cached_layout.is_none());
+        assert!(mv.cached_routes.is_empty());
+        assert!(mv.cached_cluster_layouts.is_empty());
+        assert!(mv.cluster_pack_cache_key.is_none());
+        assert!(mv.badge_cache_gen.is_none());
+        assert!(mv.cached_grid_mesh.is_none());
+    }
+
+    #[test]
+    fn cluster_pack_cache_hits_on_same_hex_r_and_invalidates_on_change() {
+        use map_domain::universe::{Cluster, Sector};
+
+        let mut u = Universe::default();
+        u.clusters.push(Cluster {
+            id: ClusterId(1),
+            name: "Grand Exchange".into(),
+            map_position: GVec2::new(10.0, 20.0),
+            radius: 1.0,
+        });
+        for i in 0..3u32 {
+            u.sectors.push(Sector {
+                id: SectorId(1 + i),
+                name: format!("Grand Exchange {}", i + 1),
+                faction: None,
+                map_position: GVec2::new(10.0, 20.0),
+                static_objects: vec![],
+                cluster_id: Some(ClusterId(1)),
+                index_in_cluster: i,
+                cluster_sector_count: 3,
+            });
+        }
+
+        let mut mv = MapView::default();
+        // Initial populate rebuilds
+        assert!(mv.ensure_cluster_pack_cache(&u, 24.0));
+        assert!(mv.cached_cluster_layouts.contains_key(&ClusterId(1)));
+
+        // Panning with the same `hex_r` hits the cache (no rebuild)
+        mv.pan += Vec2::new(100.0, -50.0);
+        assert!(!mv.ensure_cluster_pack_cache(&u, 24.0));
+
+        // Changing `hex_r` (zooming) invalidates and rebuilds
+        assert!(mv.ensure_cluster_pack_cache(&u, 36.0));
+        assert!(!mv.ensure_cluster_pack_cache(&u, 36.0));
+
+        // Changing layout revision invalidates and rebuilds
+        u.route_revision += 1;
+        assert!(mv.ensure_cluster_pack_cache(&u, 36.0));
     }
 }

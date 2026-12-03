@@ -209,6 +209,77 @@ pub fn fmt_thousands(n: u64) -> String {
     out
 }
 
+/// Layout single-line `text` truncated with `"…"` so its rendered width fits
+/// within `max_width` px, returning the ready-to-paint [`egui::Galley`].
+///
+/// Shapes `text` once; if it already fits (or `max_width` is non-positive or
+/// non-finite), returns that galley directly. Otherwise inspects the first
+/// row's glyph positions in O(L) with no binary-search re-shaping loop and
+/// lays out `prefix + "…"` once (with at most one defensive step-back if
+/// kerning or GUI rounding nudges the width slightly past `max_width`).
+pub fn layout_truncated_text(
+    painter: &egui::Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let full = painter.layout_no_wrap(text.to_string(), font.clone(), color);
+    if !max_width.is_finite() || max_width <= 0.0 || full.size().x <= max_width {
+        return full;
+    }
+
+    let mut ellipsis_w = painter.fonts_mut(|f| f.glyph_width(&font, '…'));
+    if !ellipsis_w.is_finite() || ellipsis_w <= 0.0 {
+        ellipsis_w = painter
+            .layout_no_wrap("…".to_string(), font.clone(), color)
+            .size()
+            .x;
+    }
+    let budget = (max_width - ellipsis_w).max(0.0);
+
+    let mut keep_chars = if budget <= 0.0 {
+        0
+    } else if let Some(row) = full.rows.first() {
+        let mut n = 0usize;
+        for glyph in &row.glyphs {
+            if glyph.max_x() <= budget {
+                n += 1;
+            } else {
+                break;
+            }
+        }
+        n
+    } else {
+        0
+    };
+
+    let total_chars = text.chars().count();
+    if full.rows.len() <= 1 && keep_chars >= total_chars && total_chars > 0 {
+        keep_chars = total_chars - 1;
+    }
+
+    let build_candidate = |n_chars: usize| -> String {
+        let byte_end = text
+            .char_indices()
+            .nth(n_chars)
+            .map_or(text.len(), |(idx, _)| idx);
+        let mut out = String::with_capacity(byte_end + '…'.len_utf8());
+        out.push_str(&text[..byte_end]);
+        out.push('…');
+        out
+    };
+
+    let cand = build_candidate(keep_chars);
+    let galley = painter.layout_no_wrap(cand, font.clone(), color);
+    if galley.size().x <= max_width || keep_chars == 0 {
+        return galley;
+    }
+
+    let stepped = build_candidate(keep_chars - 1);
+    painter.layout_no_wrap(stepped, font, color)
+}
+
 /// Truncate `text` with `"…"` so its rendered width fits within `max_width` px.
 pub fn truncate_text_to_width(
     painter: &egui::Painter,
@@ -219,30 +290,9 @@ pub fn truncate_text_to_width(
     if !max_width.is_finite() || max_width <= 0.0 {
         return text.to_string();
     }
-    let full = painter.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE);
-    if full.size().x <= max_width {
-        return text.to_string();
-    }
-    let chars: Vec<char> = text.chars().collect();
-    let mut lo = 1usize;
-    let mut hi = chars.len();
-    let mut best = String::from("…");
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        let mut cand: String = chars[..mid].iter().collect();
-        cand.push('…');
-        let w = painter
-            .layout_no_wrap(cand.clone(), font.clone(), Color32::WHITE)
-            .size()
-            .x;
-        if w <= max_width {
-            best = cand;
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    best
+    layout_truncated_text(painter, text, font, Color32::WHITE, max_width)
+        .text()
+        .to_string()
 }
 
 /// Truncate `text` to at most `max_chars` Unicode scalar values, appending `"…"`
@@ -434,5 +484,125 @@ mod tests {
             assert!(c.g() <= c.a(), "g={} > a={}", c.g(), c.a());
             assert!(c.b() <= c.a(), "b={} > a={}", c.b(), c.a());
         }
+    }
+
+    #[test]
+    fn layout_truncated_text_no_truncation_returns_full_text() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let font = FontId::proportional(12.0);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.layer_painter(egui::LayerId::background());
+            let full_w = painter
+                .layout_no_wrap("Argon Prime".to_string(), font.clone(), TEXT_PRIMARY)
+                .size()
+                .x;
+
+            let g_fit =
+                layout_truncated_text(&painter, "Argon Prime", font.clone(), TEXT_PRIMARY, full_w);
+            assert_eq!(g_fit.text(), "Argon Prime");
+
+            let g_inf = layout_truncated_text(
+                &painter,
+                "Argon Prime",
+                font.clone(),
+                TEXT_PRIMARY,
+                f32::INFINITY,
+            );
+            assert_eq!(g_inf.text(), "Argon Prime");
+
+            let g_zero =
+                layout_truncated_text(&painter, "Argon Prime", font.clone(), TEXT_PRIMARY, 0.0);
+            assert_eq!(g_zero.text(), "Argon Prime");
+
+            let g_nan = layout_truncated_text(
+                &painter,
+                "Argon Prime",
+                font.clone(),
+                TEXT_PRIMARY,
+                f32::NAN,
+            );
+            assert_eq!(g_nan.text(), "Argon Prime");
+
+            let g_empty = layout_truncated_text(&painter, "", font.clone(), TEXT_PRIMARY, 20.0);
+            assert_eq!(g_empty.text(), "");
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn layout_truncated_text_exact_truncation_and_utf8_safety() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let font = FontId::proportional(12.0);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.layer_painter(egui::LayerId::background());
+
+            let ascii = "Hatikvah's Choice III — Free League Headquarters";
+            let full_ascii_w = painter
+                .layout_no_wrap(ascii.to_string(), font.clone(), TEXT_PRIMARY)
+                .size()
+                .x;
+            let limit = full_ascii_w * 0.45;
+            let g_ascii = layout_truncated_text(&painter, ascii, font.clone(), TEXT_PRIMARY, limit);
+            assert!(g_ascii.text().ends_with('…'));
+            assert!(
+                g_ascii.size().x <= limit,
+                "truncated ascii width {} exceeded limit {}",
+                g_ascii.size().x,
+                limit
+            );
+            let prefix = g_ascii.text().strip_suffix('…').unwrap();
+            assert!(!prefix.is_empty());
+            assert!(ascii.starts_with(prefix));
+            assert_eq!(
+                truncate_text_to_width(&painter, ascii, font.clone(), limit),
+                g_ascii.text()
+            );
+
+            // Multi-byte UTF-8 safety (em-dash, Greek, accented Latin, symbols)
+            let unicode = "Αργόν — Étoile βγδ ★ Station Ω";
+            let full_uni_w = painter
+                .layout_no_wrap(unicode.to_string(), font.clone(), TEXT_PRIMARY)
+                .size()
+                .x;
+            for frac in [0.25_f32, 0.45, 0.7] {
+                let max_w = full_uni_w * frac;
+                let g = layout_truncated_text(&painter, unicode, font.clone(), TEXT_PRIMARY, max_w);
+                assert!(g.text().ends_with('…'));
+                assert!(
+                    g.size().x <= max_w,
+                    "frac={frac}: truncated unicode width {} exceeded limit {}",
+                    g.size().x,
+                    max_w
+                );
+                let uni_prefix = g.text().strip_suffix('…').unwrap();
+                assert!(unicode.starts_with(uni_prefix));
+            }
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn layout_truncated_text_tiny_max_width_returns_ellipsis() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let font = FontId::proportional(12.0);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.layer_painter(egui::LayerId::background());
+            let g = layout_truncated_text(
+                &painter,
+                "Grand Exchange I",
+                font.clone(),
+                TEXT_PRIMARY,
+                1.0,
+            );
+            assert_eq!(g.text(), "…");
+            assert_eq!(
+                truncate_text_to_width(&painter, "Grand Exchange I", font.clone(), 1.0),
+                "…"
+            );
+        });
+        out.textures_delta.clear();
     }
 }
