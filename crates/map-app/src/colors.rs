@@ -145,8 +145,20 @@ pub fn title_case_id(id: &str) -> String {
 /// Synthesize a `FactionMeta` entry (title-cased ID + deterministic distinct
 /// HSL palette colour) for any faction discovered in a savegame that was not
 /// defined in `factions.xml`.
+///
+/// The X4 `"ownerless"` sentinel represents unclaimed sectors and derelict
+/// ships, so it stays neutral slate-grey (`theme::TEXT_MUTED`) rather than
+/// getting a vivid faction colour from the fallback palette.
 pub fn synthesize_faction_meta(faction_id_str: &str) -> FactionMeta {
     let key = faction_id_str.trim().to_ascii_lowercase();
+    if key == "ownerless" {
+        let c = crate::theme::TEXT_MUTED;
+        return FactionMeta {
+            display_name: "Ownerless".to_string(),
+            short_name: String::new(),
+            color: [c.r(), c.g(), c.b(), 255],
+        };
+    }
     let rgb = deterministic_faction_rgb(fnv1a_64(key.as_bytes()));
     FactionMeta {
         display_name: title_case_id(&key),
@@ -175,13 +187,18 @@ pub fn faction_color(universe: &Universe, id: FactionId) -> egui::Color32 {
         let rgb = ensure_min_luminance([m.color[0], m.color[1], m.color[2]]);
         return egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
     }
-    // Missing from `faction_table`: hash its string key if known, else its
-    // numeric `FactionId`, into a curated distinct HSL palette (never grey!).
-    let seed = universe
+    // Missing from `faction_table`: keep X4's `"ownerless"` sentinel neutral
+    // muted grey, and hash real unknown/modded factions into our distinct HSL palette.
+    let key = universe
         .faction_strings
         .iter()
         .find(|(_, fid)| **fid == id)
-        .map(|(name, _)| fnv1a_64(name.as_bytes()))
+        .map(|(name, _)| name.as_str());
+    if key == Some("ownerless") {
+        return crate::theme::TEXT_MUTED;
+    }
+    let seed = key
+        .map(|name| fnv1a_64(name.as_bytes()))
         .unwrap_or_else(|| fnv1a_64(&id.0.to_le_bytes()));
     let rgb = deterministic_faction_rgb(seed);
     egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2])
@@ -1251,6 +1268,20 @@ mod tests {
             faction_color(&u, FactionId(55)),
             faction_color(&u, FactionId(55))
         );
+
+        // X4's `"ownerless"` sentinel must remain neutral muted grey (not a vivid palette hue).
+        let ownerless_meta = synthesize_faction_meta("ownerless");
+        assert_eq!(ownerless_meta.display_name, "Ownerless");
+        assert_eq!(
+            egui::Color32::from_rgb(
+                ownerless_meta.color[0],
+                ownerless_meta.color[1],
+                ownerless_meta.color[2],
+            ),
+            crate::theme::TEXT_MUTED
+        );
+        u.faction_strings.insert("ownerless".into(), FactionId(99));
+        assert_eq!(faction_color(&u, FactionId(99)), crate::theme::TEXT_MUTED);
     }
 
     #[test]
