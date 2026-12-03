@@ -13,10 +13,11 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use egui::Color32;
 use glam::Vec3;
-use map_domain::ids::ObjectId;
+use map_domain::ids::{ObjectId, SectorId};
 use map_domain::objects::{StaticObject, StaticObjectKind};
 use map_domain::universe::{Sector, Universe};
 use map_domain::world::{EntityId, LiveObjectKind, StationModulePlacement, World};
@@ -31,6 +32,9 @@ pub const MAX_MESH_CACHE_ENTRIES: usize = 32;
 pub const MAX_MESH_CACHE_BYTES: usize = 96 * 1024 * 1024;
 /// Maximum number of unavailable macro keys retained in the negative LRU.
 pub const MAX_NEGATIVE_CACHE_ENTRIES: usize = 256;
+/// Upper bound on a single turntable spin step (seconds) so focus resumes or
+/// frame stalls never cause an abrupt rotational jump.
+const MAX_SPIN_DT_SECS: f32 = 0.1;
 
 /// Fallback macro candidates for static jumpgates when `"Macro"` detail is absent.
 const FALLBACK_GATE_MACROS: &[&str] = &["props_gates_anc_gate_macro"];
@@ -568,12 +572,25 @@ fn make_default_loader() -> FullLoaderCallback {
 
 // ── ModelPreviewManager ─────────────────────────────────────────────────────
 
+/// Cache key governing reuse of [`SelectedObjectInfo`] across frames.
+/// Invalidates immediately whenever selection, active sector, snapshot revision,
+/// or world presence/entity count changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SelectionCacheKey {
+    selected_obj: Option<ObjectId>,
+    selected_entity: Option<EntityId>,
+    sector_id: Option<SectorId>,
+    snapshot_revision: u64,
+    world_entity_count: Option<usize>,
+}
+
 /// Non-blocking manager owning the lazy model loader worker, bounded LRU caches,
 /// and per-selection preview card camera/collapse state.
 pub struct ModelPreviewManager {
     egui_ctx: Option<egui::Context>,
     config: Option<PreviewConfig>,
     config_generation: u64,
+    snapshot_revision: u64,
     next_mesh_id: u64,
     mesh_cache: MeshLruCache,
     negative_cache: NegativeLruCache,
@@ -591,11 +608,26 @@ pub struct ModelPreviewManager {
     pub camera: PreviewCamera,
     /// Sticky collapsed/expanded state preserved across selections.
     pub collapsed: bool,
+    /// Sticky user pause toggle for automatic turntable rotation (default `false`).
+    /// Manual drag-orbiting and scroll-zoom remain active while paused.
+    pub spin_paused: bool,
     /// Optional user-enlarged `(card_width, viewport_height)` preserved across selections.
     /// `None` uses the default (and minimum) compact preview size.
     pub custom_size: Option<egui::Vec2>,
     /// Last active selection seen by the preview card, used to detect selection changes.
     last_selection: Option<PreviewSelection>,
+    /// Cached resolved object metadata (including precomputed `macro_key` and
+    /// station module list) for the active `(selection, sector, snapshot_revision)`.
+    selection_cache: Option<(SelectionCacheKey, Option<Arc<SelectedObjectInfo>>)>,
+    /// Wall-clock instant of the previous active turntable tick; reset on focus
+    /// loss, pause, drag, collapse, or selection change so resuming never jumps.
+    last_spin_instant: Option<Instant>,
+    /// Whether the expanded 3D preview card was rendered during the most recent frame.
+    /// Allows the host app to release offscreen preview GPU targets when hidden/collapsed.
+    last_frame_rendered_preview: bool,
+    /// Number of times `resolve_selected_object` executed (unit-test cache telemetry).
+    #[cfg(test)]
+    selection_resolve_count: usize,
 }
 
 impl ModelPreviewManager {
@@ -642,6 +674,7 @@ impl ModelPreviewManager {
             egui_ctx,
             config,
             config_generation: 1,
+            snapshot_revision: 0,
             next_mesh_id: 1,
             mesh_cache: MeshLruCache::new(max_mesh_entries, max_mesh_bytes),
             negative_cache: NegativeLruCache::new(max_negative_entries),
@@ -659,14 +692,36 @@ impl ModelPreviewManager {
             worker_handle: None,
             camera: PreviewCamera::default(),
             collapsed: false,
+            spin_paused: false,
             custom_size: None,
             last_selection: None,
+            selection_cache: None,
+            last_spin_instant: None,
+            last_frame_rendered_preview: false,
+            #[cfg(test)]
+            selection_resolve_count: 0,
         }
     }
 
     /// Update the active X4 game/profile/extensions configuration used for future loads.
     pub fn set_config(&mut self, config: Option<PreviewConfig>) {
         self.config = config;
+    }
+
+    /// Update the active live-world snapshot revision, invalidating the cached
+    /// selection metadata whenever the revision changes.
+    #[allow(dead_code)]
+    pub fn set_snapshot_revision(&mut self, rev: u64) {
+        if self.snapshot_revision != rev {
+            self.snapshot_revision = rev;
+            self.selection_cache = None;
+        }
+    }
+
+    /// Current live-world snapshot revision tracked by the selection cache.
+    #[allow(dead_code)]
+    pub fn snapshot_revision(&self) -> u64 {
+        self.snapshot_revision
     }
 
     /// Bump `config_generation`, clear both mesh and negative caches, and discard
@@ -676,6 +731,7 @@ impl ModelPreviewManager {
         self.mesh_cache.clear();
         self.negative_cache.clear();
         self.in_flight = None;
+        self.selection_cache = None;
         let mut guard = match self.pending_slot.0.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -687,16 +743,132 @@ impl ModelPreviewManager {
     /// next selection resets the preview camera to the hero 3/4 view.
     pub fn clear_selection(&mut self) {
         self.last_selection = None;
+        self.selection_cache = None;
+        self.last_spin_instant = None;
+        self.last_frame_rendered_preview = false;
         self.poll_responses();
     }
 
     /// Sync active selection; resets [`PreviewCamera`] to hero 3/4 view whenever
-    /// the selected object changes (even on cache hits), while preserving `collapsed`.
+    /// the selected object changes (even on cache hits), while preserving `collapsed`
+    /// and `spin_paused`.
     pub fn sync_selection(&mut self, selection: PreviewSelection) {
         if self.last_selection != Some(selection) {
             self.last_selection = Some(selection);
             self.camera.reset();
+            self.last_spin_instant = None;
         }
+    }
+
+    /// Resolve display metadata, tint, and precomputed `macro_key` / station modules
+    /// for the active selection, reusing the cached `Arc<SelectedObjectInfo>` across
+    /// frames while `(selection, sector, snapshot_revision, world_entity_count)` is
+    /// unchanged. Avoids per-frame station-module clones and FNV re-hashing.
+    pub fn resolve_selected_object_cached(
+        &mut self,
+        sector: Option<&Sector>,
+        world: Option<&World>,
+        universe: &Universe,
+        selected_obj: Option<ObjectId>,
+        selected_entity: Option<EntityId>,
+    ) -> Option<Arc<SelectedObjectInfo>> {
+        let key = SelectionCacheKey {
+            selected_obj,
+            selected_entity,
+            sector_id: sector.map(|s| s.id),
+            snapshot_revision: self.snapshot_revision,
+            world_entity_count: world.map(|w| w.names.len()),
+        };
+
+        if let Some((cached_key, cached_info)) = &self.selection_cache
+            && *cached_key == key
+        {
+            return cached_info.as_ref().map(Arc::clone);
+        }
+
+        #[cfg(test)]
+        {
+            self.selection_resolve_count += 1;
+        }
+        let resolved =
+            resolve_selected_object(sector, world, universe, selected_obj, selected_entity)
+                .map(Arc::new);
+        self.selection_cache = Some((key, resolved.as_ref().map(Arc::clone)));
+        resolved
+    }
+
+    /// Returns `true` when automatic turntable rotation is currently paused
+    /// (either via the user's Play/Pause toggle or because a manual drag-orbit
+    /// stopped `camera.auto_spin`).
+    pub fn is_turntable_paused(&self) -> bool {
+        self.spin_paused || !self.camera.auto_spin
+    }
+
+    /// Toggle automatic turntable rotation. Resuming also re-enables
+    /// `camera.auto_spin` from the current orbit angle without resetting the view,
+    /// and resets the spin clock so the first frame after resuming never jumps.
+    pub fn toggle_spin_paused(&mut self) {
+        if self.is_turntable_paused() {
+            self.spin_paused = false;
+            self.camera.auto_spin = true;
+        } else {
+            self.spin_paused = true;
+        }
+        self.last_spin_instant = None;
+    }
+
+    /// Reset the turntable frame timestamp so the next focused tick starts with
+    /// zero delta instead of jumping across an unfocused/paused/dragged gap.
+    pub fn reset_spin_clock(&mut self) {
+        self.last_spin_instant = None;
+    }
+
+    /// Advance automatic turntable rotation when `focused` is true, `!self.spin_paused`,
+    /// and `self.camera.auto_spin` is enabled.
+    ///
+    /// Returns `true` when turntable animation is active and the caller should
+    /// schedule the next repaint tick (`request_repaint_after`).
+    /// When unfocused or paused, resets `last_spin_instant` so returning focus
+    /// never causes a rotational jump.
+    pub fn tick_turntable(&mut self, focused: bool) -> bool {
+        self.tick_turntable_at(Instant::now(), focused)
+    }
+
+    /// Deterministic core of [`Self::tick_turntable`] accepting an explicit `now`
+    /// timestamp (enabling unit tests to verify focus-gap clamping without sleeping).
+    pub fn tick_turntable_at(&mut self, now: Instant, focused: bool) -> bool {
+        if !focused || self.spin_paused || !self.camera.auto_spin {
+            self.last_spin_instant = None;
+            return false;
+        }
+        let dt = match self.last_spin_instant {
+            Some(prev) => now
+                .saturating_duration_since(prev)
+                .as_secs_f32()
+                .min(MAX_SPIN_DT_SECS),
+            None => 0.0,
+        };
+        self.last_spin_instant = Some(now);
+        self.camera.tick(dt)
+    }
+
+    /// Record whether the expanded 3D preview card was rendered during the current frame.
+    pub fn set_rendered_last_frame(&mut self, rendered: bool) {
+        self.last_frame_rendered_preview = rendered;
+    }
+
+    /// Returns `true` if the expanded 3D preview card rendered during the most recent frame.
+    #[allow(dead_code)]
+    pub fn was_rendered_last_frame(&self) -> bool {
+        self.last_frame_rendered_preview
+    }
+
+    /// Returns `true` when the preview card currently has an active selection, is
+    /// expanded, and was rendered on the last frame (i.e. offscreen GPU targets are
+    /// actively in use).
+    #[allow(dead_code)]
+    pub fn is_preview_visible(&self) -> bool {
+        self.last_frame_rendered_preview && self.last_selection.is_some() && !self.collapsed
     }
 
     /// Non-blocking drain of completed worker responses into the LRU caches.
@@ -887,6 +1059,14 @@ impl ModelPreviewManager {
     fn worker_spawned(&self) -> bool {
         self.worker_handle.is_some()
     }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_mesh(&mut self, macro_key: &str, mesh: PreviewMeshData) {
+        let mesh_id = self.next_mesh_id;
+        self.next_mesh_id = self.next_mesh_id.wrapping_add(1).max(1);
+        self.mesh_cache
+            .insert(macro_key.to_string(), mesh_id, Arc::new(mesh));
+    }
 }
 
 impl Drop for ModelPreviewManager {
@@ -910,9 +1090,9 @@ impl Drop for ModelPreviewManager {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
-    use map_domain::ids::{FactionId, SectorId};
+    use map_domain::ids::FactionId;
     use map_domain::universe::FactionMeta;
 
     fn dummy_config() -> PreviewConfig {
@@ -1584,5 +1764,284 @@ mod tests {
             )
         }));
         assert_eq!(received_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn selected_object_cache_hits_on_repeated_frames_and_invalidates_on_changes() {
+        let universe = Universe::default();
+        let make_sector = |sid: u32, gate_name: &str| Sector {
+            id: SectorId(sid),
+            name: format!("Sector {sid}"),
+            faction: None,
+            map_position: glam::Vec2::ZERO,
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+            static_objects: vec![StaticObject {
+                id: ObjectId(1),
+                kind: StaticObjectKind::Gate,
+                position: Vec3::ZERO,
+                faction: None,
+                name: gate_name.into(),
+                rotation: None,
+                is_inactive: false,
+                details: vec![],
+            }],
+        };
+        let sector_a = make_sector(1, "Gate Alpha");
+        let sector_b = make_sector(2, "Gate Beta");
+
+        let mut world = World::new();
+        world.insert_entity(
+            10,
+            "station_gen_factory_base_01_macro".into(),
+            LiveObjectKind::Station,
+            None,
+            Vec3::ZERO,
+            SectorId(1),
+            None,
+            None,
+        );
+        world.station_modules.insert(
+            10,
+            vec![StationModulePlacement {
+                macro_name: "pier_spl_harbor_01_macro".into(),
+                position: Vec3::ZERO,
+                rotation: glam::Quat::IDENTITY,
+            }],
+        );
+        world.insert_entity(
+            20,
+            "ship_arg_s_fighter_01_a_macro".into(),
+            LiveObjectKind::ShipSmall,
+            None,
+            Vec3::ZERO,
+            SectorId(1),
+            None,
+            None,
+        );
+
+        let mut mgr = ModelPreviewManager::new(None, None);
+        assert_eq!(mgr.snapshot_revision(), 0);
+
+        // 1. First resolve populates cache; repeated frames hit cache with zero re-resolve & Arc reuse.
+        let first = mgr
+            .resolve_selected_object_cached(
+                Some(&sector_a),
+                Some(&world),
+                &universe,
+                None,
+                Some(10),
+            )
+            .expect("station resolves");
+        assert_eq!(mgr.selection_resolve_count, 1);
+        for _ in 0..5 {
+            let hit = mgr
+                .resolve_selected_object_cached(
+                    Some(&sector_a),
+                    Some(&world),
+                    &universe,
+                    None,
+                    Some(10),
+                )
+                .expect("station cache hit");
+            assert!(
+                Arc::ptr_eq(&first, &hit),
+                "cache hit must reuse cached Arc<SelectedObjectInfo> without cloning modules"
+            );
+        }
+        assert_eq!(mgr.selection_resolve_count, 1);
+
+        // 2. snapshot_revision change invalidates cache immediately.
+        world
+            .station_modules
+            .get_mut(&10)
+            .unwrap()
+            .push(StationModulePlacement {
+                macro_name: "prod_gen_energycells_macro".into(),
+                position: Vec3::new(100.0, 0.0, 0.0),
+                rotation: glam::Quat::IDENTITY,
+            });
+        mgr.set_snapshot_revision(1);
+        assert_eq!(mgr.snapshot_revision(), 1);
+        let refreshed = mgr
+            .resolve_selected_object_cached(
+                Some(&sector_a),
+                Some(&world),
+                &universe,
+                None,
+                Some(10),
+            )
+            .expect("refreshed station");
+        assert_eq!(mgr.selection_resolve_count, 2);
+        assert_eq!(refreshed.station_modules.len(), 2);
+        assert_ne!(first.macro_key, refreshed.macro_key);
+
+        // 3. Selection change invalidates cache.
+        let ship = mgr
+            .resolve_selected_object_cached(
+                Some(&sector_a),
+                Some(&world),
+                &universe,
+                None,
+                Some(20),
+            )
+            .expect("ship resolves");
+        assert_eq!(mgr.selection_resolve_count, 3);
+        assert_eq!(ship.selection, PreviewSelection::Entity(20));
+
+        // 4. World entity count change invalidates cache even without snapshot_revision bump.
+        world.insert_entity(
+            30,
+            "ship_arg_m_corvette_01_a_macro".into(),
+            LiveObjectKind::ShipMedium,
+            None,
+            Vec3::ZERO,
+            SectorId(1),
+            None,
+            None,
+        );
+        let _ = mgr
+            .resolve_selected_object_cached(
+                Some(&sector_a),
+                Some(&world),
+                &universe,
+                None,
+                Some(20),
+            )
+            .expect("re-resolved after world size change");
+        assert_eq!(mgr.selection_resolve_count, 4);
+
+        // 5. Sector ID change invalidates cache even when static ObjectId matches.
+        let gate_a = mgr
+            .resolve_selected_object_cached(
+                Some(&sector_a),
+                Some(&world),
+                &universe,
+                Some(ObjectId(1)),
+                None,
+            )
+            .expect("gate in sector A");
+        assert_eq!(gate_a.display_name, "Gate Alpha");
+        assert_eq!(mgr.selection_resolve_count, 5);
+
+        let gate_b = mgr
+            .resolve_selected_object_cached(
+                Some(&sector_b),
+                Some(&world),
+                &universe,
+                Some(ObjectId(1)),
+                None,
+            )
+            .expect("gate in sector B");
+        assert_eq!(gate_b.display_name, "Gate Beta");
+        assert_eq!(mgr.selection_resolve_count, 6);
+
+        // 6. clear_selection() invalidates cache immediately.
+        mgr.clear_selection();
+        let gate_b_again = mgr
+            .resolve_selected_object_cached(
+                Some(&sector_b),
+                Some(&world),
+                &universe,
+                Some(ObjectId(1)),
+                None,
+            )
+            .expect("gate in sector B after clear");
+        assert_eq!(gate_b_again.display_name, "Gate Beta");
+        assert_eq!(mgr.selection_resolve_count, 7);
+    }
+
+    #[test]
+    fn spin_paused_toggle_gates_turntable_while_preserving_manual_orbit_and_zoom() {
+        let mut mgr = ModelPreviewManager::new(None, None);
+        assert!(!mgr.spin_paused);
+        assert!(!mgr.is_turntable_paused());
+
+        // Toggle to paused -> turntable stops ticking.
+        mgr.toggle_spin_paused();
+        assert!(mgr.spin_paused);
+        assert!(mgr.is_turntable_paused());
+
+        let t0 = Instant::now();
+        let yaw_before = mgr.camera.yaw;
+        assert!(!mgr.tick_turntable_at(t0, true));
+        assert!(!mgr.tick_turntable_at(t0 + Duration::from_millis(50), true));
+        assert_eq!(mgr.camera.yaw, yaw_before);
+
+        // Manual drag-orbit and zoom continue working smoothly while paused.
+        let pitch_before = mgr.camera.pitch;
+        let zoom_before = mgr.camera.zoom;
+        mgr.camera.orbit(0.45, 0.15);
+        mgr.camera.zoom_by(0.8);
+        assert!((mgr.camera.yaw - (yaw_before + 0.45)).abs() < 1e-5);
+        assert!((mgr.camera.pitch - (pitch_before + 0.15)).abs() < 1e-5);
+        assert!((mgr.camera.zoom - (zoom_before * 0.8)).abs() < 1e-5);
+        assert!(mgr.spin_paused);
+
+        // Switching selection resets camera to hero view while preserving sticky spin_paused.
+        mgr.sync_selection(PreviewSelection::Entity(42));
+        assert_eq!(mgr.camera, PreviewCamera::default());
+        assert!(mgr.spin_paused);
+        assert!(!mgr.tick_turntable_at(t0 + Duration::from_millis(100), true));
+
+        // Toggling back resumes turntable smoothly from current angle (even after manual orbit).
+        mgr.camera.orbit(0.3, 0.0);
+        let orbited_yaw = mgr.camera.yaw;
+        mgr.toggle_spin_paused();
+        assert!(!mgr.spin_paused);
+        assert!(mgr.camera.auto_spin);
+        assert!(!mgr.is_turntable_paused());
+        assert!(mgr.tick_turntable_at(t0 + Duration::from_millis(150), true));
+        assert!(mgr.tick_turntable_at(t0 + Duration::from_millis(183), true));
+        assert!(mgr.camera.yaw > orbited_yaw);
+    }
+
+    #[test]
+    fn focus_gated_spin_pauses_when_unfocused_and_never_jumps_after_long_gap() {
+        let mut mgr = ModelPreviewManager::new(None, None);
+        let t0 = Instant::now();
+        let start_yaw = mgr.camera.yaw;
+
+        // First focused frame initializes spin clock with zero delta (no jump).
+        assert!(mgr.tick_turntable_at(t0, true));
+        assert_eq!(mgr.camera.yaw, start_yaw);
+
+        // Second focused frame 33ms later advances yaw cleanly.
+        assert!(mgr.tick_turntable_at(t0 + Duration::from_millis(33), true));
+        let yaw_after_33ms = mgr.camera.yaw;
+        let expected_step = crate::renderer::preview_gpu::AUTO_SPIN_RAD_PER_SEC * 0.033;
+        assert!(
+            ((yaw_after_33ms - start_yaw) - expected_step).abs() < 1e-4,
+            "expected ~{expected_step} rad step, got {}",
+            yaw_after_33ms - start_yaw
+        );
+
+        // Window loses focus (e.g. user switched back to X4): no spin, no repaint scheduled.
+        assert!(!mgr.tick_turntable_at(t0 + Duration::from_millis(66), false));
+        assert_eq!(mgr.camera.yaw, yaw_after_33ms);
+
+        // Window regains focus 5 minutes later: clock was reset -> ZERO jump on first frame back!
+        let t_return = t0 + Duration::from_secs(300);
+        assert!(mgr.tick_turntable_at(t_return, true));
+        assert_eq!(
+            mgr.camera.yaw, yaw_after_33ms,
+            "returning focus after long gap must not jump turntable angle"
+        );
+
+        // Subsequent focused frame advances smoothly by ~33ms.
+        assert!(mgr.tick_turntable_at(t_return + Duration::from_millis(33), true));
+        let step_after_return = mgr.camera.yaw - yaw_after_33ms;
+        assert!((step_after_return - expected_step).abs() < 1e-4);
+
+        // Even a sudden 10s frame stall while focused is strictly clamped to MAX_SPIN_DT_SECS.
+        let yaw_before_stall = mgr.camera.yaw;
+        assert!(mgr.tick_turntable_at(t_return + Duration::from_secs(10), true));
+        let clamped_step = mgr.camera.yaw - yaw_before_stall;
+        let max_allowed = crate::renderer::preview_gpu::AUTO_SPIN_RAD_PER_SEC * MAX_SPIN_DT_SECS;
+        assert!(
+            (clamped_step - max_allowed).abs() < 1e-4,
+            "stall dt must clamp to {MAX_SPIN_DT_SECS}s ({max_allowed} rad), got {clamped_step}"
+        );
     }
 }

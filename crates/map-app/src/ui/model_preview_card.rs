@@ -17,7 +17,7 @@ use map_domain::ids::ObjectId;
 use map_domain::universe::{Sector, Universe};
 use map_domain::world::{EntityId, World};
 
-use crate::model_preview::{ModelPreviewManager, PreviewState, resolve_selected_object};
+use crate::model_preview::{ModelPreviewManager, PreviewState};
 use crate::renderer::preview_gpu::{PreviewCallback, PreviewRenderParams};
 use crate::theme;
 
@@ -131,12 +131,18 @@ pub fn show(
     }
 
     if view_rect.width() < MIN_VIEWPORT_WIDTH || view_rect.height() < MIN_VIEWPORT_HEIGHT {
+        manager.reset_spin_clock();
+        manager.set_rendered_last_frame(false);
         return PreviewCardResponse::default();
     }
 
-    let Some(info) =
-        resolve_selected_object(sector, world, universe, selected_obj, selected_entity)
-    else {
+    let Some(info) = manager.resolve_selected_object_cached(
+        sector,
+        world,
+        universe,
+        selected_obj,
+        selected_entity,
+    ) else {
         manager.clear_selection();
         return PreviewCardResponse::default();
     };
@@ -175,8 +181,12 @@ pub fn show(
 
                     // ── Header Bar (~22 px inner, ~34-38 px collapsed card) ──
                     let show_reset = !manager.collapsed && is_ready;
+                    let show_spin_toggle = !manager.collapsed && is_ready;
                     let show_size_toggle = !manager.collapsed && dims.can_enlarge();
-                    let btn_count = 1 + usize::from(show_reset) + usize::from(show_size_toggle);
+                    let btn_count = 1
+                        + usize::from(show_reset)
+                        + usize::from(show_spin_toggle)
+                        + usize::from(show_size_toggle);
                     let right_btns_w = (btn_count as f32) * 24.0 - 2.0;
                     let name_max_w = (inner_w - 14.0 - right_btns_w).max(60.0);
 
@@ -241,11 +251,26 @@ pub fn show(
                                 }
                             }
 
+                            if show_spin_toggle {
+                                let paused = manager.is_turntable_paused();
+                                let tip = if paused {
+                                    "Resume turntable rotation"
+                                } else {
+                                    "Pause turntable rotation"
+                                };
+                                if draw_spin_toggle_btn(ui, paused, tip).clicked() {
+                                    manager.toggle_spin_paused();
+                                    interacted = true;
+                                    ctx.request_repaint();
+                                }
+                            }
+
                             if show_reset
                                 && draw_header_icon_btn(ui, "↺", "Reset view (double-click)")
                                     .clicked()
                             {
                                 manager.camera.reset();
+                                manager.reset_spin_clock();
                                 interacted = true;
                                 ctx.request_repaint();
                             }
@@ -348,10 +373,11 @@ pub fn show(
                                     }
                                 }
 
-                                let dt = ui.input(|i| i.unstable_dt).min(0.1);
+                                let focused = ctx.input(|i| i.focused);
                                 if user_moved {
+                                    manager.reset_spin_clock();
                                     ctx.request_repaint();
-                                } else if manager.camera.tick(dt) {
+                                } else if manager.tick_turntable(focused) {
                                     ctx.request_repaint_after(Duration::from_millis(ANIM_TICK_MS));
                                 }
 
@@ -387,11 +413,15 @@ pub fn show(
                                 }
                             }
                             PreviewState::Loading => {
+                                manager.reset_spin_clock();
                                 let time = ui.input(|i| i.time) as f32;
                                 draw_loading_stub(ui.painter(), vp_rect, time);
-                                ctx.request_repaint_after(Duration::from_millis(ANIM_TICK_MS));
+                                if ctx.input(|i| i.focused) {
+                                    ctx.request_repaint_after(Duration::from_millis(ANIM_TICK_MS));
+                                }
                             }
                             PreviewState::Unavailable => {
+                                manager.reset_spin_clock();
                                 draw_unavailable_stub(ui.painter(), vp_rect);
                             }
                         }
@@ -414,10 +444,13 @@ pub fn show(
                             draw_resize_grip(ui.painter(), vp_rect, grip_col);
                             g.on_hover_text("Drag to resize · Double-click to reset");
                         }
+                    } else {
+                        manager.reset_spin_clock();
                     }
                 });
         });
 
+    manager.set_rendered_last_frame(!manager.collapsed);
     interacted |= area_resp.response.clicked() || area_resp.response.dragged();
 
     PreviewCardResponse {
@@ -501,6 +534,59 @@ fn draw_resize_toggle_btn(ui: &mut egui::Ui, enlarged: bool, tooltip: &str) -> e
         p.line_segment([bl_outer, bl_tip], stroke);
         p.line_segment([Pos2::new(bl_tip.x - 3.2, bl_tip.y), bl_tip], stroke);
         p.line_segment([bl_tip, Pos2::new(bl_tip.x, bl_tip.y + 3.2)], stroke);
+    }
+
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text(tooltip)
+}
+
+/// Compact 20×20 vector-drawn Play/Pause turntable toggle button matching
+/// [`draw_resize_toggle_btn`] tactical styling.
+fn draw_spin_toggle_btn(ui: &mut egui::Ui, paused: bool, tooltip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+    let bg = if resp.is_pointer_button_down_on() {
+        theme::BG_ACTIVE
+    } else if resp.hovered() {
+        theme::BG_WIDGET
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
+    }
+    let col = if resp.hovered() {
+        theme::TEXT_PRIMARY
+    } else {
+        theme::TEXT_MUTED
+    };
+    let c = rect.center();
+    let p = ui.painter();
+
+    if paused {
+        // Optically centered right-pointing Play triangle
+        p.add(Shape::convex_polygon(
+            vec![
+                Pos2::new(c.x - 3.0, c.y - 4.5),
+                Pos2::new(c.x - 3.0, c.y + 4.5),
+                Pos2::new(c.x + 4.5, c.y),
+            ],
+            col,
+            Stroke::NONE,
+        ));
+    } else {
+        // Dual vertical Pause bars
+        let left_bar = Rect::from_min_max(
+            Pos2::new(c.x - 3.5, c.y - 4.5),
+            Pos2::new(c.x - 1.2, c.y + 4.5),
+        );
+        let right_bar = Rect::from_min_max(
+            Pos2::new(c.x + 1.2, c.y - 4.5),
+            Pos2::new(c.x + 3.5, c.y + 4.5),
+        );
+        p.rect_filled(left_bar, CornerRadius::same(1), col);
+        p.rect_filled(right_bar, CornerRadius::same(1), col);
     }
 
     if resp.hovered() {
@@ -840,6 +926,223 @@ mod tests {
             "expected enlarged height >= {}, got {}",
             EXPANDED_VIEWPORT_HEIGHT,
             rect.height()
+        );
+    }
+
+    #[test]
+    fn was_rendered_last_frame_tracks_expanded_collapsed_hidden_and_unselected() {
+        let ctx = egui::Context::default();
+        let sector = test_sector();
+        let universe = Universe::default();
+        let mut manager = ModelPreviewManager::new(None, None);
+        let normal_view = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0));
+        let tiny_view = Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 200.0));
+
+        // Fresh manager has not rendered a preview yet.
+        assert!(!manager.was_rendered_last_frame());
+        assert!(!manager.is_preview_visible());
+
+        // Expanded card with selection -> rendered = true, visible = true.
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            show(
+                ui.ctx(),
+                normal_view,
+                Some(&sector),
+                None,
+                &universe,
+                Some(ObjectId(7)),
+                None,
+                &mut manager,
+            );
+        });
+        out.textures_delta.clear();
+        assert!(manager.was_rendered_last_frame());
+        assert!(manager.is_preview_visible());
+
+        // Collapsed card -> viewport not rendered, so rendered = false, visible = false.
+        manager.collapsed = true;
+        let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            show(
+                ui.ctx(),
+                normal_view,
+                Some(&sector),
+                None,
+                &universe,
+                Some(ObjectId(7)),
+                None,
+                &mut manager,
+            );
+        });
+        out2.textures_delta.clear();
+        assert!(!manager.was_rendered_last_frame());
+        assert!(!manager.is_preview_visible());
+
+        // Expanded again -> rendered = true.
+        manager.collapsed = false;
+        let mut out3 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            show(
+                ui.ctx(),
+                normal_view,
+                Some(&sector),
+                None,
+                &universe,
+                Some(ObjectId(7)),
+                None,
+                &mut manager,
+            );
+        });
+        out3.textures_delta.clear();
+        assert!(manager.was_rendered_last_frame());
+
+        // Hidden due to tiny viewport -> rendered = false.
+        let mut out4 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            show(
+                ui.ctx(),
+                tiny_view,
+                Some(&sector),
+                None,
+                &universe,
+                Some(ObjectId(7)),
+                None,
+                &mut manager,
+            );
+        });
+        out4.textures_delta.clear();
+        assert!(!manager.was_rendered_last_frame());
+        assert!(!manager.is_preview_visible());
+
+        // Re-render expanded, then clear selection -> rendered = false.
+        let mut out5 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            show(
+                ui.ctx(),
+                normal_view,
+                Some(&sector),
+                None,
+                &universe,
+                Some(ObjectId(7)),
+                None,
+                &mut manager,
+            );
+        });
+        out5.textures_delta.clear();
+        assert!(manager.was_rendered_last_frame());
+
+        let mut out6 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            show(
+                ui.ctx(),
+                normal_view,
+                Some(&sector),
+                None,
+                &universe,
+                None,
+                None,
+                &mut manager,
+            );
+        });
+        out6.textures_delta.clear();
+        assert!(!manager.was_rendered_last_frame());
+        assert!(!manager.is_preview_visible());
+    }
+
+    #[test]
+    fn ready_preview_gates_idle_repaint_on_focus_and_spin_paused() {
+        use crate::renderer::preview_gpu::{PreviewMeshData, PreviewVertex};
+
+        let ctx = egui::Context::default();
+        let mut sector = test_sector();
+        sector.static_objects.push(StaticObject {
+            id: ObjectId(8),
+            kind: StaticObjectKind::Gate,
+            position: glam::Vec3::ZERO,
+            faction: None,
+            name: "North Gate".into(),
+            rotation: None,
+            is_inactive: false,
+            details: vec![("Macro".into(), "test_gate_macro".into())],
+        });
+        let universe = Universe::default();
+        let mut manager = ModelPreviewManager::new(None, None);
+        manager.insert_test_mesh(
+            "test_gate_macro",
+            PreviewMeshData {
+                vertices: vec![
+                    PreviewVertex {
+                        pos: [0.0, 0.0, 0.0],
+                        normal: [0.0, 1.0, 0.0],
+                    },
+                    PreviewVertex {
+                        pos: [1.0, 0.0, 0.0],
+                        normal: [0.0, 1.0, 0.0],
+                    },
+                    PreviewVertex {
+                        pos: [0.0, 1.0, 0.0],
+                        normal: [0.0, 1.0, 0.0],
+                    },
+                ],
+                indices: vec![0, 1, 2],
+                bounds_min: glam::Vec3::new(-1.0, -1.0, -1.0),
+                bounds_max: glam::Vec3::new(1.0, 1.0, 1.0),
+            },
+        );
+        let view_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0));
+
+        // Helper: run enough frames (advancing simulated time past egui's Area
+        // fade-in animation window) for layout and animations to settle, then
+        // return the final frame's `repaint_delay`.
+        let mut sim_time = 0.0_f64;
+        let mut run_settled = |focused: bool, manager: &mut ModelPreviewManager| -> Duration {
+            let mut delay = Duration::ZERO;
+            for _ in 0..4 {
+                sim_time += 0.5;
+                let raw = egui::RawInput {
+                    focused,
+                    time: Some(sim_time),
+                    screen_rect: Some(view_rect),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    show(
+                        ui.ctx(),
+                        view_rect,
+                        Some(&sector),
+                        None,
+                        &universe,
+                        Some(ObjectId(8)),
+                        None,
+                        manager,
+                    );
+                });
+                out.textures_delta.clear();
+                delay = out
+                    .viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .expect("root viewport output")
+                    .repaint_delay;
+            }
+            delay
+        };
+
+        // 1. Focused & unpaused -> schedules exact ~33ms repaint for turntable spin.
+        let focused_delay = run_settled(true, &mut manager);
+        assert!(
+            focused_delay > Duration::ZERO && focused_delay <= Duration::from_millis(ANIM_TICK_MS),
+            "focused spinning preview should schedule (0, {ANIM_TICK_MS}ms] repaint, got {focused_delay:?}, causes={:?}",
+            ctx.repaint_causes()
+        );
+
+        // 2. Unfocused -> no 33ms repaint scheduled (~0% idle GPU when user switches to X4).
+        let unfocused_delay = run_settled(false, &mut manager);
+        assert!(
+            unfocused_delay > Duration::from_secs(1),
+            "unfocused preview must not schedule 33ms idle repaints, got {unfocused_delay:?}"
+        );
+
+        // 3. Focused & spin_paused -> no 33ms repaint scheduled.
+        manager.spin_paused = true;
+        let paused_delay = run_settled(true, &mut manager);
+        assert!(
+            paused_delay > Duration::from_secs(1),
+            "paused preview must not schedule 33ms idle repaints, got {paused_delay:?}"
         );
     }
 }
