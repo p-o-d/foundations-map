@@ -274,18 +274,70 @@ fn split_last_ascii_whitespace_token(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((prefix, token))
 }
 
+/// File extension filter used when building a [`VfsIndex`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VfsFileFilter {
+    /// Index every entry in `.cat`/`.dat` archives and loose directories.
+    All,
+    /// Index only `.xml` files.
+    XmlOnly,
+    /// Index only `.xml` files and non-collision `.xmf` files (excluding `*-collision.xmf`).
+    ModelsAndXml,
+}
+
+impl VfsFileFilter {
+    #[inline]
+    fn matches_raw_path(self, path_bytes: &[u8]) -> bool {
+        match self {
+            VfsFileFilter::All => true,
+            VfsFileFilter::XmlOnly => {
+                path_bytes.len() >= 4
+                    && path_bytes[path_bytes.len() - 4..].eq_ignore_ascii_case(b".xml")
+            }
+            VfsFileFilter::ModelsAndXml => {
+                let len = path_bytes.len();
+                if len >= 4 && path_bytes[len - 4..].eq_ignore_ascii_case(b".xml") {
+                    return true;
+                }
+                if len >= 4 && path_bytes[len - 4..].eq_ignore_ascii_case(b".xmf") {
+                    if len >= 14 && path_bytes[len - 14..].eq_ignore_ascii_case(b"-collision.xmf") {
+                        return false;
+                    }
+                    return true;
+                }
+                false
+            }
+        }
+    }
+
+    #[inline]
+    fn matches_disk_path(self, path: &Path) -> bool {
+        match self {
+            VfsFileFilter::All => true,
+            VfsFileFilter::XmlOnly => path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("xml")),
+            VfsFileFilter::ModelsAndXml => path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| self.matches_raw_path(n.as_bytes())),
+        }
+    }
+}
+
 /// Parse a `.cat` file against its companion `.dat` length.
 ///
 /// Strips UTF-8 BOM, parses raw bytes line-by-line, tracks cumulative byte
 /// offsets, and filters out any entry whose `offset + size > dat_len`.
 pub(crate) fn parse_cat_entries(cat_path: &Path, dat_path: &Path) -> Vec<CatIndexEntry> {
-    parse_cat_entries_filtered(cat_path, dat_path, false)
+    parse_cat_entries_filtered(cat_path, dat_path, VfsFileFilter::All)
 }
 
 fn parse_cat_entries_filtered(
     cat_path: &Path,
     dat_path: &Path,
-    xml_only: bool,
+    filter: VfsFileFilter,
 ) -> Vec<CatIndexEntry> {
     let Ok(dat_meta) = std::fs::metadata(dat_path) else {
         return Vec::new();
@@ -298,16 +350,16 @@ fn parse_cat_entries_filtered(
     let Ok(raw) = std::fs::read(cat_path) else {
         return Vec::new();
     };
-    parse_cat_bytes_filtered(&raw, dat_len, xml_only)
+    parse_cat_bytes_filtered(&raw, dat_len, filter)
 }
 
 /// Pure byte-slice `.cat` parser (separated for unit testing).
 #[cfg(test)]
 pub(crate) fn parse_cat_bytes(raw: &[u8], dat_len: u64) -> Vec<CatIndexEntry> {
-    parse_cat_bytes_filtered(raw, dat_len, false)
+    parse_cat_bytes_filtered(raw, dat_len, VfsFileFilter::All)
 }
 
-fn parse_cat_bytes_filtered(raw: &[u8], dat_len: u64, xml_only: bool) -> Vec<CatIndexEntry> {
+fn parse_cat_bytes_filtered(raw: &[u8], dat_len: u64, filter: VfsFileFilter) -> Vec<CatIndexEntry> {
     let body = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
     let mut entries = Vec::new();
     let mut offset: u64 = 0;
@@ -316,10 +368,7 @@ fn parse_cat_bytes_filtered(raw: &[u8], dat_len: u64, xml_only: bool) -> Vec<Cat
         let Some((path_bytes, size)) = parse_cat_line_raw_bytes(line) else {
             continue;
         };
-        let keep = !xml_only
-            || (path_bytes.len() >= 4
-                && path_bytes[path_bytes.len() - 4..].eq_ignore_ascii_case(b".xml"));
-        if keep
+        if filter.matches_raw_path(path_bytes)
             && let Some(end) = offset.checked_add(size)
             && end <= dat_len
         {
@@ -746,7 +795,7 @@ fn walk_loose_files(
     root_dir: &Path,
     prefix: &str,
     skip_cat_dat_and_root_content: bool,
-    xml_only: bool,
+    filter: VfsFileFilter,
 ) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
@@ -755,7 +804,7 @@ fn walk_loose_files(
         root_dir,
         prefix,
         skip_cat_dat_and_root_content,
-        xml_only,
+        filter,
         &mut visited_dirs,
         &mut out,
     );
@@ -767,7 +816,7 @@ fn walk_loose_files_rec(
     current_dir: &Path,
     prefix: &str,
     skip_cat_dat_and_root_content: bool,
-    xml_only: bool,
+    filter: VfsFileFilter,
     visited_dirs: &mut HashSet<PathBuf>,
     out: &mut Vec<(String, PathBuf)>,
 ) {
@@ -790,19 +839,13 @@ fn walk_loose_files_rec(
                 &path,
                 prefix,
                 skip_cat_dat_and_root_content,
-                xml_only,
+                filter,
                 visited_dirs,
                 out,
             );
         } else if path.is_file() {
-            if xml_only {
-                let is_xml = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("xml"));
-                if !is_xml {
-                    continue;
-                }
+            if !filter.matches_disk_path(&path) {
+                continue;
             }
             let Ok(rel) = path.strip_prefix(base_root) else {
                 continue;
@@ -843,7 +886,7 @@ impl VfsIndex {
         profile_dir: Option<&Path>,
         active_extensions: Option<&[String]>,
     ) -> Self {
-        Self::build_inner(game_dir, profile_dir, active_extensions, false)
+        Self::build_inner(game_dir, profile_dir, active_extensions, VfsFileFilter::All)
     }
 
     /// Build an immutable mod-aware VFS index restricted to `.xml` files.
@@ -856,14 +899,37 @@ impl VfsIndex {
         profile_dir: Option<&Path>,
         active_extensions: Option<&[String]>,
     ) -> Self {
-        Self::build_inner(game_dir, profile_dir, active_extensions, true)
+        Self::build_inner(
+            game_dir,
+            profile_dir,
+            active_extensions,
+            VfsFileFilter::XmlOnly,
+        )
+    }
+
+    /// Build an immutable mod-aware VFS index restricted to `.xml` and non-collision `.xmf` files.
+    ///
+    /// Excludes `*-collision.xmf` and non-model binary assets (textures, audio, etc.)
+    /// and skips building/sorting `all_paths` since model loading performs only
+    /// exact-path lookups.
+    pub fn build_for_models(
+        game_dir: &Path,
+        profile_dir: Option<&Path>,
+        active_extensions: Option<&[String]>,
+    ) -> Self {
+        Self::build_inner(
+            game_dir,
+            profile_dir,
+            active_extensions,
+            VfsFileFilter::ModelsAndXml,
+        )
     }
 
     fn build_inner(
         game_dir: &Path,
         profile_dir: Option<&Path>,
         active_extensions: Option<&[String]>,
-        xml_only: bool,
+        filter: VfsFileFilter,
     ) -> Self {
         let mut dat_paths: Vec<PathBuf> = Vec::new();
         let mut base_files: HashMap<String, BaseEntry> = HashMap::new();
@@ -874,7 +940,7 @@ impl VfsIndex {
         let parsed_base_cats: Vec<(PathBuf, Vec<CatIndexEntry>)> = base_cat_pairs
             .into_par_iter()
             .map(|(cat_path, dat_path)| {
-                let entries = parse_cat_entries_filtered(&cat_path, &dat_path, xml_only);
+                let entries = parse_cat_entries_filtered(&cat_path, &dat_path, filter);
                 (dat_path, entries)
             })
             .collect();
@@ -904,8 +970,7 @@ impl VfsIndex {
         // 2. Optional loose files in base `game_dir` subdirectories.
         for &subdir_name in BASE_LOOSE_SUBDIRS {
             if let Some(subdir) = find_child_dir_ci(game_dir, subdir_name) {
-                for (vfs_path, disk_path) in walk_loose_files(&subdir, subdir_name, false, xml_only)
-                {
+                for (vfs_path, disk_path) in walk_loose_files(&subdir, subdir_name, false, filter) {
                     base_files.insert(
                         vfs_path,
                         BaseEntry {
@@ -1000,18 +1065,18 @@ impl VfsIndex {
                 let subst_cats = enumerate_cat_pairs(&ext.path, "subst_")
                     .into_par_iter()
                     .map(|(cat_path, dat_path)| {
-                        let entries = parse_cat_entries_filtered(&cat_path, &dat_path, xml_only);
+                        let entries = parse_cat_entries_filtered(&cat_path, &dat_path, filter);
                         (dat_path, entries)
                     })
                     .collect();
                 let ext_cats = enumerate_cat_pairs(&ext.path, "ext_")
                     .into_par_iter()
                     .map(|(cat_path, dat_path)| {
-                        let entries = parse_cat_entries_filtered(&cat_path, &dat_path, xml_only);
+                        let entries = parse_cat_entries_filtered(&cat_path, &dat_path, filter);
                         (dat_path, entries)
                     })
                     .collect();
-                let loose = walk_loose_files(&ext.path, "", true, xml_only);
+                let loose = walk_loose_files(&ext.path, "", true, filter);
                 ParsedExtAssets {
                     subst_cats,
                     ext_cats,
@@ -1077,17 +1142,23 @@ impl VfsIndex {
         }
 
         // 7. Build sorted, deduplicated path catalog for O(log N + K) metadata queries.
-        let mut path_set: HashSet<String> = HashSet::with_capacity(base_files.len());
-        for k in base_files.keys() {
-            path_set.insert(k.clone());
-        }
-        for layer in &extension_layers {
-            for k in layer.keys() {
+        //    Skipped for `ModelsAndXml` since model loading only performs exact-path lookups.
+        let all_paths = if filter == VfsFileFilter::ModelsAndXml {
+            Vec::new()
+        } else {
+            let mut path_set: HashSet<String> = HashSet::with_capacity(base_files.len());
+            for k in base_files.keys() {
                 path_set.insert(k.clone());
             }
-        }
-        let mut all_paths: Vec<String> = path_set.into_iter().collect();
-        all_paths.sort();
+            for layer in &extension_layers {
+                for k in layer.keys() {
+                    path_set.insert(k.clone());
+                }
+            }
+            let mut paths: Vec<String> = path_set.into_iter().collect();
+            paths.sort();
+            paths
+        };
 
         VfsIndex {
             game_dir: game_dir.to_path_buf(),
@@ -1156,6 +1227,22 @@ impl VfsIndex {
         let norm = normalize_vfs_path(path);
         let entry = self.base_files.get(&norm)?;
         self.read_source(&entry.source)
+    }
+
+    /// Read only the highest-precedence (winning) VFS layer copy of `path`:
+    /// `ext loose > ext_NN.cat > subst_NN.cat > base loose > base NN.cat`.
+    ///
+    /// Ideal for opaque binary files like `.xmf` meshes: resolves layer specs
+    /// purely in memory and reads only the winning layer without touching
+    /// shadowed `.dat` archives.
+    pub fn read_latest_file(&self, path: &str) -> Option<Vec<u8>> {
+        let specs = self.resolve_layer_specs(path);
+        for (src, _) in specs.into_iter().rev() {
+            if let Some(data) = self.read_source(&src) {
+                return Some(data);
+            }
+        }
+        None
     }
 
     /// Read all ordered layer copies of `path`: base/subst copy first (if present),
@@ -1979,5 +2066,140 @@ mod tests {
         assert_eq!(all[2].0, "maps/xu_ep2_universe/sectors.xml");
         assert_eq!(all[2].1.len(), 1);
         assert_eq!(all[2].1[0].data, b"base-sectors");
+    }
+
+    #[test]
+    fn build_for_models_filters_assets_preserves_offsets_and_skips_all_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = tmp.path();
+
+        write_cat_dat(
+            game,
+            "01.cat",
+            "01.dat",
+            &[
+                ("assets/textures/hull.dds", b"IGNORED-DDS-PAYLOAD"),
+                (
+                    "assets/units/ship_data/part_main-collision.xmf",
+                    b"COLLISION",
+                ),
+                ("assets/units/ship_data/part_main-lod1.xmf", b"BASE-LOD1"),
+                ("assets/sfx/engine.ogg", b"OGG-DATA"),
+                ("index/components.xml", b"<index/>"),
+            ],
+        );
+
+        // Loose base files: both kept and ignored types.
+        let ship_dir = game.join("assets/units/ship_data");
+        std::fs::create_dir_all(&ship_dir).unwrap();
+        std::fs::write(ship_dir.join("part_main-lod0.xmf"), b"LOOSE-BASE-LOD0").unwrap();
+        std::fs::write(ship_dir.join("part_main-COLLISION.XMF"), b"LOOSE-COLL").unwrap();
+        std::fs::write(ship_dir.join("diffuse.dds"), b"LOOSE-DDS").unwrap();
+
+        let vfs = VfsIndex::build_for_models(game, None, None);
+
+        // `all_paths` is intentionally empty for `ModelsAndXml`.
+        assert!(vfs.list_paths_matching("", "").is_empty());
+
+        // Kept entries read with exact byte offsets despite skipped neighbors.
+        assert_eq!(
+            vfs.read_latest_file("assets/units/ship_data/part_main-lod1.xmf")
+                .as_deref(),
+            Some(b"BASE-LOD1".as_slice())
+        );
+        assert_eq!(
+            vfs.read_latest_file("assets/units/ship_data/part_main-lod0.xmf")
+                .as_deref(),
+            Some(b"LOOSE-BASE-LOD0".as_slice())
+        );
+        assert_eq!(
+            vfs.read_latest_file("index/components.xml").as_deref(),
+            Some(b"<index/>".as_slice())
+        );
+
+        // Filtered-out entries are absent.
+        assert!(
+            vfs.read_latest_file("assets/units/ship_data/part_main-collision.xmf")
+                .is_none()
+        );
+        assert!(vfs.read_latest_file("assets/textures/hull.dds").is_none());
+        assert!(vfs.read_latest_file("assets/sfx/engine.ogg").is_none());
+        assert!(
+            vfs.read_latest_file("assets/units/ship_data/diffuse.dds")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn read_latest_file_honors_full_x4_layer_precedence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = tmp.path();
+
+        // 1. Base NN.cat
+        write_cat_dat(
+            game,
+            "01.cat",
+            "01.dat",
+            &[
+                ("assets/ship/a-lod1.xmf", b"base-cat"),
+                ("assets/ship/b-lod1.xmf", b"base-cat"),
+                ("assets/ship/c-lod1.xmf", b"base-cat"),
+                ("assets/ship/d-lod1.xmf", b"base-cat"),
+                ("assets/ship/e-lod1.xmf", b"base-cat"),
+            ],
+        );
+
+        // 2. Base loose overrides base cat
+        let base_ship = game.join("assets/ship");
+        std::fs::create_dir_all(&base_ship).unwrap();
+        std::fs::write(base_ship.join("b-lod1.xmf"), b"base-loose").unwrap();
+        std::fs::write(base_ship.join("c-lod1.xmf"), b"base-loose").unwrap();
+
+        // 3. Extension with subst_01, ext_01, and loose files
+        let ext_a = game.join("extensions/mod_a");
+        write_extension(&ext_a, "content.xml", r#"<content id="mod_a"/>"#);
+        write_cat_dat(
+            &ext_a,
+            "subst_01.cat",
+            "subst_01.dat",
+            &[
+                ("assets/ship/c-lod1.xmf", b"subst-cat"),
+                ("assets/ship/d-lod1.xmf", b"subst-cat"),
+                ("assets/ship/e-lod1.xmf", b"subst-cat"),
+            ],
+        );
+        write_cat_dat(
+            &ext_a,
+            "ext_01.cat",
+            "ext_01.dat",
+            &[
+                ("assets/ship/d-lod1.xmf", b"ext-cat"),
+                ("assets/ship/e-lod1.xmf", b"ext-cat"),
+            ],
+        );
+        std::fs::create_dir_all(ext_a.join("assets/ship")).unwrap();
+        std::fs::write(ext_a.join("assets/ship/e-lod1.xmf"), b"ext-loose").unwrap();
+
+        let vfs = VfsIndex::build_for_models(game, None, None);
+        assert_eq!(
+            vfs.read_latest_file("assets/ship/a-lod1.xmf").as_deref(),
+            Some(b"base-cat".as_slice())
+        );
+        assert_eq!(
+            vfs.read_latest_file("assets/ship/b-lod1.xmf").as_deref(),
+            Some(b"base-loose".as_slice())
+        );
+        assert_eq!(
+            vfs.read_latest_file("assets/ship/c-lod1.xmf").as_deref(),
+            Some(b"subst-cat".as_slice())
+        );
+        assert_eq!(
+            vfs.read_latest_file("assets/ship/d-lod1.xmf").as_deref(),
+            Some(b"ext-cat".as_slice())
+        );
+        assert_eq!(
+            vfs.read_latest_file("assets/ship/e-lod1.xmf").as_deref(),
+            Some(b"ext-loose".as_slice())
+        );
     }
 }
