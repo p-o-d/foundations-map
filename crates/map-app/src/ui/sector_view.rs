@@ -788,7 +788,7 @@ impl SectorView3D {
         }
 
         // ── 8b. Floating Top-Left 3D Selected Object Model Preview Card ───
-        if selected_obj.is_some() || selected_entity.is_some() {
+        if settings.show_3d_model_preview && (selected_obj.is_some() || selected_entity.is_some()) {
             // Register an interactive backdrop shield on the previous preview card
             // rect (above canvas_resp, below the Order::Middle Area) so clicks or
             // drags on the card's frame margin or header never leak to the 3D canvas.

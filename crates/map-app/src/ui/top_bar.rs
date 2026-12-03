@@ -1475,6 +1475,10 @@ impl TopBar {
                                         &mut settings.show_3d_gate_labels,
                                         "Persistent gate destination tags",
                                     );
+                                    ui.checkbox(
+                                        &mut settings.show_3d_model_preview,
+                                        "Selected object 3D model preview",
+                                    );
 
                                     ui.add_space(8.0);
                                     ui.separator();
