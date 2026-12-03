@@ -48,8 +48,8 @@ pub struct SectorView3D {
 }
 
 /// Collect representative 3D positions for framing & sector boundary calculation:
-/// all static objects plus top-level live stations (so sectors with distant
-/// stations frame cleanly).
+/// all static objects plus top-level live stations (falling back to top-level
+/// live ships when a sector has no stations or static objects).
 pub fn sector_frame_positions(sector: &Sector, world: Option<&World>) -> Vec<Vec3> {
     let mut pts: Vec<Vec3> = sector.static_objects.iter().map(|o| o.position).collect();
     if let Some(world) = world {
@@ -63,45 +63,99 @@ pub fn sector_frame_positions(sector: &Sector, world: Option<&World>) -> Vec<Vec
                 pts.push(pos);
             }
         }
+        // Fallback: if a sector has no static landmarks and no stations, frame its live ships.
+        if pts.is_empty() {
+            for &eid in world.entities_in_sector(sector.id) {
+                if world.parent_of(eid).is_some() {
+                    continue;
+                }
+                if let Some(&pos) = world.positions.get(&eid) {
+                    pts.push(pos);
+                }
+            }
+        }
     }
     pts
 }
 
 /// Returns `true` when a gate or superhighway is marked inactive/dormant via
-/// its `details` metadata (e.g. `("Status", "Inactive")`).
+/// its typed `is_inactive` flag or its `details` metadata.
 fn is_gate_inactive(obj: &StaticObject) -> bool {
-    obj.details.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("Status")
-            && (v.eq_ignore_ascii_case("Inactive")
-                || v.eq_ignore_ascii_case("Dormant")
-                || v.eq_ignore_ascii_case("Disabled"))
-    })
+    obj.is_inactive()
 }
 
-/// Resolve the destination sector for a gate or superhighway `StaticObject`,
-/// if it matches a connection from `sector` in `universe`.
-fn resolve_gate_destination(
+/// Resolve the destination sector for a gate or superhighway `StaticObject`.
+///
+/// Precedence:
+/// 1. Exact ID lookup via `Universe.gate_object_keys` → `Universe.gate_connections`.
+/// 2. Explicit `"Destination"` / `"Target"` detail entry (exact non-empty match
+///    across all sectors first, then longest non-empty substring match).
+/// 3. Connected neighbour sector names appearing in `obj.name` (exact match
+///    first, then longest non-empty substring match).
+pub(crate) fn resolve_gate_destination(
     obj: &StaticObject,
     sector: &Sector,
     universe: &Universe,
 ) -> Option<(SectorId, String)> {
-    // Prefer explicit "Destination" detail entry if present.
+    // 1. Authoritative exact-ID lookup via `gate_object_keys` -> `gate_connections`.
+    if let Some(&(sec_id, ref gate_conn)) = universe.gate_object_keys.get(&obj.id) {
+        for link in &universe.gate_connections {
+            let dest_id = if link.from == sec_id && link.from_gate == *gate_conn {
+                Some(link.to)
+            } else if link.to == sec_id && link.to_gate == *gate_conn {
+                Some(link.from)
+            } else {
+                None
+            };
+            if let Some(did) = dest_id
+                && let Some(sec) = universe.sector(did)
+            {
+                return Some((sec.id, sec.name.clone()));
+            }
+        }
+    }
+
+    // 2. Explicit "Destination" / "Target" detail entry: exact-match-all BEFORE
+    //    longest non-empty substring match.
     if let Some((_, dest)) = obj
         .details
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("Destination") || k.eq_ignore_ascii_case("Target"))
     {
-        let dest_lc = dest.to_lowercase();
-        if let Some(sec) = universe
-            .sectors
-            .iter()
-            .find(|s| s.name.to_lowercase() == dest_lc || dest_lc.contains(&s.name.to_lowercase()))
-        {
-            return Some((sec.id, sec.name.clone()));
+        let dest_lc = dest.trim().to_lowercase();
+        if !dest_lc.is_empty() {
+            if let Some(sec) = universe
+                .sectors
+                .iter()
+                .find(|s| !s.name.is_empty() && s.name.to_lowercase() == dest_lc)
+            {
+                return Some((sec.id, sec.name.clone()));
+            }
+            if let Some(sec) = universe
+                .sectors
+                .iter()
+                .filter(|s| !s.name.is_empty() && dest_lc.contains(&s.name.to_lowercase()))
+                .max_by_key(|s| s.name.len())
+            {
+                return Some((sec.id, sec.name.clone()));
+            }
         }
     }
-    // Otherwise match against connected neighbour sector names appearing in `obj.name`.
-    let obj_lc = obj.name.to_lowercase();
+
+    // 3. Connected neighbour names appearing in `obj.name`: exact match first,
+    //    then longest non-empty substring match.
+    let obj_lc = obj.name.trim().to_lowercase();
+    if obj_lc.is_empty() {
+        return None;
+    }
+    let stripped_lc = obj_lc
+        .rsplit_once('→')
+        .or_else(|| obj_lc.rsplit_once('⇒'))
+        .or_else(|| obj_lc.rsplit_once('⇐'))
+        .map(|(_, rhs)| rhs.trim())
+        .unwrap_or(obj_lc.as_str());
+
+    let mut neighbours: Vec<&Sector> = Vec::new();
     for conn in universe.connections_for(sector.id) {
         let other = if conn.from == sector.id {
             conn.to
@@ -110,12 +164,21 @@ fn resolve_gate_destination(
         };
         if let Some(sec) = universe.sector(other)
             && !sec.name.is_empty()
-            && obj_lc.contains(&sec.name.to_lowercase())
         {
-            return Some((sec.id, sec.name.clone()));
+            neighbours.push(sec);
         }
     }
-    None
+    if let Some(sec) = neighbours
+        .iter()
+        .find(|s| s.name.to_lowercase() == stripped_lc || s.name.to_lowercase() == obj_lc)
+    {
+        return Some((sec.id, sec.name.clone()));
+    }
+    neighbours
+        .into_iter()
+        .filter(|s| obj_lc.contains(&s.name.to_lowercase()))
+        .max_by_key(|s| s.name.len())
+        .map(|sec| (sec.id, sec.name.clone()))
 }
 
 fn project_point(vp: Mat4, view_rect: Rect, world: Vec3, margin: f32) -> Option<Pos2> {
@@ -376,6 +439,7 @@ impl SectorView3D {
             .map(|s| sector_frame_positions(s, world))
             .unwrap_or_default();
         let (sector_center, sector_radius) = content_bounds(&frame_pts);
+        camera.set_sector_radius(sector_radius);
 
         // Sector owning faction tint for nebula & boundary hex
         let faction_tint = sector
@@ -456,7 +520,7 @@ impl SectorView3D {
             (Vec::new(), Vec::new())
         };
         let halos = sector
-            .map(|sec| build_halos(sec, sector_radius))
+            .map(|sec| build_halos(sec, universe, sector_radius, camera.distance, view_rect.height()))
             .unwrap_or_default();
         let (jumpgate_instances, superhighway_instances, chevron_instances, portals) = if settings
             .show_3d_gates
@@ -507,6 +571,7 @@ impl SectorView3D {
                     chevron_instances,
                     portals,
                     viewport_px,
+                    view_height_px: view_rect.height(),
                 },
             },
         );
@@ -856,16 +921,28 @@ fn draw_range_ring_labels(
 /// Build GPU instanced 3D ecliptic landmark halos:
 /// - Soft translucent volumetric mineral/gas aura discs around `ResourceZone`s
 /// - Pulsing violet energy rings around `Anomaly` objects
-fn build_halos(sector: &Sector, sector_radius: f32) -> Vec<HaloInstance> {
+///
+/// Scales cleanly with both `sector_radius` and `world_per_px` (no tight
+/// 56/26 km ceiling) so halos remain visible at 2,000+ km overview distances.
+fn build_halos(
+    sector: &Sector,
+    universe: &Universe,
+    sector_radius: f32,
+    cam_distance: f32,
+    view_height_px: f32,
+) -> Vec<HaloInstance> {
     let mut halos = Vec::new();
-    let res_radius = (sector_radius * 0.145).clamp(14.0, 56.0);
-    let anom_radius = (sector_radius * 0.075).clamp(7.0, 26.0);
+    let fov_factor = 2.0 * 30.0_f32.to_radians().tan();
+    let world_per_px = cam_distance.max(10.0) * fov_factor / view_height_px.max(300.0);
+    let res_radius = (sector_radius * 0.145).max(26.0 * world_per_px).max(14.0);
+    let anom_radius = (sector_radius * 0.075).max(14.0 * world_per_px).max(7.0);
+    let sector_resources = universe.sector_resources.get(&sector.id).map(Vec::as_slice);
 
     for (idx, obj) in sector.static_objects.iter().enumerate() {
         let phase = (idx as f32 * 0.37) % 1.0;
         match obj.kind {
             StaticObjectKind::ResourceZone => {
-                let col = classify_resource_halo_color(obj);
+                let col = classify_resource_halo_color(obj, sector_resources);
                 halos.push(HaloInstance {
                     pos: [obj.position.x, 0.0, obj.position.z],
                     radius: res_radius,
@@ -903,29 +980,59 @@ fn build_halos(sector: &Sector, sector_radius: f32) -> Vec<HaloInstance> {
     halos
 }
 
-/// Choose a subtle, atmospheric mineral/gas tint for a `ResourceZone` aura.
-fn classify_resource_halo_color(obj: &StaticObject) -> [f32; 3] {
-    let mut haystack = obj.name.to_lowercase();
-    for (k, v) in &obj.details {
-        haystack.push(' ');
-        haystack.push_str(&k.to_lowercase());
-        haystack.push(' ');
-        haystack.push_str(&v.to_lowercase());
-    }
-    if haystack.contains("helium")
-        || haystack.contains("hydrogen")
-        || haystack.contains("methane")
-        || haystack.contains("gas")
-        || haystack.contains("nebula")
+/// Map a canonical lowercase ware ID / macro token to a subtle resource aura RGB tint.
+fn tint_for_ware_id(ware_id_lc: &str) -> Option<[f32; 3]> {
+    if ware_id_lc.contains("helium")
+        || ware_id_lc.contains("hydrogen")
+        || ware_id_lc.contains("methane")
+        || ware_id_lc.contains("gas")
+        || ware_id_lc.contains("nebula")
     {
-        [0.20, 0.82, 0.72] // soft emerald-teal gas cloud
-    } else if haystack.contains("ice") || haystack.contains("water") {
-        [0.36, 0.80, 0.98] // glacial cyan ice field
-    } else if haystack.contains("nividium") {
-        [0.80, 0.64, 0.98] // luminous crystalline violet
+        Some([0.20, 0.82, 0.72]) // soft emerald-teal gas cloud
+    } else if ware_id_lc.contains("ice") || ware_id_lc.contains("water") {
+        Some([0.36, 0.80, 0.98]) // glacial cyan ice field
+    } else if ware_id_lc.contains("nividium") {
+        Some([0.80, 0.64, 0.98]) // luminous crystalline violet
+    } else if ware_id_lc.contains("ore")
+        || ware_id_lc.contains("silicon")
+        || ware_id_lc.contains("scrap")
+        || ware_id_lc.contains("asteroid")
+    {
+        Some([0.92, 0.68, 0.28]) // warm amber-copper ore/silicon belt
     } else {
-        [0.92, 0.68, 0.28] // warm amber-copper ore/silicon belt
+        None
     }
+}
+
+/// Choose a subtle, atmospheric mineral/gas tint for a `ResourceZone` aura
+/// using canonical ware IDs (`"Ware"` / `"Resource"` / `"Macro"` details and
+/// `Universe.sector_resources`) rather than locale-dependent English display text.
+pub(crate) fn classify_resource_halo_color(
+    obj: &StaticObject,
+    sector_resources: Option<&[map_domain::resources::SectorResource]>,
+) -> [f32; 3] {
+    // 1. Canonical ware / resource / macro detail IDs on the object itself.
+    for (k, v) in &obj.details {
+        if (k.eq_ignore_ascii_case("ware")
+            || k.eq_ignore_ascii_case("resource")
+            || k.eq_ignore_ascii_case("macro"))
+            && let Some(col) = tint_for_ware_id(&v.to_ascii_lowercase())
+        {
+            return col;
+        }
+    }
+    // 2. Dominant canonical ware ID from `Universe.sector_resources` (locale-independent).
+    if let Some(resources) = sector_resources
+        && let Some(dom) = resources.iter().max_by_key(|r| (r.tier, r.amount))
+        && let Some(col) = tint_for_ware_id(&dom.ware.to_ascii_lowercase())
+    {
+        return col;
+    }
+    // 3. Final fallback for synthetic fixtures with no details/resources.
+    if let Some(col) = tint_for_ware_id(&obj.name.to_ascii_lowercase()) {
+        return col;
+    }
+    [0.92, 0.68, 0.28]
 }
 
 fn draw_hud_cam_buttons(
@@ -1060,8 +1167,11 @@ fn build_stems_and_feet(
 
     let fov_factor = 2.0 * 30.0_f32.to_radians().tan();
     let safe_vh = view_height_px.max(300.0);
-    let foot_r_major = (cam_distance * 0.0095).clamp(0.55, 8.0);
-    let foot_r_minor = (cam_distance * 0.0062).clamp(0.35, 5.2);
+    // Scale-adaptive foot anchor radii via `world_per_px` so markers remain
+    // clearly legible across 2,000+ km modded sectors (no tight 8.0/5.2 km cap).
+    let base_world_per_px = cam_distance.max(4.0) * fov_factor / safe_vh;
+    let foot_r_major = (6.5 * base_world_per_px).max(0.55);
+    let foot_r_minor = (4.3 * base_world_per_px).max(0.35);
 
     #[allow(clippy::too_many_arguments)]
     let mut push_stem_and_foot = |pos: Vec3,
@@ -2082,18 +2192,25 @@ fn draw_hover_card(
     let pad_x = 10.0;
     let pad_y = 7.0;
     let line_h = 15.5;
-    let max_w = lines
-        .iter()
-        .map(|(t, _, bold)| {
-            let font = FontId::proportional(if *bold { 12.0 } else { 11.0 });
-            painter
-                .layout_no_wrap(t.clone(), font, Color32::WHITE)
+    let max_text_w = (view_rect.width() * 0.42).clamp(180.0, 340.0);
+    let fitted_lines: Vec<(String, Color32, bool, f32)> = lines
+        .into_iter()
+        .map(|(t, col, bold)| {
+            let font = FontId::proportional(if bold { 12.0 } else { 11.0 });
+            let truncated = theme::truncate_text_to_width(painter, &t, font.clone(), max_text_w);
+            let w = painter
+                .layout_no_wrap(truncated.clone(), font, Color32::WHITE)
                 .rect
-                .width()
+                .width();
+            (truncated, col, bold, w)
         })
+        .collect();
+    let max_w = fitted_lines
+        .iter()
+        .map(|(_, _, _, w)| *w)
         .fold(0.0_f32, f32::max);
     let card_w = max_w + pad_x * 2.0;
-    let card_h = pad_y * 2.0 + line_h * lines.len() as f32;
+    let card_h = pad_y * 2.0 + line_h * fitted_lines.len() as f32;
 
     // Prefer top-right of anchor, clamped neatly inside view_rect and above the bottom HUD.
     let mut x = anchor.x + 14.0;
@@ -2129,7 +2246,7 @@ fn draw_hover_card(
         egui::StrokeKind::Inside,
     );
 
-    for (i, (text, color, bold)) in lines.iter().enumerate() {
+    for (i, (text, color, bold, _)) in fitted_lines.iter().enumerate() {
         let font = FontId::proportional(if *bold { 12.0 } else { 11.0 });
         let p = card_rect.min + Vec2::new(pad_x, pad_y + i as f32 * line_h);
         painter.text(p, egui::Align2::LEFT_TOP, text, font, *color);
@@ -2620,7 +2737,10 @@ fn draw_gate_overlays_2d(
             };
             if !label.is_empty() && view_rect.contains(s_center) {
                 let font = FontId::proportional(10.0);
-                let galley = painter.layout_no_wrap(label, font, tag_col);
+                let max_pill_text_w = (view_rect.width() * 0.28).clamp(110.0, 190.0);
+                let fitted_label =
+                    theme::truncate_text_to_width(painter, &label, font.clone(), max_pill_text_w);
+                let galley = painter.layout_no_wrap(fitted_label, font, tag_col);
                 let sz = galley.rect.size() + Vec2::new(10.0, 4.0);
                 let priority = if is_selected {
                     2
@@ -2856,7 +2976,8 @@ mod tests {
                 },
             ],
         };
-        let halos = build_halos(&sector, 150.0);
+        let universe = Universe::default();
+        let halos = build_halos(&sector, &universe, 150.0, 240.0, 800.0);
         // 1 resource field on ecliptic + 1 anomaly ring at pos.y + 1 ecliptic shadow echo
         assert_eq!(halos.len(), 3);
         assert_eq!(halos[0].kind, 0.0);
@@ -3028,5 +3149,210 @@ mod tests {
             (22.0..=26.0).contains(&px),
             "overview gate radius should target ~22-26px on 400km X4 sector, got {px:.2}px"
         );
+    }
+
+    #[test]
+    fn resolve_gate_destination_prefers_exact_gate_id_and_guards_blank_sector_names() {
+        use map_domain::universe::{Connection, GateConnectionLink, GateType};
+
+        let mut u = Universe::default();
+        u.sectors.push(Sector {
+            id: SectorId(1),
+            name: "Origin".into(),
+            faction: None,
+            map_position: glam::Vec2::ZERO,
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+            static_objects: vec![],
+        });
+        // Blank-named modded sector must never match any substring query!
+        u.sectors.push(Sector {
+            id: SectorId(2),
+            name: String::new(),
+            faction: None,
+            map_position: glam::Vec2::ZERO,
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+            static_objects: vec![],
+        });
+        u.sectors.push(Sector {
+            id: SectorId(3),
+            name: "Sol".into(),
+            faction: None,
+            map_position: glam::Vec2::ZERO,
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+            static_objects: vec![],
+        });
+        u.sectors.push(Sector {
+            id: SectorId(4),
+            name: "Solitude Prime".into(),
+            faction: None,
+            map_position: glam::Vec2::ZERO,
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+            static_objects: vec![],
+        });
+        u.sectors.push(Sector {
+            id: SectorId(5),
+            name: "Exact Target".into(),
+            faction: None,
+            map_position: glam::Vec2::ZERO,
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+            static_objects: vec![],
+        });
+        u.connections.push(Connection {
+            from: SectorId(1),
+            to: SectorId(2),
+            gate_type: GateType::Standard,
+            active: true,
+        });
+        u.connections.push(Connection {
+            from: SectorId(1),
+            to: SectorId(3),
+            gate_type: GateType::Standard,
+            active: true,
+        });
+        u.connections.push(Connection {
+            from: SectorId(1),
+            to: SectorId(4),
+            gate_type: GateType::Standard,
+            active: true,
+        });
+
+        // 1. Exact ID lookup via `gate_object_keys` -> `gate_connections` wins even if
+        //    the gate's display name mentions another sector.
+        u.gate_object_keys
+            .insert(ObjectId(50), (SectorId(1), "zone001_gate_east".into()));
+        u.gate_connections.push(GateConnectionLink {
+            from: SectorId(1),
+            from_gate: "zone001_gate_east".into(),
+            to: SectorId(5),
+            to_gate: "zone002_gate_west".into(),
+            connection_index: 0,
+        });
+        let exact_id_gate = StaticObject {
+            id: ObjectId(50),
+            kind: StaticObjectKind::Gate,
+            position: Vec3::ZERO,
+            faction: None,
+            name: "Gate to Sol".into(),
+            rotation: None,
+            is_inactive: false,
+            details: vec![("Destination".into(), "Sol".into())],
+        };
+        let origin = u.sectors[0].clone();
+        assert_eq!(
+            resolve_gate_destination(&exact_id_gate, &origin, &u),
+            Some((SectorId(5), "Exact Target".into()))
+        );
+
+        // 2. Fallback without gate_object_keys: ignores blank-named sector and prefers
+        //    longest non-empty substring ("Solitude Prime" over "Sol").
+        let name_gate = StaticObject {
+            id: ObjectId(51),
+            kind: StaticObjectKind::Gate,
+            position: Vec3::ZERO,
+            faction: None,
+            name: "Jumpgate to Solitude Prime".into(),
+            rotation: None,
+            is_inactive: false,
+            details: vec![],
+        };
+        assert_eq!(
+            resolve_gate_destination(&name_gate, &origin, &u),
+            Some((SectorId(4), "Solitude Prime".into()))
+        );
+
+        // 3. Unmatched gate returns None rather than accidentally matching blank sector.
+        let unknown_gate = StaticObject {
+            id: ObjectId(52),
+            kind: StaticObjectKind::Gate,
+            position: Vec3::ZERO,
+            faction: None,
+            name: "Mysterious Portal".into(),
+            rotation: None,
+            is_inactive: false,
+            details: vec![("Destination".into(), "Unknown Region".into())],
+        };
+        assert_eq!(resolve_gate_destination(&unknown_gate, &origin, &u), None);
+    }
+
+    #[test]
+    fn sector_frame_positions_falls_back_to_ships_and_resource_halo_uses_ware_id() {
+        use map_domain::resources::{ResourceTier, SectorResource};
+
+        let empty_sector = Sector {
+            id: SectorId(9),
+            name: "Empty Space".into(),
+            faction: None,
+            map_position: glam::Vec2::ZERO,
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+            static_objects: vec![],
+        };
+        let mut world = World::new();
+        world.insert_entity(
+            1,
+            "ship_scout".into(),
+            LiveObjectKind::ShipSmall,
+            None,
+            Vec3::new(300.0, 12.0, -140.0),
+            SectorId(9),
+            None,
+            None,
+        );
+        // Docked ship should not be included in fallback framing.
+        world.insert_entity(
+            2,
+            "ship_docked".into(),
+            LiveObjectKind::ShipSmall,
+            None,
+            Vec3::new(9000.0, 0.0, 0.0),
+            SectorId(9),
+            Some(1),
+            None,
+        );
+        let pts = sector_frame_positions(&empty_sector, Some(&world));
+        assert_eq!(pts, vec![Vec3::new(300.0, 12.0, -140.0)]);
+
+        // Non-English localized display name still tints accurately via canonical ware ID.
+        let german_ice = StaticObject {
+            id: ObjectId(1),
+            kind: StaticObjectKind::ResourceZone,
+            position: Vec3::ZERO,
+            faction: None,
+            name: "Eisfeld".into(),
+            rotation: None,
+            is_inactive: false,
+            details: vec![("Ware".into(), "ice".into())],
+        };
+        let ice_col = classify_resource_halo_color(&german_ice, None);
+        assert!(ice_col[2] > 0.9 && ice_col[0] < 0.5, "expected glacial cyan for ice ware ID, got {ice_col:?}");
+
+        let localized_res = StaticObject {
+            id: ObjectId(2),
+            kind: StaticObjectKind::ResourceZone,
+            position: Vec3::ZERO,
+            faction: None,
+            name: "Неизвестный ресурс".into(),
+            rotation: None,
+            is_inactive: false,
+            details: vec![],
+        };
+        let sec_res = [SectorResource {
+            ware: "helium".into(),
+            tier: ResourceTier::High,
+            amount: 500_000,
+        }];
+        let gas_col = classify_resource_halo_color(&localized_res, Some(&sec_res));
+        assert!(gas_col[1] > gas_col[0], "expected emerald-teal for dominant helium ware ID, got {gas_col:?}");
     }
 }

@@ -9,7 +9,7 @@ use map_domain::view::ViewMode;
 use map_domain::world::{EntityId, LiveObjectKind, TradeDirection, TradeOffer, World};
 
 use crate::renderer::atlas::{
-    classify_live_entity, classify_static, live_kind_label, static_kind_label,
+    IconId, classify_live_entity, classify_static, live_kind_label, static_kind_label,
 };
 use crate::renderer::icons;
 use crate::theme;
@@ -27,12 +27,33 @@ pub struct SectorPanelResponse {
     pub jump_to_sector: Option<SectorId>,
 }
 
+struct CachedEntityRow {
+    eid: EntityId,
+    label: String,
+    faction_short: String,
+    faction_color: Color32,
+    icon: IconId,
+}
+
+struct SectorEntityCache {
+    key: (SectorId, String, bool, u64),
+    stations: Vec<CachedEntityRow>,
+    capitals: Vec<CachedEntityRow>,
+    mediums: Vec<CachedEntityRow>,
+    smalls: Vec<CachedEntityRow>,
+    wrecks: Vec<CachedEntityRow>,
+}
+
 #[derive(Default)]
 pub struct SectorPanel {
     /// Quick-filter text for the 3D sector object browser.
     list_filter: String,
     /// When true, show only player-owned entities in the 3D browser.
     player_only: bool,
+    /// Tracks the last displayed sector so `list_filter` resets cleanly on sector change.
+    last_sector_id: Option<SectorId>,
+    /// Cached sorted entity lists keyed by `(sector_id, filter_lc, player_only, snapshot_gen)`.
+    entity_cache: Option<SectorEntityCache>,
 }
 
 impl SectorPanel {
@@ -43,8 +64,17 @@ impl SectorPanel {
         universe: &Universe,
         view_mode: &ViewMode,
         world: Option<&World>,
+        snapshot_gen: u64,
     ) -> SectorPanelResponse {
         let mut resp = SectorPanelResponse::default();
+
+        // Reset quick-filter whenever the inspected sector changes.
+        let current_sid = sector.map(|s| s.id);
+        if current_sid != self.last_sector_id {
+            self.list_filter.clear();
+            self.last_sector_id = current_sid;
+            self.entity_cache = None;
+        }
 
         let Some(sector) = sector else {
             ui.add_space(16.0);
@@ -168,6 +198,7 @@ impl SectorPanel {
                         sector,
                         universe,
                         world,
+                        snapshot_gen,
                         *selected_obj,
                         *selected_entity,
                         &mut resp,
@@ -213,6 +244,7 @@ impl SectorPanel {
         sector: &Sector,
         universe: &Universe,
         world: Option<&World>,
+        snapshot_gen: u64,
         selected_obj: Option<ObjectId>,
         selected_entity: Option<EntityId>,
         resp: &mut SectorPanelResponse,
@@ -361,111 +393,156 @@ impl SectorPanel {
             }
         }
 
-        // ── D. Live Entities (Sorted, Grouped, Vector Mini-Icons) ─────────
+        // ── D. Live Entities (Cached, Sorted, Virtualized via `show_rows`) ─
         if let Some(world) = world {
-            let mut stations: Vec<(EntityId, String)> = Vec::new();
-            let mut capitals: Vec<(EntityId, String)> = Vec::new();
-            let mut mediums: Vec<(EntityId, String)> = Vec::new();
-            let mut smalls: Vec<(EntityId, String)> = Vec::new();
-            let mut wrecks: Vec<(EntityId, String)> = Vec::new();
+            let cache_key = (sector.id, q.clone(), self.player_only, snapshot_gen);
+            let needs_rebuild = self
+                .entity_cache
+                .as_ref()
+                .is_none_or(|c| c.key != cache_key);
+            if needs_rebuild {
+                let mut stations = Vec::new();
+                let mut capitals = Vec::new();
+                let mut mediums = Vec::new();
+                let mut smalls = Vec::new();
+                let mut wrecks = Vec::new();
 
-            for &eid in world.entities_in_sector(sector.id) {
-                if world.parent_of(eid).is_some() {
-                    continue;
-                }
-                if self.player_only
-                    && (player_fid.is_none() || world.factions.get(&eid).copied() != player_fid)
-                {
-                    continue;
-                }
-                let label = crate::colors::resolve_entity_label(world, universe, eid);
-                if !q.is_empty() && !label.to_lowercase().contains(&q) {
-                    continue;
-                }
-                if world.wreck_entities.contains(&eid) {
-                    wrecks.push((eid, label));
-                    continue;
-                }
-                match world.kinds.get(&eid) {
-                    Some(LiveObjectKind::Station) => stations.push((eid, label)),
-                    Some(LiveObjectKind::ShipExtraLarge) | Some(LiveObjectKind::ShipLarge) => {
-                        capitals.push((eid, label))
+                for &eid in world.entities_in_sector(sector.id) {
+                    if world.parent_of(eid).is_some() {
+                        continue;
                     }
-                    Some(LiveObjectKind::ShipMedium) => mediums.push((eid, label)),
-                    Some(LiveObjectKind::ShipSmall) | Some(LiveObjectKind::ShipExtraSmall) => {
-                        smalls.push((eid, label))
+                    if self.player_only
+                        && (player_fid.is_none() || world.factions.get(&eid).copied() != player_fid)
+                    {
+                        continue;
                     }
-                    None => {}
-                }
-            }
-
-            let groups = [
-                ("STATIONS", &mut stations, true, false),
-                ("CAPITALS", &mut capitals, false, false),
-                ("MEDIUM SHIPS", &mut mediums, false, false),
-                ("SMALL SHIPS", &mut smalls, false, false),
-                ("WRECKS", &mut wrecks, false, true),
-            ];
-
-            for (title, items, default_open, is_wreck_group) in groups {
-                if items.is_empty() {
-                    continue;
-                }
-                items.sort_by(|a, b| a.1.cmp(&b.1));
-                egui::CollapsingHeader::new(
-                    egui::RichText::new(format!("{title} ({})", items.len()))
-                        .size(11.0)
-                        .strong()
-                        .color(if is_wreck_group {
-                            theme::WRECK_SLATE
-                        } else {
-                            theme::TEXT_SECONDARY
-                        }),
-                )
-                .id_salt(format!("group-{title}"))
-                .default_open(default_open || !q.is_empty())
-                .show(ui, |ui| {
-                    for (eid, label) in items.iter() {
-                        let is_sel = selected_entity == Some(*eid);
-                        let f_meta = world
-                            .factions
-                            .get(eid)
-                            .and_then(|fid| universe.faction_table.get(fid));
-                        let f_col = world
-                            .factions
-                            .get(eid)
-                            .copied()
-                            .map(|fid| crate::colors::faction_color(universe, fid))
-                            .unwrap_or(theme::TEXT_MUTED);
-                        let f_short = f_meta
-                            .map(|m| m.short_name.as_str())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("");
-                        let kind = world
-                            .kinds
-                            .get(eid)
-                            .cloned()
-                            .unwrap_or(LiveObjectKind::ShipSmall);
-                        let macro_name = world.names.get(eid).map(String::as_str).unwrap_or("");
-                        let owner_str = world
-                            .factions
-                            .get(eid)
-                            .and_then(|f| fid_to_str.get(f).copied());
-                        let icon = classify_live_entity(world, *eid, kind, macro_name, owner_str);
-
-                        if selectable_object_row(
-                            ui,
-                            label,
-                            f_short,
-                            f_col,
-                            is_sel,
-                            Some(icon),
-                            is_wreck_group,
-                        ) {
-                            resp.entity_clicked = Some(*eid);
+                    let label = crate::colors::resolve_entity_label(world, universe, eid);
+                    if !q.is_empty() && !label.to_lowercase().contains(&q) {
+                        continue;
+                    }
+                    let f_meta = world
+                        .factions
+                        .get(&eid)
+                        .and_then(|fid| universe.faction_table.get(fid));
+                    let f_col = world
+                        .factions
+                        .get(&eid)
+                        .copied()
+                        .map(|fid| crate::colors::faction_color(universe, fid))
+                        .unwrap_or(theme::TEXT_MUTED);
+                    let f_short = f_meta
+                        .map(|m| m.short_name.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("")
+                        .to_string();
+                    let kind = world
+                        .kinds
+                        .get(&eid)
+                        .cloned()
+                        .unwrap_or(LiveObjectKind::ShipSmall);
+                    let macro_name = world.names.get(&eid).map(String::as_str).unwrap_or("");
+                    let owner_str = world
+                        .factions
+                        .get(&eid)
+                        .and_then(|f| fid_to_str.get(f).copied());
+                    let icon =
+                        classify_live_entity(world, eid, kind.clone(), macro_name, owner_str);
+                    let row = CachedEntityRow {
+                        eid,
+                        label,
+                        faction_short: f_short,
+                        faction_color: f_col,
+                        icon,
+                    };
+                    if world.wreck_entities.contains(&eid) {
+                        wrecks.push(row);
+                        continue;
+                    }
+                    match kind {
+                        LiveObjectKind::Station => stations.push(row),
+                        LiveObjectKind::ShipExtraLarge | LiveObjectKind::ShipLarge => {
+                            capitals.push(row)
+                        }
+                        LiveObjectKind::ShipMedium => mediums.push(row),
+                        LiveObjectKind::ShipSmall | LiveObjectKind::ShipExtraSmall => {
+                            smalls.push(row)
                         }
                     }
+                }
+
+                for list in [
+                    &mut stations,
+                    &mut capitals,
+                    &mut mediums,
+                    &mut smalls,
+                    &mut wrecks,
+                ] {
+                    list.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.eid.cmp(&b.eid)));
+                }
+
+                self.entity_cache = Some(SectorEntityCache {
+                    key: cache_key,
+                    stations,
+                    capitals,
+                    mediums,
+                    smalls,
+                    wrecks,
                 });
+            }
+
+            if let Some(cache) = self.entity_cache.as_ref() {
+                let groups: [(&str, &[CachedEntityRow], bool, bool); 5] = [
+                    ("STATIONS", &cache.stations, true, false),
+                    ("CAPITALS", &cache.capitals, false, false),
+                    ("MEDIUM SHIPS", &cache.mediums, false, false),
+                    ("SMALL SHIPS", &cache.smalls, false, false),
+                    ("WRECKS", &cache.wrecks, false, true),
+                ];
+
+                const VIRTUAL_ROW_H: f32 = 25.0;
+                const VIRTUAL_MAX_H: f32 = 280.0;
+
+                for (title, items, default_open, is_wreck_group) in groups {
+                    if items.is_empty() {
+                        continue;
+                    }
+                    egui::CollapsingHeader::new(
+                        egui::RichText::new(format!("{title} ({})", items.len()))
+                            .size(11.0)
+                            .strong()
+                            .color(if is_wreck_group {
+                                theme::WRECK_SLATE
+                            } else {
+                                theme::TEXT_SECONDARY
+                            }),
+                    )
+                    .id_salt(format!("group-{title}"))
+                    .default_open(default_open || !q.is_empty())
+                    .show(ui, |ui| {
+                        let list_h = ((items.len() as f32) * (VIRTUAL_ROW_H + 3.0))
+                            .min(VIRTUAL_MAX_H);
+                        egui::ScrollArea::vertical()
+                            .id_salt(("vlist", sector.id, title))
+                            .max_height(list_h)
+                            .auto_shrink([false, true])
+                            .show_rows(ui, VIRTUAL_ROW_H, items.len(), |ui, row_range| {
+                                for item in &items[row_range] {
+                                    let is_sel = selected_entity == Some(item.eid);
+                                    if selectable_object_row(
+                                        ui,
+                                        &item.label,
+                                        &item.faction_short,
+                                        item.faction_color,
+                                        is_sel,
+                                        Some(item.icon),
+                                        is_wreck_group,
+                                    ) {
+                                        resp.entity_clicked = Some(item.eid);
+                                    }
+                                }
+                            });
+                    });
+                }
             }
         }
     }
@@ -586,17 +663,7 @@ fn show_2d_sector_dashboard(
                 theme::section_label(ui, "NATURAL RESOURCES");
                 ui.add_space(4.0);
                 for res in &combined {
-                    let ware = universe
-                        .ware_names
-                        .get(&res.ware)
-                        .cloned()
-                        .unwrap_or_else(|| {
-                            let mut c = res.ware.chars();
-                            match c.next() {
-                                Some(f) => f.to_uppercase().chain(c).collect(),
-                                None => String::new(),
-                            }
-                        });
+                    let ware = crate::colors::resolve_ware_name(universe, &res.ware);
                     let tier_col = match res.tier {
                         ResourceTier::VeryHigh | ResourceTier::High => theme::SUCCESS_GREEN,
                         ResourceTier::Medium => theme::ACCENT,
@@ -628,22 +695,12 @@ fn show_2d_sector_dashboard(
     // ── C. Clickable Jump Connections Card ────────────────────────────────
     theme::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        let mut neighbours = universe.neighbour_ids(sector.id);
-        neighbours.sort_by_key(|id| id.0);
-        neighbours.dedup();
-        let conns = universe.connections_for(sector.id);
-        // Sort active connections ahead of dormant/inactive ones.
-        neighbours.sort_by_key(|nb_id| {
-            let is_active = conns
-                .iter()
-                .any(|c| (c.from == *nb_id || c.to == *nb_id) && c.active);
-            (!is_active, nb_id.0)
-        });
+        let rows = classify_neighbour_connections(sector.id, universe);
 
-        theme::section_label(ui, &format!("CONNECTIONS ({})", neighbours.len()));
+        theme::section_label(ui, &format!("CONNECTIONS ({})", rows.len()));
         ui.add_space(4.0);
 
-        if neighbours.is_empty() {
+        if rows.is_empty() {
             ui.label(
                 egui::RichText::new("No jumpgates or superhighways.")
                     .size(12.0)
@@ -651,44 +708,50 @@ fn show_2d_sector_dashboard(
             );
         }
 
-        for nb_id in &neighbours {
-            if let Some(nb) = universe.sector(*nb_id) {
-                let is_sh = conns.iter().any(|c| {
-                    (c.from == *nb_id || c.to == *nb_id)
-                        && matches!(c.gate_type, GateType::Superhighway)
-                });
-                let is_active = conns
-                    .iter()
-                    .any(|c| (c.from == *nb_id || c.to == *nb_id) && c.active);
+        for conn_row in &rows {
+            if let Some(nb) = universe.sector(conn_row.neighbour_id) {
                 let f_col = nb
                     .faction
                     .map(|fid| crate::colors::faction_color(universe, fid))
                     .unwrap_or(theme::TEXT_MUTED);
-                let (arrow, arrow_col, tag, tag_col, name_col) = if !is_active {
-                    (
-                        "⊘",
-                        theme::WRECK_SLATE,
-                        "INACTIVE",
-                        theme::WRECK_SLATE,
-                        theme::TEXT_MUTED,
-                    )
-                } else if is_sh {
-                    (
-                        "⇒",
-                        theme::GATE_GREEN,
-                        "HWY",
-                        theme::GATE_GREEN,
-                        theme::TEXT_PRIMARY,
-                    )
-                } else {
-                    (
+                let (arrow, arrow_col, tag, tag_col, name_col) = match conn_row.kind {
+                    NeighbourConnKind::JumpgateActive => (
                         "→",
                         theme::GATE_BLUE,
                         "GATE",
                         theme::TEXT_FAINT,
                         theme::TEXT_PRIMARY,
-                    )
+                    ),
+                    NeighbourConnKind::JumpgateInactive => (
+                        "⊘",
+                        theme::WRECK_SLATE,
+                        "INACTIVE",
+                        theme::WRECK_SLATE,
+                        theme::TEXT_MUTED,
+                    ),
+                    NeighbourConnKind::SuperhighwayBidirectional => (
+                        "⇔",
+                        theme::GATE_GREEN,
+                        "HWY",
+                        theme::GATE_GREEN,
+                        theme::TEXT_PRIMARY,
+                    ),
+                    NeighbourConnKind::SuperhighwayOutbound => (
+                        "⇒",
+                        theme::GATE_GREEN,
+                        "HWY OUT",
+                        theme::GATE_GREEN,
+                        theme::TEXT_PRIMARY,
+                    ),
+                    NeighbourConnKind::SuperhighwayInbound => (
+                        "⇐",
+                        theme::GATE_GREEN,
+                        "HWY IN",
+                        theme::GATE_GREEN,
+                        theme::TEXT_PRIMARY,
+                    ),
                 };
+                let is_active = conn_row.kind != NeighbourConnKind::JumpgateInactive;
 
                 // Reserve a background shape slot BEFORE painting row text so the
                 // hover fill renders cleanly behind the label and direction arrow.
@@ -747,11 +810,107 @@ fn show_2d_sector_dashboard(
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 if interact.clicked() {
-                    resp.jump_to_sector = Some(*nb_id);
+                    resp.jump_to_sector = Some(conn_row.neighbour_id);
                 }
             }
         }
     });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum NeighbourConnKind {
+    SuperhighwayBidirectional,
+    SuperhighwayOutbound,
+    SuperhighwayInbound,
+    JumpgateActive,
+    JumpgateInactive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NeighbourConnectionRow {
+    pub neighbour_id: SectorId,
+    pub kind: NeighbourConnKind,
+}
+
+/// Build distinct connection rows per neighbour sector, accurately distinguishing
+/// outbound-only (`⇒`), inbound-only (`⇐`), and bidirectional (`⇔`) superhighways
+/// as well as active vs inactive jumpgates.
+pub(crate) fn classify_neighbour_connections(
+    sector_id: SectorId,
+    universe: &Universe,
+) -> Vec<NeighbourConnectionRow> {
+    let conns = universe.connections_for(sector_id);
+    let mut neighbours: Vec<SectorId> = universe.neighbour_ids(sector_id);
+    neighbours.sort_by_key(|id| id.0);
+    neighbours.dedup();
+
+    let mut rows = Vec::new();
+    for nb_id in neighbours {
+        let mut has_sh_out = false;
+        let mut has_sh_in = false;
+        let mut has_gate_active = false;
+        let mut has_gate_inactive = false;
+
+        for c in &conns {
+            let matches_pair =
+                (c.from == sector_id && c.to == nb_id) || (c.from == nb_id && c.to == sector_id);
+            if !matches_pair {
+                continue;
+            }
+            match c.gate_type {
+                GateType::Superhighway => {
+                    if c.from == sector_id && c.to == nb_id {
+                        has_sh_out = true;
+                    }
+                    if c.from == nb_id && c.to == sector_id {
+                        has_sh_in = true;
+                    }
+                }
+                GateType::Standard => {
+                    if c.active {
+                        has_gate_active = true;
+                    } else {
+                        has_gate_inactive = true;
+                    }
+                }
+            }
+        }
+
+        if has_sh_out && has_sh_in {
+            rows.push(NeighbourConnectionRow {
+                neighbour_id: nb_id,
+                kind: NeighbourConnKind::SuperhighwayBidirectional,
+            });
+        } else if has_sh_out {
+            rows.push(NeighbourConnectionRow {
+                neighbour_id: nb_id,
+                kind: NeighbourConnKind::SuperhighwayOutbound,
+            });
+        } else if has_sh_in {
+            rows.push(NeighbourConnectionRow {
+                neighbour_id: nb_id,
+                kind: NeighbourConnKind::SuperhighwayInbound,
+            });
+        }
+
+        if has_gate_active {
+            rows.push(NeighbourConnectionRow {
+                neighbour_id: nb_id,
+                kind: NeighbourConnKind::JumpgateActive,
+            });
+        } else if has_gate_inactive {
+            rows.push(NeighbourConnectionRow {
+                neighbour_id: nb_id,
+                kind: NeighbourConnKind::JumpgateInactive,
+            });
+        }
+    }
+
+    rows.sort_by_key(|r| {
+        let is_inactive = r.kind == NeighbourConnKind::JumpgateInactive;
+        (is_inactive, r.neighbour_id.0, r.kind)
+    });
+    rows
 }
 
 fn kpi_tile(ui: &mut egui::Ui, label: &str, value: usize, val_color: Color32) {
@@ -1157,11 +1316,7 @@ fn render_trade_section(ui: &mut egui::Ui, offers: &[TradeOffer], universe: &Uni
         .filter(|o| o.direction == TradeDirection::Sell)
         .collect();
     let name_for = |o: &TradeOffer| -> String {
-        universe
-            .ware_names
-            .get(&o.ware_id)
-            .cloned()
-            .unwrap_or_else(|| o.ware_id.clone())
+        crate::colors::resolve_ware_name(universe, &o.ware_id)
     };
     buys.sort_by_cached_key(|o| name_for(o));
     sells.sort_by_cached_key(|o| name_for(o));
@@ -1281,5 +1436,90 @@ mod tests {
         assert_eq!(fmt_thousands(1_234_567), "1,234,567");
         assert_eq!(fmt_thousands(-1_000), "-1,000");
         assert_eq!(fmt_thousands(i64::MIN), "-9,223,372,036,854,775,808");
+    }
+
+    #[test]
+    fn classify_neighbour_connections_distinguishes_one_way_sh_and_mixed_routes() {
+        use map_domain::universe::{Connection, Sector};
+
+        let mut u = Universe::default();
+        for id in 1..=5u32 {
+            u.sectors.push(Sector {
+                id: SectorId(id),
+                name: format!("S{id}"),
+                faction: None,
+                map_position: glam::Vec2::ZERO,
+                static_objects: vec![],
+                cluster_id: None,
+                index_in_cluster: 0,
+                cluster_sector_count: 1,
+            });
+        }
+        // S2: inbound-only superhighway (S2 -> S1)
+        u.connections.push(Connection {
+            from: SectorId(2),
+            to: SectorId(1),
+            gate_type: GateType::Superhighway,
+            active: true,
+        });
+        // S3: outbound-only superhighway (S1 -> S3) + active jumpgate
+        u.connections.push(Connection {
+            from: SectorId(1),
+            to: SectorId(3),
+            gate_type: GateType::Superhighway,
+            active: true,
+        });
+        u.connections.push(Connection {
+            from: SectorId(1),
+            to: SectorId(3),
+            gate_type: GateType::Standard,
+            active: true,
+        });
+        // S4: bidirectional superhighway
+        u.connections.push(Connection {
+            from: SectorId(1),
+            to: SectorId(4),
+            gate_type: GateType::Superhighway,
+            active: true,
+        });
+        u.connections.push(Connection {
+            from: SectorId(4),
+            to: SectorId(1),
+            gate_type: GateType::Superhighway,
+            active: true,
+        });
+        // S5: inactive jumpgate
+        u.connections.push(Connection {
+            from: SectorId(1),
+            to: SectorId(5),
+            gate_type: GateType::Standard,
+            active: false,
+        });
+
+        let rows = classify_neighbour_connections(SectorId(1), &u);
+        assert!(rows.contains(&NeighbourConnectionRow {
+            neighbour_id: SectorId(2),
+            kind: NeighbourConnKind::SuperhighwayInbound,
+        }));
+        assert!(!rows.contains(&NeighbourConnectionRow {
+            neighbour_id: SectorId(2),
+            kind: NeighbourConnKind::SuperhighwayOutbound,
+        }));
+        assert!(rows.contains(&NeighbourConnectionRow {
+            neighbour_id: SectorId(3),
+            kind: NeighbourConnKind::SuperhighwayOutbound,
+        }));
+        assert!(rows.contains(&NeighbourConnectionRow {
+            neighbour_id: SectorId(3),
+            kind: NeighbourConnKind::JumpgateActive,
+        }));
+        assert!(rows.contains(&NeighbourConnectionRow {
+            neighbour_id: SectorId(4),
+            kind: NeighbourConnKind::SuperhighwayBidirectional,
+        }));
+        assert!(rows.contains(&NeighbourConnectionRow {
+            neighbour_id: SectorId(5),
+            kind: NeighbourConnKind::JumpgateInactive,
+        }));
     }
 }

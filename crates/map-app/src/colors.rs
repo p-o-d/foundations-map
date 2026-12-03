@@ -4,16 +4,187 @@
 pub use map_domain::translations::x4_display_name;
 
 use map_domain::ids::FactionId;
-use map_domain::universe::Universe;
+use map_domain::universe::{FactionMeta, Universe};
+
+/// Minimum perceptual luminance (Rec. 709 sRGB luma in `[0.0, 1.0]`) enforced
+/// for faction colours so dark modded factions stay legible on obsidian panels.
+pub const MIN_FACTION_LUMINANCE: f32 = 0.35;
+
+/// Curated distinct HSL palette `(hue_deg, saturation, lightness)` for factions
+/// absent from `factions.xml`. Every entry is vivid and well-separated on dark
+/// backgrounds.
+const FALLBACK_HSL_PALETTE: &[(f32, f32, f32)] = &[
+    (195.0, 0.78, 0.58), // tactical cyan
+    (28.0, 0.84, 0.58),  // warm amber-orange
+    (148.0, 0.68, 0.54), // emerald jade
+    (338.0, 0.78, 0.62), // rose crimson
+    (265.0, 0.72, 0.66), // lavender violet
+    (52.0, 0.84, 0.56),  // solar gold
+    (172.0, 0.72, 0.52), // seafoam teal
+    (12.0, 0.82, 0.60),  // coral vermilion
+    (220.0, 0.80, 0.64), // cobalt azure
+    (95.0, 0.64, 0.55),  // chartreuse lime
+    (298.0, 0.70, 0.64), // orchid magenta
+    (40.0, 0.82, 0.60),  // marigold
+    (184.0, 0.74, 0.56), // glacier aqua
+    (352.0, 0.76, 0.64), // ruby salmon
+    (244.0, 0.72, 0.68), // periwinkle indigo
+    (125.0, 0.60, 0.56), // mint spring
+];
+
+#[inline]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Compute perceptual luminance (Rec. 709 luma) in `[0.0, 1.0]` for an sRGB triple.
+#[inline]
+pub fn perceptual_luminance(rgb: [u8; 3]) -> f32 {
+    0.2126 * (rgb[0] as f32 / 255.0)
+        + 0.7152 * (rgb[1] as f32 / 255.0)
+        + 0.0722 * (rgb[2] as f32 / 255.0)
+}
+
+/// Lift dark RGB colours so their perceptual luminance is at least
+/// `MIN_FACTION_LUMINANCE` (`>= 0.35`) against dark backgrounds while
+/// preserving hue and saturation as much as possible.
+pub fn ensure_min_luminance(rgb: [u8; 3]) -> [u8; 3] {
+    if perceptual_luminance(rgb) >= MIN_FACTION_LUMINANCE {
+        return rgb;
+    }
+    if rgb == [0, 0, 0] {
+        return [108, 122, 146];
+    }
+    let target = 0.365_f32;
+    let mut r = rgb[0] as f32 / 255.0;
+    let mut g = rgb[1] as f32 / 255.0;
+    let mut b = rgb[2] as f32 / 255.0;
+
+    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let max_c = r.max(g).max(b);
+    if lum > 1e-5 && max_c > 1e-5 {
+        let scale = (target / lum).min(1.0 / max_c);
+        r *= scale;
+        g *= scale;
+        b *= scale;
+    }
+
+    let lum2 = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if lum2 < target {
+        let t = ((target - lum2) / (1.0 - lum2).max(1e-5)).clamp(0.0, 1.0);
+        r += (1.0 - r) * t;
+        g += (1.0 - g) * t;
+        b += (1.0 - b) * t;
+    }
+
+    [
+        (r * 255.0).ceil().clamp(0.0, 255.0) as u8,
+        (g * 255.0).ceil().clamp(0.0, 255.0) as u8,
+        (b * 255.0).ceil().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+fn hsl_to_rgb(h_deg: f32, s: f32, l: f32) -> [u8; 3] {
+    let h = h_deg.rem_euclid(360.0) / 60.0;
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let (r1, g1, b1) = match h as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = l - c * 0.5;
+    [
+        ((r1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+/// Deterministically map a hash seed into our curated distinct HSL palette
+/// (with subtle hue/lightness perturbation for extra buckets), always meeting
+/// the minimum luminance floor.
+pub fn deterministic_faction_rgb(seed: u64) -> [u8; 3] {
+    let idx = (seed as usize) % FALLBACK_HSL_PALETTE.len();
+    let bucket = ((seed >> 8) % 5) as f32;
+    let (base_h, s, base_l) = FALLBACK_HSL_PALETTE[idx];
+    let h = (base_h + (bucket - 2.0) * 5.0).rem_euclid(360.0);
+    let l = (base_l + ((seed >> 16) % 3) as f32 * 0.03 - 0.02).clamp(0.50, 0.72);
+    ensure_min_luminance(hsl_to_rgb(h, s, l))
+}
+
+/// Convert an internal snake_case / kebab-case identifier (e.g. `"my_mod_faction"`
+/// or `"energy_cells"`) into a clean title-cased display name.
+pub fn title_case_id(id: &str) -> String {
+    let parts: Vec<String> = id
+        .split(['_', '-', ' '])
+        .filter(|s| !s.is_empty())
+        .map(|part| {
+            let mut ch = part.chars();
+            match ch.next() {
+                Some(first) => first.to_uppercase().chain(ch).collect::<String>(),
+                None => String::new(),
+            }
+        })
+        .collect();
+    if parts.is_empty() {
+        id.to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
+/// Synthesize a `FactionMeta` entry (title-cased ID + deterministic distinct
+/// HSL palette colour) for any faction discovered in a savegame that was not
+/// defined in `factions.xml`.
+pub fn synthesize_faction_meta(faction_id_str: &str) -> FactionMeta {
+    let key = faction_id_str.trim().to_ascii_lowercase();
+    let rgb = deterministic_faction_rgb(fnv1a_64(key.as_bytes()));
+    FactionMeta {
+        display_name: title_case_id(&key),
+        short_name: String::new(),
+        color: [rgb[0], rgb[1], rgb[2], 255],
+    }
+}
+
+/// Centralized ware display name lookup used consistently across TopBar,
+/// MapView, and SectorPanel.
+pub fn resolve_ware_name(universe: &Universe, ware_id: &str) -> String {
+    let key = ware_id.to_ascii_lowercase();
+    if let Some(name) = universe.ware_names.get(&key)
+        && !name.is_empty()
+    {
+        return name.clone();
+    }
+    title_case_id(&key)
+}
 
 pub fn faction_color(universe: &Universe, id: FactionId) -> egui::Color32 {
-    universe
-        .faction_table
-        .get(&id)
-        .map(|m| {
-            egui::Color32::from_rgba_unmultiplied(m.color[0], m.color[1], m.color[2], m.color[3])
-        })
-        .unwrap_or(crate::theme::TEXT_MUTED)
+    if let Some(m) = universe.faction_table.get(&id) {
+        // Clamp alpha to 255 so downstream `with_alpha` / `faction_fill` never
+        // double-premultiply translucent faction colours, and enforce minimum
+        // luminance against dark obsidian backgrounds.
+        let rgb = ensure_min_luminance([m.color[0], m.color[1], m.color[2]]);
+        return egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+    }
+    // Missing from `faction_table`: hash its string key if known, else its
+    // numeric `FactionId`, into a curated distinct HSL palette (never grey!).
+    let seed = universe
+        .faction_strings
+        .iter()
+        .find(|(_, fid)| **fid == id)
+        .map(|(name, _)| fnv1a_64(name.as_bytes()))
+        .unwrap_or_else(|| fnv1a_64(&id.0.to_le_bytes()));
+    let rgb = deterministic_faction_rgb(seed);
+    egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2])
 }
 
 pub fn faction_name(universe: &Universe, id: FactionId) -> &str {
@@ -159,8 +330,12 @@ fn station_production_name(
 
     // Collect distinct produced wares preserving construction order.
     let mut wares: Vec<&str> = Vec::new();
-    for pm in prod_macros {
-        if let Some(ware) = universe.prod_module_wares.get(pm)
+    let lower_macros: Vec<String> = prod_macros
+        .iter()
+        .map(|pm| pm.to_ascii_lowercase())
+        .collect();
+    for pm_lc in &lower_macros {
+        if let Some(ware) = universe.prod_module_wares.get(pm_lc)
             && !wares.contains(&ware.as_str())
         {
             wares.push(ware.as_str());
@@ -191,7 +366,12 @@ fn station_production_name(
 
         if let Some(&best_group) = group_order
             .iter()
-            .max_by_key(|&&g| universe.ware_groups.get(g).map(|m| m.priority).unwrap_or(0))
+            .enumerate()
+            .max_by_key(|&(idx, &g)| {
+                let prio = universe.ware_groups.get(g).map(|m| m.priority).unwrap_or(0);
+                (prio, std::cmp::Reverse(idx))
+            })
+            .map(|(_, g)| g)
         {
             let members = &group_wares[best_group];
             if members.len() == 1 {
@@ -231,10 +411,10 @@ fn station_production_name(
 
     // Fallback when `prod_module_wares` has no entry for the module: resolve
     // the module's `<identification>` (preferring non-energy modules).
-    let preferred_macros = prod_macros
+    let preferred_macros = lower_macros
         .iter()
         .filter(|m| !m.contains("energycells"))
-        .chain(prod_macros.iter().filter(|m| m.contains("energycells")));
+        .chain(lower_macros.iter().filter(|m| m.contains("energycells")));
     for pm in preferred_macros {
         if let Some(prod_ref) = universe.macro_identifications.get(pm) {
             let display = x4_display_name(prod_ref, &universe.translations);
@@ -325,9 +505,10 @@ fn compose_body(
     macro_name: &str,
 ) -> String {
     // A literal (non-ref) save name is a player-assigned custom name: show it
-    // alone, exactly as the game does.
+    // alone, exactly as the game does. Any string containing `{` (including
+    // compound forms like `(Hint){page,id}`) goes through `x4_display_name`.
     if let Some(raw) = world.display_name_refs.get(&eid)
-        && !raw.trim_start().starts_with('{')
+        && !raw.contains('{')
     {
         return raw.clone();
     }
@@ -1014,5 +1195,149 @@ mod tests {
             .insert((20004, 310011), "Heretic's End".into());
         assert_eq!(resolve_location_name("{20004,310011}", &u), "Heretic's End");
         assert_eq!(resolve_location_name("Argon Prime", &u), "Argon Prime");
+    }
+
+    #[test]
+    fn faction_color_palette_fallback_clamps_alpha_and_enforces_luminance_floor() {
+        let mut u = Universe::default();
+        // Dark translucent modded faction colour: alpha < 255 and very dark RGB.
+        u.faction_table.insert(
+            FactionId(1),
+            map_domain::universe::FactionMeta {
+                display_name: "Dark Empire".into(),
+                short_name: "IMP".into(),
+                color: [12, 14, 30, 80],
+            },
+        );
+        u.faction_table.insert(
+            FactionId(2),
+            map_domain::universe::FactionMeta {
+                display_name: "Pitch Black".into(),
+                short_name: "BLK".into(),
+                color: [0, 0, 0, 128],
+            },
+        );
+
+        let c1 = faction_color(&u, FactionId(1));
+        assert_eq!(c1.a(), 255, "alpha must be clamped to 255");
+        assert!(
+            perceptual_luminance([c1.r(), c1.g(), c1.b()]) >= MIN_FACTION_LUMINANCE,
+            "dark faction colour must meet luminance floor >= 0.35, got {:?}",
+            c1
+        );
+
+        let c2 = faction_color(&u, FactionId(2));
+        assert_eq!(c2.a(), 255);
+        assert!(perceptual_luminance([c2.r(), c2.g(), c2.b()]) >= MIN_FACTION_LUMINANCE);
+
+        // Missing factions must hash deterministically into distinct vivid colours (not grey).
+        let mut seen = std::collections::HashSet::new();
+        for id in 50..66u32 {
+            let c = faction_color(&u, FactionId(id));
+            assert_eq!(c.a(), 255);
+            assert_ne!(c, crate::theme::TEXT_MUTED);
+            assert!(
+                perceptual_luminance([c.r(), c.g(), c.b()]) >= MIN_FACTION_LUMINANCE,
+                "fallback colour for FactionId({id}) below luminance floor"
+            );
+            seen.insert((c.r(), c.g(), c.b()));
+        }
+        assert!(
+            seen.len() >= 10,
+            "expected distinct fallback colours across missing factions, got {}",
+            seen.len()
+        );
+        assert_eq!(
+            faction_color(&u, FactionId(55)),
+            faction_color(&u, FactionId(55))
+        );
+    }
+
+    #[test]
+    fn compose_body_resolves_leading_hint_refs_and_case_insensitive_modules_and_first_seen_tie() {
+        let mut u = universe_with_waregroups();
+        u.translations.insert((20101, 30801), "Гелиос".into());
+        u.translations.insert((20111, 5462), "E".into());
+
+        let mut w = World::new();
+        // Ship whose save name= is `(Hint){p,t}` — starts with `(` not `{`, must run x4_display_name!
+        w.insert_entity(
+            100,
+            "ship_par_l_trans_container_03_a_macro".into(),
+            LiveObjectKind::ShipLarge,
+            Some(FactionId(1)),
+            glam::Vec3::ZERO,
+            SectorId(1),
+            None,
+            Some("HEL-01".into()),
+        );
+        w.display_name_refs
+            .insert(100, "(Helios E){20101,30801} {20111,5462}".into());
+        assert_eq!(resolve_entity_label(&w, &u, 100), "ARG Гелиос E (HEL-01)");
+
+        // Station with UPPERCASE production module macro must still resolve via lowercase lookup.
+        w.insert_entity(
+            101,
+            "station_gen_factory_base_01_macro".into(),
+            LiveObjectKind::Station,
+            Some(FactionId(2)),
+            glam::Vec3::ZERO,
+            SectorId(1),
+            None,
+            Some("MIX-01".into()),
+        );
+        w.production_modules
+            .insert(101, vec!["PROD_GEN_MICROCHIPS_MACRO".into()]);
+        assert_eq!(
+            resolve_entity_label(&w, &u, 101),
+            "Microchip Factory (MIX-01)"
+        );
+
+        // Two waregroups with equal priority: first-seen group must win!
+        u.ware_groups.insert(
+            "group_a".into(),
+            map_domain::universe::WareGroupMeta {
+                priority: 9,
+                factory_name: "Alpha Complex".into(),
+            },
+        );
+        u.ware_groups.insert(
+            "group_b".into(),
+            map_domain::universe::WareGroupMeta {
+                priority: 9,
+                factory_name: "Beta Complex".into(),
+            },
+        );
+        u.prod_module_wares
+            .insert("prod_alpha_macro".into(), "ware_a".into());
+        u.prod_module_wares
+            .insert("prod_beta_macro".into(), "ware_b".into());
+        u.ware_to_group.insert("ware_a".into(), "group_a".into());
+        u.ware_to_group.insert("ware_b".into(), "group_b".into());
+        u.ware_factory_names
+            .insert("ware_a".into(), "Alpha Factory".into());
+        u.ware_factory_names
+            .insert("ware_b".into(), "Beta Factory".into());
+        w.insert_entity(
+            102,
+            "station_gen_factory_base_01_macro".into(),
+            LiveObjectKind::Station,
+            Some(FactionId(2)),
+            glam::Vec3::ZERO,
+            SectorId(1),
+            None,
+            None,
+        );
+        w.production_modules.insert(
+            102,
+            vec!["prod_alpha_macro".into(), "prod_beta_macro".into()],
+        );
+        assert_eq!(resolve_entity_label(&w, &u, 102), "Alpha Factory");
+
+        // Centralized resolve_ware_name helper
+        u.ware_names
+            .insert("energycells".into(), "Energy Cells".into());
+        assert_eq!(resolve_ware_name(&u, "ENERGYCELLS"), "Energy Cells");
+        assert_eq!(resolve_ware_name(&u, "mod_beskar_ingot"), "Mod Beskar Ingot");
     }
 }

@@ -1,15 +1,16 @@
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 
 use egui::{CornerRadius, Margin, Stroke, Vec2};
-use map_domain::filter::MapFilterMode;
+use map_domain::filter::{FilterHit, MapFilterMode};
 use map_domain::ids::SectorId;
 use map_domain::universe::Universe;
 use map_domain::view::ViewMode;
 use map_domain::world::{SnapshotMeta, World};
 use map_io::game_path::{self, ResolvedPath};
 
-use crate::SnapshotMessage;
+use crate::{SnapshotMessage, WatcherParseState};
 use crate::folder_picker::{self, FolderTarget};
 use crate::renderer::camera::OrbitCamera;
 use crate::settings::AppSettings;
@@ -29,6 +30,8 @@ pub struct App {
     pub snapshot: Option<(SnapshotMeta, World)>,
     pub snapshot_error: Option<String>,
     pub snapshot_loading: bool,
+    pub snapshot_generation: u64,
+    pub snapshot_revision: u64,
     pub snapshot_tx: mpsc::Sender<SnapshotMessage>,
     pub snapshot_rx: mpsc::Receiver<SnapshotMessage>,
     pub settings: AppSettings,
@@ -39,11 +42,20 @@ pub struct App {
     setup_game_input: String,
     setup_save_input: String,
     save_banner_dismissed: bool,
+    mod_warning_dismissed: bool,
+    /// Last normalized `(sorted_patch_ids, galaxy_macro)` profile we reloaded
+    /// the static `Universe` for, preventing infinite reload loops.
+    applied_mod_profile: Option<(Vec<String>, Option<String>)>,
+    /// Cached `filter::matched_sectors` keyed by `(filter_mode, snapshot_revision)`.
+    filter_cache_key: Option<(MapFilterMode, u64)>,
+    cached_filter_matches: HashMap<SectorId, Vec<FilterHit>>,
     folder_picker_rx: Option<(FolderTarget, mpsc::Receiver<Option<PathBuf>>)>,
     top_bar: TopBar,
     map_view: MapView,
     sector_panel: SectorPanel,
     sector_view: SectorView3D,
+    /// Shared parse context read by the background watcher thread.
+    watcher_state: Arc<Mutex<WatcherParseState>>,
     /// Keeps the save-dir watcher alive; dropping it stops monitoring.
     save_watcher: Option<map_io::save_watcher::RecommendedWatcher>,
 }
@@ -58,8 +70,10 @@ impl App {
         active_save_dir: Option<ResolvedPath>,
         game_load_error: Option<String>,
         initial_loading: bool,
+        initial_generation: u64,
         snapshot_tx: mpsc::Sender<SnapshotMessage>,
         snapshot_rx: mpsc::Receiver<SnapshotMessage>,
+        watcher_state: Arc<Mutex<WatcherParseState>>,
         save_watcher: Option<map_io::save_watcher::RecommendedWatcher>,
     ) -> Self {
         crate::theme::apply(&cc.egui_ctx);
@@ -111,6 +125,8 @@ impl App {
             snapshot: None,
             snapshot_error: None,
             snapshot_loading: initial_loading,
+            snapshot_generation: initial_generation,
+            snapshot_revision: 1,
             snapshot_tx,
             snapshot_rx,
             settings,
@@ -121,13 +137,140 @@ impl App {
             setup_game_input,
             setup_save_input,
             save_banner_dismissed: false,
+            mod_warning_dismissed: false,
+            applied_mod_profile: None,
+            filter_cache_key: None,
+            cached_filter_matches: HashMap::new(),
             folder_picker_rx: None,
             top_bar,
             map_view: MapView::default(),
             sector_panel: SectorPanel::default(),
             #[allow(clippy::default_constructed_unit_structs)]
             sector_view: SectorView3D::default(),
+            watcher_state,
             save_watcher,
+        }
+    }
+
+    fn sync_watcher_state(&self) {
+        let next = WatcherParseState::from_universe(&self.universe, self.snapshot_generation);
+        match self.watcher_state.lock() {
+            Ok(mut guard) => *guard = next,
+            Err(poisoned) => *poisoned.into_inner() = next,
+        }
+    }
+
+    fn bump_generation(&mut self) -> u64 {
+        self.snapshot_generation = self.snapshot_generation.wrapping_add(1).max(1);
+        self.sync_watcher_state();
+        self.snapshot_generation
+    }
+
+    fn bump_data_revision(&mut self) {
+        self.snapshot_revision = self.snapshot_revision.wrapping_add(1).max(1);
+        self.filter_cache_key = None;
+    }
+
+    fn current_profile_dir(&self) -> Option<PathBuf> {
+        game_path::detect_profile_dir(self.active_save_dir.as_ref().map(|r| r.path.as_path()))
+    }
+
+    /// Validate that `self.view_mode` still points to an existing sector, static
+    /// object, and live entity after a galaxy or save reload.
+    fn validate_view_mode(&mut self) {
+        let Some(sid) = self.view_mode.selected_sector() else {
+            return;
+        };
+        let Some(sec) = self.universe.sector(sid) else {
+            self.view_mode = ViewMode::initial();
+            return;
+        };
+        if let ViewMode::SectorView {
+            selected_obj,
+            selected_entity,
+            ..
+        } = self.view_mode.clone()
+        {
+            if let Some(oid) = selected_obj
+                && !sec.static_objects.iter().any(|o| o.id == oid)
+            {
+                self.view_mode = self.view_mode.clone().deselect_object();
+            }
+            if let Some(eid) = selected_entity
+                && let Some((_, world)) = &self.snapshot
+                && !world.names.contains_key(&eid)
+            {
+                self.view_mode = self.view_mode.clone().deselect_all_in_sector();
+            }
+        }
+    }
+
+    /// If `meta` specifies save patches or a `galaxy_macro` that differ from
+    /// the currently loaded `self.universe` (and we haven't already reloaded
+    /// for this exact profile), reload the static `Universe` with matching
+    /// `GalaxyLoadOptions` and re-spawn the save parse once.
+    fn maybe_reload_universe_for_save(&mut self, meta: &SnapshotMeta) -> bool {
+        let Some(key) =
+            save_mod_profile_reload_key(&self.universe, meta, self.applied_mod_profile.as_ref())
+        else {
+            return false;
+        };
+        let Some(game_dir) = self.active_game_dir.as_ref().map(|r| r.path.clone()) else {
+            return false;
+        };
+        let ordered_patches: Vec<String> = meta
+            .patches
+            .iter()
+            .map(|p| p.extension_id.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let galaxy_macro = key.1.clone();
+        // Record attempted profile key BEFORE reload so we never loop even if
+        // an extension is missing on disk or parsing fails.
+        self.applied_mod_profile = Some(key);
+
+        let profile_dir = self.current_profile_dir();
+        eprintln!(
+            "[map] Save specifies different mod profile (patches={}, galaxy={:?}) — reloading static universe",
+            ordered_patches.len(),
+            galaxy_macro
+        );
+        let (universe, err) = crate::load_universe_from_dir_with_options(
+            &game_dir,
+            self.settings.locale,
+            profile_dir.as_deref(),
+            (!ordered_patches.is_empty()).then_some(ordered_patches.as_slice()),
+            galaxy_macro.as_deref(),
+        );
+        if universe.sectors.is_empty() {
+            if let Some(e) = err {
+                eprintln!("[map] Save-driven universe reload failed (keeping previous): {e}");
+            }
+            return false;
+        }
+
+        self.universe = universe;
+        self.game_load_error = None;
+        self.mod_warning_dismissed = false;
+        self.validate_view_mode();
+        self.map_view.request_fit();
+        self.bump_data_revision();
+        let generation = self.bump_generation();
+
+        if let Some(ref save_res) = self.active_save_dir {
+            self.snapshot_loading = true;
+            crate::spawn_save_parse(
+                self.snapshot_tx.clone(),
+                generation,
+                Some(save_res.path.clone()),
+                self.universe.sector_macros.clone(),
+                self.universe.zone_positions.clone(),
+                self.universe.faction_strings.clone(),
+                crate::next_faction_id(&self.universe),
+            );
+            true
+        } else {
+            false
         }
     }
 
@@ -163,6 +306,7 @@ impl App {
 
     fn restart_save_watcher(&mut self) {
         self.save_watcher = None;
+        self.sync_watcher_state();
         if self.universe.sectors.is_empty() {
             return;
         }
@@ -172,10 +316,7 @@ impl App {
         self.save_watcher = crate::start_save_watcher(
             &save_res.path,
             self.snapshot_tx.clone(),
-            self.universe.sector_macros.clone(),
-            self.universe.zone_positions.clone(),
-            self.universe.faction_strings.clone(),
-            (self.universe.faction_strings.len() as u32) + 1,
+            Arc::clone(&self.watcher_state),
         );
     }
 
@@ -213,29 +354,40 @@ impl App {
     fn apply_game_dir(&mut self, manual_dir: Option<PathBuf>) {
         self.settings.game_dir = manual_dir.clone();
         self.active_game_dir = game_path::detect_game_dir(self.settings.game_dir.as_deref());
+        self.applied_mod_profile = None;
+        self.mod_warning_dismissed = false;
         match self.active_game_dir.clone() {
             Some(resolved) => {
-                let (universe, err) =
-                    crate::load_universe_from_dir(&resolved.path, self.settings.locale);
+                // Resolve save dir first so its sibling profile_dir is passed into galaxy load.
+                self.active_save_dir =
+                    game_path::detect_save_dir(self.settings.save_dir.as_deref());
+                let profile_dir = self.current_profile_dir();
+                let (universe, err) = crate::load_universe_from_dir_with_options(
+                    &resolved.path,
+                    self.settings.locale,
+                    profile_dir.as_deref(),
+                    None,
+                    None,
+                );
                 self.universe = universe;
                 self.game_load_error = err;
                 self.view_mode = ViewMode::initial();
                 self.snapshot = None;
                 self.snapshot_error = None;
                 self.map_view.request_fit();
-                // Re-resolve save dir too in case auto-detection can now find saves
-                self.active_save_dir =
-                    game_path::detect_save_dir(self.settings.save_dir.as_deref());
+                self.bump_data_revision();
+                let generation = self.bump_generation();
                 self.restart_save_watcher();
                 if !self.universe.sectors.is_empty() && self.active_save_dir.is_some() {
                     self.snapshot_loading = true;
                     crate::spawn_save_parse(
                         self.snapshot_tx.clone(),
+                        generation,
                         self.active_save_dir.as_ref().map(|r| r.path.clone()),
                         self.universe.sector_macros.clone(),
                         self.universe.zone_positions.clone(),
                         self.universe.faction_strings.clone(),
-                        (self.universe.faction_strings.len() as u32) + 1,
+                        crate::next_faction_id(&self.universe),
                     );
                 } else {
                     self.snapshot_loading = false;
@@ -243,9 +395,12 @@ impl App {
             }
             None => {
                 self.universe = Universe::default();
+                self.view_mode = ViewMode::initial();
                 self.snapshot = None;
                 self.snapshot_loading = false;
                 self.save_watcher = None;
+                self.bump_data_revision();
+                self.bump_generation();
                 self.game_load_error = manual_dir.map(|p| {
                     format!(
                         "Selected directory does not contain 01.cat and 01.dat: {}",
@@ -263,18 +418,23 @@ impl App {
         self.settings.save_dir = normalized;
         self.active_save_dir = game_path::detect_save_dir(self.settings.save_dir.as_deref());
         self.save_banner_dismissed = false;
+        self.mod_warning_dismissed = false;
+        self.applied_mod_profile = None;
         self.snapshot = None;
         self.snapshot_error = None;
+        self.bump_data_revision();
+        let generation = self.bump_generation();
         self.restart_save_watcher();
         if !self.universe.sectors.is_empty() && self.active_save_dir.is_some() {
             self.snapshot_loading = true;
             crate::spawn_save_parse(
                 self.snapshot_tx.clone(),
+                generation,
                 self.active_save_dir.as_ref().map(|r| r.path.clone()),
                 self.universe.sector_macros.clone(),
                 self.universe.zone_positions.clone(),
                 self.universe.faction_strings.clone(),
-                (self.universe.faction_strings.len() as u32) + 1,
+                crate::next_faction_id(&self.universe),
             );
         } else {
             self.snapshot_loading = false;
@@ -285,35 +445,54 @@ impl App {
 
     pub fn reload_galaxy(&mut self, locale: u32, game_dir: &std::path::Path) {
         eprintln!("[map] Reloading universe with locale {}", locale);
-        match map_io::xml_parser::parse_galaxy_from_game(game_dir, locale) {
-            Ok(universe) => {
-                self.universe = universe;
-                self.settings.locale = locale;
-                self.game_load_error = None;
-                self.snapshot = None;
-                self.snapshot_error = None;
-                self.map_view.request_fit();
-                self.restart_save_watcher();
-                if self.active_save_dir.is_some() {
-                    self.snapshot_loading = true;
-                    crate::spawn_save_parse(
-                        self.snapshot_tx.clone(),
-                        self.active_save_dir.as_ref().map(|r| r.path.clone()),
-                        self.universe.sector_macros.clone(),
-                        self.universe.zone_positions.clone(),
-                        self.universe.faction_strings.clone(),
-                        (self.universe.faction_strings.len() as u32) + 1,
-                    );
-                } else {
-                    self.snapshot_loading = false;
-                }
-                self.persist_settings_if_changed();
-            }
-            Err(e) => {
-                eprintln!("[map] Locale switch failed (parse error): {:?}", e);
-                self.snapshot_error = Some(format!("Locale reload failed: {e:?}"));
-            }
+        let profile_dir = self.current_profile_dir();
+        let active_exts = self
+            .applied_mod_profile
+            .as_ref()
+            .map(|(exts, _)| exts.as_slice())
+            .filter(|s| !s.is_empty());
+        let galaxy_macro = self
+            .applied_mod_profile
+            .as_ref()
+            .and_then(|(_, gm)| gm.as_deref());
+        let (universe, err) = crate::load_universe_from_dir_with_options(
+            game_dir,
+            locale,
+            profile_dir.as_deref(),
+            active_exts,
+            galaxy_macro,
+        );
+        if let Some(msg) = err {
+            eprintln!("[map] Locale switch failed (parse error): {msg}");
+            self.snapshot_error = Some(format!("Locale reload failed: {msg}"));
+            return;
         }
+        self.universe = universe;
+        self.settings.locale = locale;
+        self.game_load_error = None;
+        self.snapshot = None;
+        self.snapshot_error = None;
+        self.mod_warning_dismissed = false;
+        self.validate_view_mode();
+        self.map_view.request_fit();
+        self.bump_data_revision();
+        let generation = self.bump_generation();
+        self.restart_save_watcher();
+        if self.active_save_dir.is_some() {
+            self.snapshot_loading = true;
+            crate::spawn_save_parse(
+                self.snapshot_tx.clone(),
+                generation,
+                self.active_save_dir.as_ref().map(|r| r.path.clone()),
+                self.universe.sector_macros.clone(),
+                self.universe.zone_positions.clone(),
+                self.universe.faction_strings.clone(),
+                crate::next_faction_id(&self.universe),
+            );
+        } else {
+            self.snapshot_loading = false;
+        }
+        self.persist_settings_if_changed();
     }
 
     fn trigger_refresh(&mut self) {
@@ -329,15 +508,17 @@ impl App {
         let Some(ref save_res) = self.active_save_dir else {
             return;
         };
+        let generation = self.snapshot_generation;
         self.snapshot_loading = true;
         self.snapshot_error = None;
         crate::spawn_save_parse(
             self.snapshot_tx.clone(),
+            generation,
             Some(save_res.path.clone()),
             self.universe.sector_macros.clone(),
             self.universe.zone_positions.clone(),
             self.universe.faction_strings.clone(),
-            (self.universe.faction_strings.len() as u32) + 1,
+            crate::next_faction_id(&self.universe),
         );
     }
 
@@ -690,10 +871,19 @@ impl eframe::App for App {
             }
         }
 
-        // Drain any pending save-parse results.
+        // Drain any pending save-parse results, dropping stale responses from
+        // older game/save/locale/mod-profile generations.
         while let Ok(msg) = self.snapshot_rx.try_recv() {
+            if msg.generation() != self.snapshot_generation {
+                eprintln!(
+                    "[map] Dropping stale snapshot message (gen={} != current={})",
+                    msg.generation(),
+                    self.snapshot_generation
+                );
+                continue;
+            }
             match msg {
-                SnapshotMessage::Loading => {
+                SnapshotMessage::Loading { .. } => {
                     self.snapshot_loading = true;
                     self.snapshot_error = None;
                     ui.ctx().request_repaint();
@@ -702,34 +892,66 @@ impl eframe::App for App {
                     meta,
                     world,
                     faction_overrides,
+                    ..
                 } => {
-                    crate::apply_faction_overrides(&mut self.universe, &faction_overrides);
+                    // Auto-match save extensions & galaxy macro against the static
+                    // Universe (once per distinct patch set / galaxy) before merging.
+                    if self.maybe_reload_universe_for_save(&meta) {
+                        ui.ctx().request_repaint();
+                        continue;
+                    }
+                    // Merge world.new_factions BEFORE apply_faction_overrides so
+                    // FactionIds never alias, and sync watcher state if factions changed.
+                    let mut factions_changed =
+                        crate::sync_world_factions(&mut self.universe, &world.new_factions);
+                    factions_changed |=
+                        crate::apply_faction_overrides(&mut self.universe, &faction_overrides);
+                    if factions_changed {
+                        self.sync_watcher_state();
+                    }
                     self.universe.apply_gate_overrides(&world.gate_states);
+                    // Auto-clear selected_entity if it no longer exists in the new snapshot.
+                    if let Some(eid) = self.view_mode.selected_entity()
+                        && !world.names.contains_key(&eid)
+                    {
+                        self.view_mode = self.view_mode.clone().deselect_all_in_sector();
+                    }
                     self.snapshot = Some((meta, world));
+                    self.bump_data_revision();
+                    self.mod_warning_dismissed = false;
                     self.snapshot_error = None;
                     self.snapshot_loading = false;
                     ui.ctx().request_repaint();
                 }
-                SnapshotMessage::None => {
+                SnapshotMessage::None { .. } => {
                     eprintln!("[map] No save file found.");
                     self.snapshot_loading = false;
                 }
-                SnapshotMessage::Error(e) => {
-                    eprintln!("[map] Save parse error: {}", e);
-                    self.snapshot_error = Some(e);
+                SnapshotMessage::Error { message, .. } => {
+                    eprintln!("[map] Save parse error: {}", message);
+                    self.snapshot_error = Some(message);
                     self.snapshot_loading = false;
                     ui.ctx().request_repaint();
                 }
             }
         }
 
-        // Precompute map filter matches once per frame (used by both TopBar count & MapView).
+        // Cached map filter matches keyed by `(filter_mode, snapshot_revision)`.
         let in_3d = matches!(self.view_mode, ViewMode::SectorView { .. });
         let world_ref = self.snapshot.as_ref().map(|(_, w)| w);
-        let active_filter = (!in_3d && self.filter_mode != MapFilterMode::Normal).then(|| {
-            map_domain::filter::matched_sectors(self.filter_mode, &self.universe, world_ref)
-        });
-        let filter_match_count = active_filter.as_ref().map(|m| m.len());
+        let filter_active = !in_3d && self.filter_mode != MapFilterMode::Normal;
+        if filter_active {
+            let key = (self.filter_mode, self.snapshot_revision);
+            if self.filter_cache_key != Some(key) {
+                self.cached_filter_matches = map_domain::filter::matched_sectors(
+                    self.filter_mode,
+                    &self.universe,
+                    world_ref,
+                );
+                self.filter_cache_key = Some(key);
+            }
+        }
+        let filter_match_count = filter_active.then_some(self.cached_filter_matches.len());
         let player_sector = self.player_sector_id();
 
         // ── 1. Top Command Bar (44px, crisp bottom hairline) ──────────────
@@ -752,6 +974,7 @@ impl eframe::App for App {
                     &self.universe,
                     world,
                     meta,
+                    self.snapshot_revision,
                     self.snapshot_error.as_deref(),
                     self.snapshot_loading,
                     in_3d,
@@ -971,6 +1194,7 @@ impl eframe::App for App {
                         &self.universe,
                         &self.view_mode,
                         self.snapshot.as_ref().map(|(_, w)| w),
+                        self.snapshot_revision,
                     );
                     panel_action_open_3d = resp.open_3d_clicked;
                     panel_action_back_map = resp.back_to_map_clicked;
@@ -1105,14 +1329,16 @@ impl eframe::App for App {
                         #[cfg(feature = "profiling")]
                         puffin::profile_scope!("map_view_2d");
                         let world = self.snapshot.as_ref().map(|(_, w)| w);
+                        let active_filter = filter_active.then_some(&self.cached_filter_matches);
                         let mvr = self.map_view.show(
                             ui,
                             &self.universe,
                             world,
+                            self.snapshot_revision,
                             selected,
                             player_sector,
                             self.filter_mode,
-                            active_filter.as_ref(),
+                            active_filter,
                             &self.settings,
                         );
                         if mvr.clear_filter_clicked {
@@ -1217,6 +1443,131 @@ impl eframe::App for App {
                         }
                     }
                 }
+
+                // Non-blocking dismissible mod-extension / unmapped-sector warning banner.
+                let unmapped_entities = self
+                    .snapshot
+                    .as_ref()
+                    .map(|(_, w)| w.unmapped_sector_entities)
+                    .unwrap_or(0);
+                let has_missing_exts = !self.universe.missing_extensions.is_empty();
+                if !self.mod_warning_dismissed && (has_missing_exts || unmapped_entities > 0) {
+                    let mut parts: Vec<String> = Vec::new();
+                    let mut hover_lines: Vec<String> = Vec::new();
+                    if has_missing_exts {
+                        let preview: Vec<&str> = self
+                            .universe
+                            .missing_extensions
+                            .iter()
+                            .take(3)
+                            .map(String::as_str)
+                            .collect();
+                        let suffix = if self.universe.missing_extensions.len() > 3 {
+                            format!(" (+{} more)", self.universe.missing_extensions.len() - 3)
+                        } else {
+                            String::new()
+                        };
+                        parts.push(format!(
+                            "Missing mod extensions: {}{}",
+                            preview.join(", "),
+                            suffix
+                        ));
+                        hover_lines.push(format!(
+                            "Save references extensions not found on disk:\n{}",
+                            self.universe.missing_extensions.join(", ")
+                        ));
+                    }
+                    if unmapped_entities > 0 {
+                        let sector_cnt = self
+                            .snapshot
+                            .as_ref()
+                            .map(|(_, w)| w.unmapped_sector_macros.len())
+                            .unwrap_or(0);
+                        parts.push(format!(
+                            "{} entities in {} unmapped sector(s) skipped",
+                            theme::fmt_thousands(unmapped_entities as u64),
+                            sector_cnt
+                        ));
+                        if let Some((_, w)) = &self.snapshot
+                            && !w.unmapped_sector_macros.is_empty()
+                        {
+                            let sample: Vec<&str> = w
+                                .unmapped_sector_macros
+                                .iter()
+                                .take(8)
+                                .map(String::as_str)
+                                .collect();
+                            hover_lines.push(format!(
+                                "Unmapped sector macros:\n{}",
+                                sample.join(", ")
+                            ));
+                        }
+                    }
+                    let summary = theme::truncate_chars(&parts.join(" · "), 96);
+                    let hover_tip = hover_lines.join("\n\n");
+                    let banner_top = if in_3d {
+                        viewport_rect.top() + 48.0
+                    } else if filter_active {
+                        viewport_rect.top() + 52.0
+                    } else {
+                        viewport_rect.top() + 10.0
+                    };
+                    let mut dismiss_mod_warn = false;
+                    egui::Area::new(egui::Id::unique("mod-warning-banner"))
+                        .order(egui::Order::Middle)
+                        .anchor(
+                            egui::Align2::CENTER_TOP,
+                            Vec2::new(
+                                viewport_rect.center().x - ui.ctx().content_rect().center().x,
+                                banner_top,
+                            ),
+                        )
+                        .show(ui.ctx(), |ui| {
+                            theme::hud_frame()
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    theme::with_alpha(theme::WARN_AMBER, 140),
+                                ))
+                                .inner_margin(Margin::symmetric(12, 6))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        ui.label(
+                                            egui::RichText::new("⚠")
+                                                .size(11.5)
+                                                .color(theme::WARN_AMBER),
+                                        );
+                                        let lbl = ui.label(
+                                            egui::RichText::new(&summary)
+                                                .size(11.5)
+                                                .color(theme::TEXT_SECONDARY),
+                                        );
+                                        if !hover_tip.is_empty() {
+                                            lbl.on_hover_text(&hover_tip);
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("×")
+                                                        .size(13.0)
+                                                        .color(theme::TEXT_MUTED),
+                                                )
+                                                .fill(egui::Color32::TRANSPARENT)
+                                                .stroke(Stroke::NONE)
+                                                .min_size(Vec2::new(20.0, 20.0)),
+                                            )
+                                            .on_hover_text("Dismiss mod warning")
+                                            .clicked()
+                                        {
+                                            dismiss_mod_warn = true;
+                                        }
+                                    });
+                                });
+                        });
+                    if dismiss_mod_warn {
+                        self.mod_warning_dismissed = true;
+                    }
+                }
             });
 
         // Persist any setting change immediately to the native settings.json file.
@@ -1224,24 +1575,86 @@ impl eframe::App for App {
     }
 }
 
+/// Determine whether a newly loaded save specifies extensions or a `galaxy_macro`
+/// that differ from the currently loaded `universe` and have not yet been
+/// attempted (`last_attempted`). Returns the normalized profile key
+/// `(sorted_unique_patch_ids, galaxy_macro)` when a static reload is needed.
+pub(crate) fn save_mod_profile_reload_key(
+    universe: &Universe,
+    meta: &SnapshotMeta,
+    last_attempted: Option<&(Vec<String>, Option<String>)>,
+) -> Option<(Vec<String>, Option<String>)> {
+    let mut patch_ids: Vec<String> = meta
+        .patches
+        .iter()
+        .map(|p| p.extension_id.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    patch_ids.sort();
+    patch_ids.dedup();
+
+    let save_galaxy = meta
+        .galaxy_macro
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    if patch_ids.is_empty() && save_galaxy.is_none() {
+        return None;
+    }
+
+    let key = (patch_ids.clone(), save_galaxy.clone());
+    if last_attempted == Some(&key) {
+        return None;
+    }
+
+    let active_set: HashSet<String> = universe
+        .active_extensions
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let patch_set: HashSet<String> = patch_ids.iter().cloned().collect();
+    let extensions_differ = !patch_set.is_empty() && active_set != patch_set;
+
+    let loaded_galaxy = universe.galaxy_macro.trim().to_ascii_lowercase();
+    let galaxy_differs = save_galaxy
+        .as_deref()
+        .is_some_and(|sg| loaded_galaxy != sg);
+
+    if extensions_differ || galaxy_differs {
+        Some(key)
+    } else {
+        None
+    }
+}
+
 /// Resolve a raw `SnapshotMeta.player_location_name` (which is typically an X4
 /// translation reference like `"{20004,310011}"`) against `universe.translations`
 /// and match it to a `SectorId`.
+///
+/// Always prefers an exact non-empty sector name match before falling back to
+/// the longest non-empty substring match (so blank sector names never match
+/// and `"Argon Prime"` beats `"Argon"`).
 pub(crate) fn find_player_sector_id(raw_loc: &str, universe: &Universe) -> Option<SectorId> {
     if raw_loc.trim().is_empty() {
         return None;
     }
     let resolved = crate::colors::resolve_location_name(raw_loc, universe);
-    let loc_lc = resolved.to_lowercase();
+    let loc_lc = resolved.trim().to_lowercase();
+    if loc_lc.is_empty() {
+        return None;
+    }
     universe
         .sectors
         .iter()
-        .find(|s| s.name.to_lowercase() == loc_lc)
+        .find(|s| !s.name.is_empty() && s.name.to_lowercase() == loc_lc)
         .or_else(|| {
             universe
                 .sectors
                 .iter()
-                .find(|s| !s.name.is_empty() && loc_lc.contains(&s.name.to_lowercase()))
+                .filter(|s| !s.name.is_empty() && loc_lc.contains(&s.name.to_lowercase()))
+                .max_by_key(|s| s.name.len())
         })
         .map(|s| s.id)
 }
@@ -1275,5 +1688,87 @@ mod tests {
             Some(SectorId(31))
         );
         assert_eq!(find_player_sector_id("", &u), None);
+    }
+
+    #[test]
+    fn find_player_sector_id_guards_blank_names_and_prefers_exact_then_longest() {
+        let mut u = Universe::default();
+        u.sectors.push(Sector {
+            id: SectorId(1),
+            name: String::new(),
+            faction: None,
+            map_position: glam::Vec2::ZERO,
+            static_objects: vec![],
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+        });
+        u.sectors.push(Sector {
+            id: SectorId(2),
+            name: "Argon".into(),
+            faction: None,
+            map_position: glam::Vec2::ZERO,
+            static_objects: vec![],
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+        });
+        u.sectors.push(Sector {
+            id: SectorId(3),
+            name: "Argon Prime".into(),
+            faction: None,
+            map_position: glam::Vec2::ZERO,
+            static_objects: vec![],
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+        });
+        assert_eq!(find_player_sector_id("Argon", &u), Some(SectorId(2)));
+        assert_eq!(find_player_sector_id("Argon Prime", &u), Some(SectorId(3)));
+        assert_eq!(
+            find_player_sector_id("Argon Prime Sector", &u),
+            Some(SectorId(3))
+        );
+        assert_eq!(find_player_sector_id("Unrelated Sector", &u), None);
+    }
+
+    #[test]
+    fn save_mod_profile_reload_triggers_once_when_patches_or_galaxy_differ() {
+        let u = Universe {
+            active_extensions: vec!["ego_dlc_split".into()],
+            galaxy_macro: "xu_ep2_universe_macro".into(),
+            ..Default::default()
+        };
+
+        let meta_same = SnapshotMeta {
+            path: "/tmp/save.xml.gz".into(),
+            mtime: std::time::UNIX_EPOCH,
+            game_time_seconds: 100.0,
+            player_money: 1000,
+            player_location_name: String::new(),
+            game_version: "800".into(),
+            patches: vec![map_domain::world::SavePatch {
+                extension_id: "ego_dlc_split".into(),
+                version: "800".into(),
+                name: "Split Vendetta".into(),
+            }],
+            is_modified: false,
+            galaxy_macro: Some("xu_ep2_universe_macro".into()),
+        };
+        assert_eq!(save_mod_profile_reload_key(&u, &meta_same, None), None);
+
+        let mut meta_swi = meta_same.clone();
+        meta_swi.patches.push(map_domain::world::SavePatch {
+            extension_id: "swi".into(),
+            version: "100".into(),
+            name: "Star Wars Interworlds".into(),
+        });
+        meta_swi.galaxy_macro = Some("swi_galaxy_macro".into());
+
+        let key = save_mod_profile_reload_key(&u, &meta_swi, None)
+            .expect("different mod patches & galaxy macro should trigger reload");
+        assert_eq!(key.1.as_deref(), Some("swi_galaxy_macro"));
+        // Calling again with `last_attempted = Some(&key)` must NOT loop.
+        assert_eq!(save_mod_profile_reload_key(&u, &meta_swi, Some(&key)), None);
     }
 }

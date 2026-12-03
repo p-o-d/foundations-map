@@ -209,6 +209,65 @@ pub fn fmt_thousands(n: u64) -> String {
     out
 }
 
+/// Truncate `text` with `"…"` so its rendered width fits within `max_width` px.
+pub fn truncate_text_to_width(
+    painter: &egui::Painter,
+    text: &str,
+    font: FontId,
+    max_width: f32,
+) -> String {
+    if !max_width.is_finite() || max_width <= 0.0 {
+        return text.to_string();
+    }
+    let full = painter.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE);
+    if full.size().x <= max_width {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 1usize;
+    let mut hi = chars.len();
+    let mut best = String::from("…");
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let mut cand: String = chars[..mid].iter().collect();
+        cand.push('…');
+        let w = painter
+            .layout_no_wrap(cand.clone(), font.clone(), Color32::WHITE)
+            .size()
+            .x;
+        if w <= max_width {
+            best = cand;
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    best
+}
+
+/// Truncate `text` to at most `max_chars` Unicode scalar values, appending `"…"`
+/// when truncated.
+pub fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut iter = text.chars();
+    let mut out = String::new();
+    for _ in 0..max_chars {
+        match iter.next() {
+            Some(c) => out.push(c),
+            None => return text.to_string(),
+        }
+    }
+    if iter.next().is_some() {
+        out.pop();
+        out.push('…');
+        out
+    } else {
+        text.to_string()
+    }
+}
+
 /// Apply the global Foundations Map design system to the egui context.
 pub fn apply(ctx: &egui::Context) {
     // Install DejaVuSansMono as a fallback font so Unicode glyphs (arrows,

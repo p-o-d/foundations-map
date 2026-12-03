@@ -97,17 +97,17 @@ pub fn classify_live(kind: LiveObjectKind, macro_name: &str, owner: Option<&str>
     let m = macro_name.to_lowercase();
     match kind {
         LiveObjectKind::Station => {
-            if owner == Some("player") {
-                return IconId::PlayerStation;
-            }
+            // Check specific station roles BEFORE generic `PlayerStation` so
+            // player Wharfs, Shipyards, Trade stations, Defence platforms & HQs
+            // display their exact tactical role icon.
             if m.contains("wharf") || m.contains("shipyard") {
                 return IconId::WharfShipyard;
             }
-            if m.contains("defence") || m.contains("defense") {
-                return IconId::Defense;
-            }
             if m.contains("trading") || m.contains("tradestation") {
                 return IconId::Trading;
+            }
+            if m.contains("defence") || m.contains("defense") {
+                return IconId::Defense;
             }
             if m.contains("equip") || m.contains("dock") {
                 return IconId::EquipDock;
@@ -115,22 +115,39 @@ pub fn classify_live(kind: LiveObjectKind, macro_name: &str, owner: Option<&str>
             if m.contains("hq") || m.contains("admin") || m.contains("headquarter") {
                 return IconId::HQ;
             }
+            if owner == Some("player") {
+                return IconId::PlayerStation;
+            }
             if m.contains("factory") || m.contains("refinery") || m.contains("production") {
                 return IconId::Factory;
             }
             IconId::GenericStation
         }
-        _ if m.contains("trans") || m.contains("freight") || m.contains("miner") => {
+        // Keep XS drones & mass traffic as Small even when their macro mentions
+        // cargo/mining/repair roles.
+        LiveObjectKind::ShipExtraSmall => IconId::Small,
+        _ if m.contains("trans")
+            || m.contains("freight")
+            || m.contains("miner")
+            || m.contains("hauler")
+            || m.contains("cargo")
+            || m.contains("builder")
+            || m.contains("salvager")
+            || m.contains("tug")
+            || m.contains("supply") =>
+        {
             IconId::Transport
         }
         LiveObjectKind::ShipExtraLarge | LiveObjectKind::ShipLarge => IconId::Capital,
         LiveObjectKind::ShipMedium => IconId::Medium,
-        LiveObjectKind::ShipSmall | LiveObjectKind::ShipExtraSmall => IconId::Small,
+        LiveObjectKind::ShipSmall => IconId::Small,
     }
 }
 
-/// World-aware entity classifier that respects save-parsed `wharf_stations`,
-/// `shipyard_stations`, and `trade_stations` sets in addition to macro names.
+/// World-aware entity classifier that checks save-parsed `wharf_stations`,
+/// `shipyard_stations`, `trade_stations`, `defence_stations`, and
+/// `production_modules` in addition to macro names — checking specific station
+/// roles BEFORE generic `PlayerStation`.
 pub fn classify_live_entity(
     world: &World,
     eid: EntityId,
@@ -139,15 +156,41 @@ pub fn classify_live_entity(
     owner: Option<&str>,
 ) -> IconId {
     if matches!(kind, LiveObjectKind::Station) {
-        if owner == Some("player") {
-            return IconId::PlayerStation;
-        }
         if world.wharf_stations.contains(&eid) || world.shipyard_stations.contains(&eid) {
             return IconId::WharfShipyard;
         }
         if world.trade_stations.contains(&eid) {
             return IconId::Trading;
         }
+        if world.defence_stations.contains(&eid) {
+            return IconId::Defense;
+        }
+        let m = macro_name.to_lowercase();
+        if m.contains("wharf") || m.contains("shipyard") {
+            return IconId::WharfShipyard;
+        }
+        if m.contains("trading") || m.contains("tradestation") {
+            return IconId::Trading;
+        }
+        if m.contains("defence") || m.contains("defense") {
+            return IconId::Defense;
+        }
+        if m.contains("equip") || m.contains("dock") {
+            return IconId::EquipDock;
+        }
+        if m.contains("hq") || m.contains("admin") || m.contains("headquarter") {
+            return IconId::HQ;
+        }
+        if owner == Some("player") {
+            return IconId::PlayerStation;
+        }
+        if !world.production_modules.get(&eid).is_none_or(Vec::is_empty) {
+            return IconId::Factory;
+        }
+        if m.contains("factory") || m.contains("refinery") || m.contains("production") {
+            return IconId::Factory;
+        }
+        return IconId::GenericStation;
     }
     classify_live(kind, macro_name, owner)
 }
@@ -279,5 +322,80 @@ mod tests {
         for v in [IconId::Anomaly, IconId::ResourceZone] {
             assert_eq!(v.super_category(), SuperCategory::Static, "{:?}", v);
         }
+    }
+
+    #[test]
+    fn classify_live_entity_prioritizes_player_wharfs_defence_hq_and_prod_modules() {
+        let mut w = World::new();
+        w.wharf_stations.insert(1);
+        w.defence_stations.insert(2);
+        w.production_modules
+            .insert(3, vec!["prod_gen_energycells_macro".into()]);
+
+        // Player Wharf beats generic PlayerStation.
+        assert_eq!(
+            classify_live_entity(
+                &w,
+                1,
+                LiveObjectKind::Station,
+                "station_gen_factory_base_01_macro",
+                Some("player")
+            ),
+            IconId::WharfShipyard
+        );
+        // Player Defence Platform beats generic PlayerStation.
+        assert_eq!(
+            classify_live_entity(
+                &w,
+                2,
+                LiveObjectKind::Station,
+                "station_gen_factory_base_01_macro",
+                Some("player")
+            ),
+            IconId::Defense
+        );
+        // Player HQ beats generic PlayerStation.
+        assert_eq!(
+            classify_live_entity(
+                &w,
+                99,
+                LiveObjectKind::Station,
+                "station_pla_headquarters_base_01_macro",
+                Some("player")
+            ),
+            IconId::HQ
+        );
+        // NPC station with production_modules classifies as Factory even with generic macro.
+        assert_eq!(
+            classify_live_entity(
+                &w,
+                3,
+                LiveObjectKind::Station,
+                "station_mod_generic_01_macro",
+                Some("argon")
+            ),
+            IconId::Factory
+        );
+        // Broadened ship role heuristics & XS drone guard.
+        for mac in [
+            "ship_mod_l_hauler_01_macro",
+            "ship_mod_m_cargo_01_macro",
+            "ship_arg_xl_builder_01_macro",
+            "ship_rip_m_salvager_01_macro",
+        ] {
+            assert_eq!(
+                classify_live(LiveObjectKind::ShipLarge, mac, Some("argon")),
+                IconId::Transport,
+                "macro {mac} should classify as Transport"
+            );
+        }
+        assert_eq!(
+            classify_live(
+                LiveObjectKind::ShipExtraSmall,
+                "ship_gen_xs_cargodrone_01_a_macro",
+                Some("argon")
+            ),
+            IconId::Small
+        );
     }
 }

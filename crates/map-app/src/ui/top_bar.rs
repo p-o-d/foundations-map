@@ -44,6 +44,9 @@ pub struct TopBar {
     /// previous frame so clicking an option never dismisses the Settings popover.
     settings_locale_combo_was_open: bool,
     settings_was_open: bool,
+    /// Cached `search_universe` results keyed by `(query, snapshot_gen)`.
+    search_cache_key: (String, u64),
+    cached_search_hits: Vec<SearchHit>,
 }
 
 #[derive(Default)]
@@ -129,17 +132,57 @@ pub fn search_universe(
         }
     }
 
-    // 2. Live stations & ships (only when query >= 2 chars to keep snappy)
+    // 2. Live stations & ships (only when query >= 2 chars to keep snappy).
+    // Never break early at an arbitrary raw count — use bounded top-K retention
+    // across the full scan so exact ship codes and stations are never dropped
+    // behind hundreds of low-score ship substring matches.
     if let Some(world) = world
         && q.len() >= 2
     {
+        let player_fid = universe.faction_strings.get("player").copied();
+        let keep_k = limit.max(32);
+        let prune_at = keep_k * 4;
+        let mut entity_hits: Vec<SearchHit> = Vec::with_capacity(prune_at);
+        let mut min_kept_score: u8 = 0;
+
         for (&eid, &sector_id) in &world.sectors {
-            if world.parent_of(eid).is_some() {
-                continue;
+            let is_docked = world.parent_of(eid).is_some();
+            if is_docked {
+                let is_player =
+                    player_fid.is_some() && world.factions.get(&eid).copied() == player_fid;
+                if !is_player {
+                    continue;
+                }
             }
             let code = world.codes.get(&eid).map(String::as_str).unwrap_or("");
             let code_lc = code.to_lowercase();
-            let code_match = !code_lc.is_empty() && code_lc.contains(&q);
+            let code_exact = !code_lc.is_empty() && code_lc == q;
+            let code_match = code_exact || (!code_lc.is_empty() && code_lc.contains(&q));
+            let code_strong = code_match && q.len() >= 3;
+
+            let is_station = matches!(world.kinds.get(&eid), Some(LiveObjectKind::Station));
+            let is_wreck = world.wreck_entities.contains(&eid);
+
+            // Fast upper-bound score check: if we already have `keep_k` better
+            // hits and this entity cannot possibly beat `min_kept_score` via
+            // label match alone, skip resolving its full label.
+            let max_base: u8 = if code_exact {
+                98
+            } else if code_strong {
+                if is_station { 90 } else { 88 }
+            } else if is_station {
+                88
+            } else {
+                76
+            };
+            let max_possible_score = if is_wreck {
+                max_base.saturating_sub(if code_exact { 3 } else { 4 })
+            } else {
+                max_base
+            };
+            if entity_hits.len() >= keep_k && max_possible_score < min_kept_score {
+                continue;
+            }
 
             let label = crate::colors::resolve_entity_label_without_code(world, universe, eid);
             let label_lc = label.to_lowercase();
@@ -149,39 +192,73 @@ pub fn search_universe(
                 continue;
             }
 
-            let is_station = matches!(world.kinds.get(&eid), Some(LiveObjectKind::Station));
-            let score = if code_lc == q {
+            let base_score: u8 = if code_exact {
                 98
-            } else if code_match {
+            } else if code_strong {
+                if is_station { 90 } else { 88 }
+            } else if is_station && label_lc.starts_with(&q) {
                 88
-            } else if label_lc.starts_with(&q) {
-                if is_station { 84 } else { 76 }
+            } else if is_station && code_match {
+                80
             } else if is_station {
-                74
+                78
+            } else if label_lc.starts_with(&q) {
+                76
+            } else if code_match {
+                72
             } else {
                 62
             };
+            let score = if is_wreck {
+                base_score.saturating_sub(if code_exact { 3 } else { 4 })
+            } else if is_docked {
+                base_score.saturating_sub(1)
+            } else {
+                base_score
+            };
+
+            if entity_hits.len() >= keep_k && score < min_kept_score {
+                continue;
+            }
 
             let sec_name = universe
                 .sector(sector_id)
                 .map(|s| s.name.as_str())
                 .unwrap_or("Unknown Sector");
-            let f_col = world
-                .factions
-                .get(&eid)
-                .copied()
-                .map(|fid| crate::colors::faction_color(universe, fid))
-                .unwrap_or(theme::TEXT_MUTED);
-            let subtitle = if code.is_empty() {
-                sec_name.to_string()
+            let f_col = if is_wreck {
+                theme::WRECK_SLATE
             } else {
-                format!("{code} · {sec_name}")
+                world
+                    .factions
+                    .get(&eid)
+                    .copied()
+                    .map(|fid| crate::colors::faction_color(universe, fid))
+                    .unwrap_or(theme::TEXT_MUTED)
+            };
+            let mut sub_parts: Vec<&str> = Vec::with_capacity(3);
+            if !code.is_empty() {
+                sub_parts.push(code);
+            }
+            if is_docked {
+                sub_parts.push("Docked");
+            }
+            sub_parts.push(sec_name);
+            let subtitle = sub_parts.join(" · ");
+
+            let badge = if is_wreck {
+                "WRECK"
+            } else if is_station {
+                "STATION"
+            } else if is_docked {
+                "DOCKED"
+            } else {
+                "SHIP"
             };
 
-            hits.push(SearchHit {
+            entity_hits.push(SearchHit {
                 title: label,
                 subtitle,
-                badge: if is_station { "STATION" } else { "SHIP" },
+                badge,
                 accent: f_col,
                 target: SearchTarget::LiveEntity {
                     sector: sector_id,
@@ -191,11 +268,18 @@ pub fn search_universe(
                 rank_tie: 0,
             });
 
-            // Early cap on raw collection so typing "a" on 13k entities stays instant
-            if hits.len() > 250 {
-                break;
+            if entity_hits.len() >= prune_at {
+                entity_hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
+                entity_hits.truncate(keep_k);
+                min_kept_score = entity_hits.last().map(|h| h.score).unwrap_or(0);
             }
         }
+
+        if entity_hits.len() > keep_k {
+            entity_hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
+            entity_hits.truncate(keep_k);
+        }
+        hits.extend(entity_hits);
 
         // 2b. Ware Trade Search — stations actively Selling or Buying matching wares
         hits.extend(search_ware_trades(&q, universe, world));
@@ -273,11 +357,7 @@ fn search_ware_trades(q: &str, universe: &Universe, world: &World) -> Vec<Search
                 TradeDirection::Buy if offer.desired <= 0 => continue,
                 _ => {}
             }
-            let ware_display = universe
-                .ware_names
-                .get(&offer.ware_id)
-                .cloned()
-                .unwrap_or_else(|| title_case_ware(&offer.ware_id));
+            let ware_display = crate::colors::resolve_ware_name(universe, &offer.ware_id);
             let name_lc = ware_display.to_lowercase();
             let id_lc = offer.ware_id.to_lowercase();
 
@@ -378,21 +458,6 @@ fn search_ware_trades(q: &str, universe: &Universe, world: &World) -> Vec<Search
     out
 }
 
-fn title_case_ware(ware_id: &str) -> String {
-    ware_id
-        .split('_')
-        .filter(|s| !s.is_empty())
-        .map(|part| {
-            let mut ch = part.chars();
-            match ch.next() {
-                Some(first) => first.to_uppercase().chain(ch).collect::<String>(),
-                None => String::new(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 impl TopBar {
     /// Synchronize the editable directory draft inputs with the active paths.
     pub fn sync_path_drafts(
@@ -415,6 +480,7 @@ impl TopBar {
         universe: &Universe,
         world: Option<&World>,
         snapshot: Option<&SnapshotMeta>,
+        snapshot_gen: u64,
         snapshot_error: Option<&str>,
         loading: bool,
         in_3d_mode: bool,
@@ -885,14 +951,16 @@ impl TopBar {
                             });
                     }
 
-                    // Clickable Player Location button (full pill wide, compact ◎ icon narrow)
+                    // Clickable Player Location button (capped with "…" truncation so long modded
+                    // macro/sector names never crowd the top bar; full name on hover).
                     if !meta.player_location_name.is_empty() {
                         let loc_name = crate::colors::resolve_location_name(
                             &meta.player_location_name,
                             universe,
                         );
                         let loc_lbl = if show_player_label {
-                            format!("◎ {loc_name}")
+                            let short = theme::truncate_chars(&loc_name, 22);
+                            format!("◎ {short}")
                         } else {
                             "◎".to_string()
                         };
@@ -947,9 +1015,16 @@ impl TopBar {
 
         let screen = ui.ctx().content_rect();
 
-        // ── Floating Omni-Search Results Popover ──────────────────────────
+        // ── Floating Omni-Search Results Popover (cached by `(query, snapshot_gen)`) ──
         if self.search_open && !self.search_text.trim().is_empty() {
-            let hits = search_universe(&self.search_text, universe, world, 16);
+            if self.search_cache_key.0 != self.search_text
+                || self.search_cache_key.1 != snapshot_gen
+            {
+                self.cached_search_hits = search_universe(&self.search_text, universe, world, 16);
+                self.search_cache_key = (self.search_text.clone(), snapshot_gen);
+            }
+            let hits = &self.cached_search_hits;
+            let mut enter_selected: Option<SearchTarget> = None;
             if !hits.is_empty() {
                 if self.search_cursor >= hits.len() {
                     self.search_cursor = 0;
@@ -965,10 +1040,7 @@ impl TopBar {
                     };
                 }
                 if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    resp.search_selected = Some(hits[self.search_cursor].target.clone());
-                    self.search_open = false;
-                    self.search_text.clear();
-                    ui.memory_mut(|m| m.surrender_focus(search_id));
+                    enter_selected = Some(hits[self.search_cursor].target.clone());
                 }
             }
 
@@ -980,6 +1052,8 @@ impl TopBar {
             let popup_pos = Pos2::new(pop_x, search_rect.bottom() + 6.0);
             let max_scroll_h = (screen.bottom() - popup_pos.y - 28.0).clamp(160.0, 380.0);
 
+            let mut next_cursor = self.search_cursor;
+            let mut click_selected: Option<SearchTarget> = None;
             let area_resp = egui::Area::new(egui::Id::unique("omni-search-popover"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(popup_pos)
@@ -1067,12 +1141,12 @@ impl TopBar {
                                                 });
                                             let click = row.response.interact(Sense::click());
                                             if click.hovered() {
-                                                self.search_cursor = idx;
+                                                next_cursor = idx;
                                                 ui.ctx().set_cursor_icon(
                                                     egui::CursorIcon::PointingHand,
                                                 );
                                             }
-                                            if idx == self.search_cursor || click.hovered() {
+                                            if idx == next_cursor || click.hovered() {
                                                 ui.painter().set(
                                                     bg_idx,
                                                     egui::Shape::Rect(
@@ -1087,16 +1161,21 @@ impl TopBar {
                                                 );
                                             }
                                             if click.clicked() {
-                                                resp.search_selected = Some(hit.target.clone());
-                                                self.search_open = false;
-                                                self.search_text.clear();
-                                                ui.memory_mut(|m| m.surrender_focus(search_id));
+                                                click_selected = Some(hit.target.clone());
                                             }
                                         }
                                     });
                             }
                         });
                 });
+
+            self.search_cursor = next_cursor;
+            if let Some(target) = click_selected.or(enter_selected) {
+                resp.search_selected = Some(target);
+                self.search_open = false;
+                self.search_text.clear();
+                ui.memory_mut(|m| m.surrender_focus(search_id));
+            }
 
             // Close popover on click outside search bar & popover
             if ui.input(|i| i.pointer.any_click())
@@ -1826,5 +1905,122 @@ mod tests {
         assert_eq!(format_age(now - Duration::from_secs(120)), "2m ago");
         assert_eq!(format_age(now - Duration::from_secs(2 * 3600)), "2h ago");
         assert_eq!(format_age(now - Duration::from_secs(3 * 86400)), "3d ago");
+    }
+
+    #[test]
+    fn search_universe_top_k_preserves_exact_code_and_stations_among_1000_plus_ships() {
+        use map_domain::ids::FactionId;
+        let mut u = Universe::default();
+        u.faction_strings.insert("player".into(), FactionId(1));
+        u.sectors.push(Sector {
+            id: SectorId(1),
+            name: "Modded Expanse".into(),
+            map_position: glam::Vec2::ZERO,
+            faction: None,
+            static_objects: vec![],
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+        });
+
+        let mut w = World::new();
+        // Insert 1,200 ships that all contain "ar" in their name so an old early-break
+        // at 250 hits would have missed the exact code match and stations inserted later.
+        for i in 1..=1_200u64 {
+            w.insert_entity(
+                i,
+                format!("Argon Freighter {i}"),
+                LiveObjectKind::ShipMedium,
+                None,
+                glam::Vec3::ZERO,
+                SectorId(1),
+                None,
+                Some(format!("ARG-{i:04}")),
+            );
+        }
+        // Exact ship code match inserted after the 1,200 generic ships.
+        w.insert_entity(
+            2_000,
+            "Scout".into(),
+            LiveObjectKind::ShipSmall,
+            None,
+            glam::Vec3::ZERO,
+            SectorId(1),
+            None,
+            Some("AR".into()),
+        );
+        // Station starting with "AR" inserted after the 1,200 generic ships.
+        w.insert_entity(
+            2_001,
+            "AR Core Shipyard".into(),
+            LiveObjectKind::Station,
+            None,
+            glam::Vec3::ZERO,
+            SectorId(1),
+            None,
+            Some("SHP-001".into()),
+        );
+        // Wreck entity should carry "WRECK" badge.
+        w.insert_entity(
+            2_002,
+            "Wrecked Destroyer".into(),
+            LiveObjectKind::ShipLarge,
+            None,
+            glam::Vec3::ZERO,
+            SectorId(1),
+            None,
+            Some("WRK-001".into()),
+        );
+        w.wreck_entities.insert(2_002);
+        // Docked player ship is searchable, while docked NPC ship is skipped.
+        w.insert_entity(
+            2_003,
+            "Player Yacht".into(),
+            LiveObjectKind::ShipSmall,
+            Some(FactionId(1)),
+            glam::Vec3::ZERO,
+            SectorId(1),
+            Some(2_001),
+            Some("PLY-777".into()),
+        );
+        w.insert_entity(
+            2_004,
+            "NPC Docked Shuttle".into(),
+            LiveObjectKind::ShipSmall,
+            Some(FactionId(2)),
+            glam::Vec3::ZERO,
+            SectorId(1),
+            Some(2_001),
+            Some("NPC-888".into()),
+        );
+
+        let hits = search_universe("ar", &u, Some(&w), 16);
+        assert!(
+            hits.iter().any(|h| h.target
+                == SearchTarget::LiveEntity {
+                    sector: SectorId(1),
+                    entity: 2_000
+                }),
+            "exact ship code 'AR' must not be dropped among 1,200+ matching ships"
+        );
+        assert!(
+            hits.iter().any(|h| h.target
+                == SearchTarget::LiveEntity {
+                    sector: SectorId(1),
+                    entity: 2_001
+                }),
+            "station 'AR Core Shipyard' must not be dropped among 1,200+ matching ships"
+        );
+
+        let wreck_hits = search_universe("WRK-001", &u, Some(&w), 8);
+        assert_eq!(wreck_hits.len(), 1);
+        assert_eq!(wreck_hits[0].badge, "WRECK");
+
+        let docked_player = search_universe("PLY-777", &u, Some(&w), 8);
+        assert_eq!(docked_player.len(), 1);
+        assert_eq!(docked_player[0].badge, "DOCKED");
+
+        let docked_npc = search_universe("NPC-888", &u, Some(&w), 8);
+        assert!(docked_npc.is_empty());
     }
 }
