@@ -1,0 +1,145 @@
+name: Publish to Nexus Mods
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: GitHub Release tag to publish (e.g. v0.2.0)
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing GitHub Release tag to upload to Nexus Mods (e.g. v0.2.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  upload:
+    name: upload to nexus mods
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Nexus Mods configuration
+        id: cfg
+        env:
+          NEXUSMODS_API_KEY: ${{ secrets.NEXUSMODS_API_KEY }}
+          WIN_FILE_ID: ${{ vars.NEXUSMODS_WINDOWS_FILE_ID }}
+          LINUX_FILE_ID: ${{ vars.NEXUSMODS_LINUX_FILE_ID }}
+        run: |
+          if [ -z "$NEXUSMODS_API_KEY" ]; then
+            echo "::notice::NEXUSMODS_API_KEY secret is not set; skipping Nexus Mods upload."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$WIN_FILE_ID" ] && [ -z "$LINUX_FILE_ID" ]; then
+            echo "::notice::Neither NEXUSMODS_WINDOWS_FILE_ID nor NEXUSMODS_LINUX_FILE_ID variable is set; skipping Nexus Mods upload."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+          echo "has_win=$([ -n "$WIN_FILE_ID" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "has_linux=$([ -n "$LINUX_FILE_ID" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Download release binaries and build archives
+        id: meta
+        if: steps.cfg.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          HAS_WIN: ${{ steps.cfg.outputs.has_win }}
+          HAS_LINUX: ${{ steps.cfg.outputs.has_linux }}
+          MOD_ID: ${{ vars.NEXUSMODS_MOD_ID }}
+        run: |
+          VERSION="${TAG#v}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+          mkdir -p staging/win staging/linux release
+
+          if [ "$HAS_WIN" = "true" ]; then
+            gh release download "$TAG" \
+              --repo "${{ github.repository }}" \
+              --pattern "foundations-map-windows-x86_64.exe" \
+              --output staging/win/foundations-map.exe
+            (cd staging/win && zip -9 -r "../../release/foundations-map-${VERSION}-windows-x86_64.zip" foundations-map.exe)
+          fi
+
+          if [ "$HAS_LINUX" = "true" ]; then
+            gh release download "$TAG" \
+              --repo "${{ github.repository }}" \
+              --pattern "foundations-map-linux-x86_64" \
+              --output staging/linux/foundations-map
+            chmod +x staging/linux/foundations-map
+            (cd staging/linux && zip -9 -r "../../release/foundations-map-${VERSION}-linux-x86_64.zip" foundations-map)
+          fi
+
+          CHANGELOG=""
+          if [ -n "$MOD_ID" ]; then
+            CHANGELOG="$(gh release view "$TAG" --repo "${{ github.repository }}" --json body --jq .body || true)"
+          fi
+
+          # Attach changelog and update_mod_version to the primary upload only
+          # (Windows if configured, otherwise Linux) to avoid duplicate entries.
+          if [ "$HAS_WIN" = "true" ] && [ -n "$MOD_ID" ] && [ -n "$CHANGELOG" ]; then
+            {
+              echo "win_changelog<<EOF_NEXUS_CHANGELOG_9F3A"
+              printf '%s\n' "$CHANGELOG"
+              echo "EOF_NEXUS_CHANGELOG_9F3A"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "win_changelog=" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ "$HAS_WIN" != "true" ] && [ -n "$MOD_ID" ]; then
+            echo "linux_mod_id=${MOD_ID}" >> "$GITHUB_OUTPUT"
+            if [ -n "$CHANGELOG" ]; then
+              {
+                echo "linux_changelog<<EOF_NEXUS_CHANGELOG_9F3A"
+                printf '%s\n' "$CHANGELOG"
+                echo "EOF_NEXUS_CHANGELOG_9F3A"
+              } >> "$GITHUB_OUTPUT"
+            else
+              echo "linux_changelog=" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "linux_mod_id=" >> "$GITHUB_OUTPUT"
+            echo "linux_changelog=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload Windows archive to Nexus Mods
+        if: steps.cfg.outputs.enabled == 'true' && steps.cfg.outputs.has_win == 'true'
+        uses: Nexus-Mods/upload-action@v1.0.0-beta.11
+        with:
+          api_key: ${{ secrets.NEXUSMODS_API_KEY }}
+          file_id: ${{ vars.NEXUSMODS_WINDOWS_FILE_ID }}
+          filename: release/foundations-map-${{ steps.meta.outputs.version }}-windows-x86_64.zip
+          version: ${{ steps.meta.outputs.version }}
+          display_name: Foundations Map (Windows x86_64)
+          description: Standalone Windows x86_64 release v${{ steps.meta.outputs.version }}. Extract and run foundations-map.exe.
+          category: ${{ vars.NEXUSMODS_WINDOWS_CATEGORY || 'main' }}
+          archive_existing_version: 'true'
+          allow_mod_manager_download: 'false'
+          primary_mod_manager_download: 'false'
+          update_mod_version: 'true'
+          mod_id: ${{ vars.NEXUSMODS_MOD_ID }}
+          changelog: ${{ steps.meta.outputs.win_changelog }}
+
+      - name: Upload Linux archive to Nexus Mods
+        if: steps.cfg.outputs.enabled == 'true' && steps.cfg.outputs.has_linux == 'true'
+        uses: Nexus-Mods/upload-action@v1.0.0-beta.11
+        with:
+          api_key: ${{ secrets.NEXUSMODS_API_KEY }}
+          file_id: ${{ vars.NEXUSMODS_LINUX_FILE_ID }}
+          filename: release/foundations-map-${{ steps.meta.outputs.version }}-linux-x86_64.zip
+          version: ${{ steps.meta.outputs.version }}
+          display_name: Foundations Map (Linux x86_64)
+          description: Standalone Linux x86_64 release v${{ steps.meta.outputs.version }}. Extract and run ./foundations-map.
+          category: ${{ vars.NEXUSMODS_LINUX_CATEGORY || 'main' }}
+          archive_existing_version: 'true'
+          allow_mod_manager_download: 'false'
+          primary_mod_manager_download: 'false'
+          update_mod_version: ${{ steps.cfg.outputs.has_win == 'true' && 'false' || 'true' }}
+          mod_id: ${{ steps.meta.outputs.linux_mod_id }}
+          changelog: ${{ steps.meta.outputs.linux_changelog }}
