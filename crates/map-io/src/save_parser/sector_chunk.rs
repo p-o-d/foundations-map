@@ -58,13 +58,21 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                 let tag_name = e.name();
                 match tag_name.as_ref() {
                     "connection" => {
-                        let conn_name = attr_str(e, "connection").map(|s| s.to_lowercase());
+                        // Gates live directly under sectors/zones (never inside ships/stations).
+                        // Skipping attribute allocation when inside an entity avoids millions of
+                        // temporary Strings on turret/shield/engine/dock `<connection>` tags.
+                        let conn_name = if stack.is_empty() {
+                            attr_str(e, "connection").map(|s| s.to_lowercase())
+                        } else {
+                            None
+                        };
                         conn_stack.push(conn_name);
                     }
                     "component" => {
                         comp_depth += 1;
-                        let class_lc = attr_str(e, "class").map(|s| s.to_ascii_lowercase());
-                        let is_zone = class_lc.as_deref() == Some("zone");
+                        let class_raw = attr_raw_str(e, "class");
+                        let class_ref = class_raw.as_deref();
+                        let is_zone = class_ref.is_some_and(|c| c.eq_ignore_ascii_case("zone"));
                         let zone_macro = if is_zone {
                             attr_str(e, "macro")
                                 .map(|m| m.to_lowercase())
@@ -79,12 +87,14 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                             is_zone,
                             zone_macro,
                         });
-                        if class_lc.as_deref() == Some("gate") && pending_gate.is_none() {
+                        if class_ref.is_some_and(|c| c.eq_ignore_ascii_case("gate"))
+                            && pending_gate.is_none()
+                        {
                             let gate_conn = conn_stack
                                 .last()
                                 .and_then(|c| c.clone())
                                 .unwrap_or_default();
-                            let gate_id = attr_str(e, "id")
+                            let gate_id = attr_raw_str(e, "id")
                                 .and_then(|s| parse_entity_id(&s))
                                 .unwrap_or(0);
                             if !gate_conn.is_empty() || gate_id != 0 {
@@ -101,14 +111,18 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                                 });
                             }
                         }
-                        if let Some(p) = build_pending(e, comp_depth, stack.last().map(|sp| sp.id))
-                        {
+                        if let Some(p) = build_pending_with_class(
+                            e,
+                            class_ref,
+                            comp_depth,
+                            stack.last().map(|sp| sp.id),
+                        ) {
                             stack.push(p);
                         } else if let Some(station) = stack
                             .last_mut()
                             .filter(|p| p.kind == LiveObjectKind::Station)
                         {
-                            apply_station_subcomponent(station, class_lc.as_deref(), e);
+                            apply_station_subcomponent(station, class_ref, e);
                         }
                     }
                     "object" => {
@@ -155,13 +169,14 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                 let tag_name = e.name();
                 match tag_name.as_ref() {
                     "component" => {
-                        let class_lc = attr_str(e, "class").map(|s| s.to_ascii_lowercase());
-                        if class_lc.as_deref() == Some("gate") {
+                        let class_raw = attr_raw_str(e, "class");
+                        let class_ref = class_raw.as_deref();
+                        if class_ref.is_some_and(|c| c.eq_ignore_ascii_case("gate")) {
                             let gate_conn = conn_stack
                                 .last()
                                 .and_then(|c| c.clone())
                                 .unwrap_or_default();
-                            let gate_id = attr_str(e, "id")
+                            let gate_id = attr_raw_str(e, "id")
                                 .and_then(|s| parse_entity_id(&s))
                                 .unwrap_or(0);
                             if !gate_conn.is_empty() || gate_id != 0 {
@@ -184,9 +199,12 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                                     },
                                 });
                             }
-                        } else if let Some(p) =
-                            build_pending(e, comp_depth + 1, stack.last().map(|sp| sp.id))
-                        {
+                        } else if let Some(p) = build_pending_with_class(
+                            e,
+                            class_ref,
+                            comp_depth + 1,
+                            stack.last().map(|sp| sp.id),
+                        ) {
                             let (position, zone_macro, zone_has_save_offset) =
                                 resolve_comp_position(&comp_stack);
                             out.push(pending_to_record(
@@ -200,7 +218,7 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                             .last_mut()
                             .filter(|p| p.kind == LiveObjectKind::Station)
                         {
-                            apply_station_subcomponent(station, class_lc.as_deref(), e);
+                            apply_station_subcomponent(station, class_ref, e);
                         }
                     }
                     "object" => {
@@ -423,37 +441,41 @@ fn apply_position_attrs(
         && elem_depth == od + 1
         && frame.offset.is_none()
     {
-        let x = attr_f32(e, "x").unwrap_or(0.0);
-        let y = attr_f32(e, "y").unwrap_or(0.0);
-        let z = attr_f32(e, "z").unwrap_or(0.0);
+        let (mut x, mut y, mut z) = (0.0f32, 0.0f32, 0.0f32);
+        for attr in e.attributes().filter_map(Result::ok) {
+            match attr.key.as_ref() {
+                "x" => x = attr.value.parse::<f32>().unwrap_or(0.0),
+                "y" => y = attr.value.parse::<f32>().unwrap_or(0.0),
+                "z" => z = attr.value.parse::<f32>().unwrap_or(0.0),
+                _ => {}
+            }
+        }
         // X4 stores positions in metres; convert to km.
         frame.offset = Some(Vec3::new(x / 1000.0, y / 1000.0, z / 1000.0));
         frame.has_explicit_offset = true;
     }
 }
 
-fn apply_station_subcomponent(station: &mut Pending, class_lc: Option<&str>, e: &BytesStart<'_>) {
-    match class_lc {
-        Some("buildmodule") => {
-            if let Some(mac) = attr_str(e, "macro") {
-                let mac_lc = mac.to_lowercase();
-                let (w, s) = build_module_kind_with_class(&mac_lc, true);
-                station.is_wharf |= w;
-                station.is_shipyard |= s;
+fn apply_station_subcomponent(station: &mut Pending, class_raw: Option<&str>, e: &BytesStart<'_>) {
+    let Some(class) = class_raw else {
+        return;
+    };
+    if class.eq_ignore_ascii_case("buildmodule") {
+        if let Some(mac) = attr_raw_str(e, "macro") {
+            let mac_lc = mac.to_lowercase();
+            let (w, s) = build_module_kind_with_class(&mac_lc, true);
+            station.is_wharf |= w;
+            station.is_shipyard |= s;
+        }
+    } else if class.eq_ignore_ascii_case("production") {
+        if let Some(mac) = attr_raw_str(e, "macro") {
+            let mac_lc = mac.to_lowercase();
+            if !mac_lc.is_empty() && !station.production_module_macros.contains(&mac_lc) {
+                station.production_module_macros.push(mac_lc);
             }
         }
-        Some("production") => {
-            if let Some(mac) = attr_str(e, "macro") {
-                let mac_lc = mac.to_lowercase();
-                if !mac_lc.is_empty() && !station.production_module_macros.contains(&mac_lc) {
-                    station.production_module_macros.push(mac_lc);
-                }
-            }
-        }
-        Some("defencemodule") => {
-            station.is_defence = true;
-        }
-        _ => {}
+    } else if class.eq_ignore_ascii_case("defencemodule") {
+        station.is_defence = true;
     }
 }
 
@@ -599,21 +621,31 @@ fn has_size_token(macro_lc: &str, token: &str) -> bool {
         .any(|part| part == token)
 }
 
-fn build_pending(e: &BytesStart<'_>, depth: u32, parent_id: Option<EntityId>) -> Option<Pending> {
-    let class = attr_str(e, "class")?;
-    let class_lc = class.to_ascii_lowercase();
-    let kind = match class_lc.as_str() {
-        "station" => LiveObjectKind::Station,
-        "ship_xs" => LiveObjectKind::ShipExtraSmall,
-        "ship_s" => LiveObjectKind::ShipSmall,
-        "ship_m" => LiveObjectKind::ShipMedium,
-        "ship_l" => LiveObjectKind::ShipLarge,
-        "ship_xl" => LiveObjectKind::ShipExtraLarge,
-        _ => return None,
+fn build_pending_with_class(
+    e: &BytesStart<'_>,
+    class_raw: Option<&str>,
+    depth: u32,
+    parent_id: Option<EntityId>,
+) -> Option<Pending> {
+    let class = class_raw?;
+    let kind = if class.eq_ignore_ascii_case("station") {
+        LiveObjectKind::Station
+    } else if class.eq_ignore_ascii_case("ship_xs") {
+        LiveObjectKind::ShipExtraSmall
+    } else if class.eq_ignore_ascii_case("ship_s") {
+        LiveObjectKind::ShipSmall
+    } else if class.eq_ignore_ascii_case("ship_m") {
+        LiveObjectKind::ShipMedium
+    } else if class.eq_ignore_ascii_case("ship_l") {
+        LiveObjectKind::ShipLarge
+    } else if class.eq_ignore_ascii_case("ship_xl") {
+        LiveObjectKind::ShipExtraLarge
+    } else {
+        return None;
     };
-    let id_str = attr_str(e, "id")?;
+    let id_str = attr_raw_str(e, "id")?;
     let id = parse_entity_id(&id_str)?;
-    let macro_name = attr_str(e, "macro").unwrap_or_else(|| class.clone());
+    let macro_name = attr_str(e, "macro").unwrap_or_else(|| class.to_string());
     let code = attr_str(e, "code").filter(|s| !s.is_empty());
     let owner = attr_str(e, "owner").filter(|s| !s.is_empty());
     let name_attr = attr_str(e, "name").filter(|s| !s.is_empty());
@@ -671,50 +703,66 @@ fn parse_entity_id(s: &str) -> Option<EntityId> {
     u64::from_str_radix(inner, 16).ok()
 }
 
+fn attr_raw_str<'a>(e: &'a BytesStart<'a>, name: &str) -> Option<std::borrow::Cow<'a, str>> {
+    e.attributes()
+        .filter_map(Result::ok)
+        .find(|a| a.key.as_ref() == name)
+        .map(|a| a.value)
+}
+
 fn attr_str(e: &BytesStart<'_>, name: &str) -> Option<String> {
     e.attributes()
         .filter_map(Result::ok)
         .find(|a| a.key.as_ref() == name)
         .map(|a| {
-            a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                .map(std::borrow::Cow::into_owned)
-                .unwrap_or_else(|_| a.value.into_owned())
+            if a.value.contains('&') {
+                a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                    .map(std::borrow::Cow::into_owned)
+                    .unwrap_or_else(|_| a.value.into_owned())
+            } else {
+                a.value.into_owned()
+            }
         })
 }
 
-fn attr_f32(e: &BytesStart<'_>, name: &str) -> Option<f32> {
-    e.attributes()
-        .filter_map(Result::ok)
-        .find(|a| a.key.as_ref() == name)
-        .and_then(|a| a.value.parse::<f32>().ok())
-}
-
-fn attr_i64(e: &BytesStart<'_>, name: &str) -> Option<i64> {
-    let attr = e
-        .attributes()
-        .filter_map(Result::ok)
-        .find(|a| a.key.as_ref() == name)?;
-    let s = attr.value.as_ref();
+fn parse_i64_attr(s: &str) -> i64 {
     s.parse::<i64>()
         .ok()
         .or_else(|| s.parse::<f64>().ok().map(|f| f.round() as i64))
+        .unwrap_or(0)
 }
 
 fn build_offer(e: &BytesStart<'_>) -> Option<TradeOffer> {
     use map_domain::world::TradeDirection;
     // Real X4 data emits exactly one of buyer= / seller=; if somehow both,
     // buyer wins (we never observed this in saves).
-    let direction = if attr_str(e, "buyer").is_some() {
+    let mut has_buyer = false;
+    let mut has_seller = false;
+    let mut ware_id: Option<String> = None;
+    let mut price: i64 = 0;
+    let mut amount: i64 = 0;
+    let mut desired: i64 = 0;
+
+    for attr in e.attributes().filter_map(Result::ok) {
+        match attr.key.as_ref() {
+            "buyer" => has_buyer = true,
+            "seller" => has_seller = true,
+            "ware" => ware_id = Some(attr.value.to_lowercase()),
+            "price" => price = parse_i64_attr(&attr.value),
+            "amount" => amount = parse_i64_attr(&attr.value),
+            "desired" => desired = parse_i64_attr(&attr.value),
+            _ => {}
+        }
+    }
+
+    let direction = if has_buyer {
         TradeDirection::Buy
-    } else if attr_str(e, "seller").is_some() {
+    } else if has_seller {
         TradeDirection::Sell
     } else {
         return None;
     };
-    let ware_id = attr_str(e, "ware")?.to_lowercase();
-    let price = attr_i64(e, "price").unwrap_or(0);
-    let amount = attr_i64(e, "amount").unwrap_or(0);
-    let desired = attr_i64(e, "desired").unwrap_or(0);
+    let ware_id = ware_id?;
     Some(TradeOffer {
         ware_id,
         direction,

@@ -1066,7 +1066,7 @@ fn steam_language_to_locale_id(lang: &str) -> u32 {
 /// Returns IDs sorted ascending, deduped.
 /// Empty Vec if the game dir has no locale files or cannot be read.
 pub fn list_available_locales(game_dir: &Path) -> Vec<u32> {
-    let vfs = crate::vfs::VfsIndex::build(game_dir, None, None);
+    let vfs = crate::vfs::VfsIndex::build_xml_only(game_dir, None, None);
     let paths = vfs.list_paths_matching("t/", ".xml");
     let mut ids: Vec<u32> = Vec::new();
     for path in paths {

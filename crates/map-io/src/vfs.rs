@@ -151,6 +151,26 @@ pub struct VfsIndex {
 /// Normalize an X4 internal VFS path to lowercase ASCII with `/` separators and
 /// no leading `/` or `./`.
 pub fn normalize_vfs_path(path: &str) -> String {
+    // Fast path: already normalized (no leading `/` or `./`, no `\`, no `//`, no ASCII uppercase).
+    let bytes = path.as_bytes();
+    if !bytes.is_empty()
+        && bytes[0] != b'/'
+        && !(bytes.len() >= 2 && bytes[0] == b'.' && (bytes[1] == b'/' || bytes[1] == b'\\'))
+    {
+        let mut already_clean = true;
+        let mut prev_slash = false;
+        for &b in bytes {
+            if b == b'\\' || b.is_ascii_uppercase() || (b == b'/' && prev_slash) {
+                already_clean = false;
+                break;
+            }
+            prev_slash = b == b'/';
+        }
+        if already_clean {
+            return path.to_string();
+        }
+    }
+
     let replaced = path.replace('\\', "/");
     let mut s = replaced.as_str();
     loop {
@@ -201,12 +221,9 @@ pub(crate) struct CatIndexEntry {
     pub size: u64,
 }
 
-/// Parse one raw byte line from a `.cat` file:
-/// `<internal/path> <size> <timestamp> <md5hash>` -> `(normalized_path, size)`.
-///
-/// Handles trailing ASCII whitespace, Windows backslashes, spaces in filenames,
-/// and non-UTF8 bytes (decoded lossily).
-pub(crate) fn parse_cat_line_bytes(raw_line: &[u8]) -> Option<(String, u64)> {
+/// Zero-allocation raw byte parser for one `.cat` line:
+/// `<internal/path> <size> <timestamp> <md5hash>` -> `(raw_path_bytes, size)`.
+fn parse_cat_line_raw_bytes(raw_line: &[u8]) -> Option<(&[u8], u64)> {
     let trimmed = trim_end_ascii_whitespace(raw_line);
     if trimmed.is_empty() {
         return None;
@@ -228,13 +245,7 @@ pub(crate) fn parse_cat_line_bytes(raw_line: &[u8]) -> Option<(String, u64)> {
 
     let size_str = std::str::from_utf8(size_tok).ok()?;
     let size = size_str.parse::<u64>().ok()?;
-
-    let raw_path = String::from_utf8_lossy(path_bytes);
-    let norm = normalize_vfs_path(&raw_path);
-    if norm.is_empty() {
-        return None;
-    }
-    Some((norm, size))
+    Some((path_bytes, size))
 }
 
 fn trim_end_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
@@ -268,6 +279,14 @@ fn split_last_ascii_whitespace_token(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
 /// Strips UTF-8 BOM, parses raw bytes line-by-line, tracks cumulative byte
 /// offsets, and filters out any entry whose `offset + size > dat_len`.
 pub(crate) fn parse_cat_entries(cat_path: &Path, dat_path: &Path) -> Vec<CatIndexEntry> {
+    parse_cat_entries_filtered(cat_path, dat_path, false)
+}
+
+fn parse_cat_entries_filtered(
+    cat_path: &Path,
+    dat_path: &Path,
+    xml_only: bool,
+) -> Vec<CatIndexEntry> {
     let Ok(dat_meta) = std::fs::metadata(dat_path) else {
         return Vec::new();
     };
@@ -279,23 +298,36 @@ pub(crate) fn parse_cat_entries(cat_path: &Path, dat_path: &Path) -> Vec<CatInde
     let Ok(raw) = std::fs::read(cat_path) else {
         return Vec::new();
     };
-    parse_cat_bytes(&raw, dat_len)
+    parse_cat_bytes_filtered(&raw, dat_len, xml_only)
 }
 
 /// Pure byte-slice `.cat` parser (separated for unit testing).
+#[cfg(test)]
 pub(crate) fn parse_cat_bytes(raw: &[u8], dat_len: u64) -> Vec<CatIndexEntry> {
+    parse_cat_bytes_filtered(raw, dat_len, false)
+}
+
+fn parse_cat_bytes_filtered(raw: &[u8], dat_len: u64, xml_only: bool) -> Vec<CatIndexEntry> {
     let body = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
     let mut entries = Vec::new();
     let mut offset: u64 = 0;
 
     for line in body.split(|&b| b == b'\n') {
-        let Some((path, size)) = parse_cat_line_bytes(line) else {
+        let Some((path_bytes, size)) = parse_cat_line_raw_bytes(line) else {
             continue;
         };
-        if let Some(end) = offset.checked_add(size)
+        let keep = !xml_only
+            || (path_bytes.len() >= 4
+                && path_bytes[path_bytes.len() - 4..].eq_ignore_ascii_case(b".xml"));
+        if keep
+            && let Some(end) = offset.checked_add(size)
             && end <= dat_len
         {
-            entries.push(CatIndexEntry { path, offset, size });
+            let raw_path = String::from_utf8_lossy(path_bytes);
+            let path = normalize_vfs_path(&raw_path);
+            if !path.is_empty() {
+                entries.push(CatIndexEntry { path, offset, size });
+            }
         }
         offset = offset.saturating_add(size);
     }
@@ -714,6 +746,7 @@ fn walk_loose_files(
     root_dir: &Path,
     prefix: &str,
     skip_cat_dat_and_root_content: bool,
+    xml_only: bool,
 ) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
@@ -722,6 +755,7 @@ fn walk_loose_files(
         root_dir,
         prefix,
         skip_cat_dat_and_root_content,
+        xml_only,
         &mut visited_dirs,
         &mut out,
     );
@@ -733,6 +767,7 @@ fn walk_loose_files_rec(
     current_dir: &Path,
     prefix: &str,
     skip_cat_dat_and_root_content: bool,
+    xml_only: bool,
     visited_dirs: &mut HashSet<PathBuf>,
     out: &mut Vec<(String, PathBuf)>,
 ) {
@@ -755,10 +790,20 @@ fn walk_loose_files_rec(
                 &path,
                 prefix,
                 skip_cat_dat_and_root_content,
+                xml_only,
                 visited_dirs,
                 out,
             );
         } else if path.is_file() {
+            if xml_only {
+                let is_xml = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("xml"));
+                if !is_xml {
+                    continue;
+                }
+            }
             let Ok(rel) = path.strip_prefix(base_root) else {
                 continue;
             };
@@ -798,17 +843,49 @@ impl VfsIndex {
         profile_dir: Option<&Path>,
         active_extensions: Option<&[String]>,
     ) -> Self {
+        Self::build_inner(game_dir, profile_dir, active_extensions, false)
+    }
+
+    /// Build an immutable mod-aware VFS index restricted to `.xml` files.
+    ///
+    /// Preserves exact byte offsets across every `.cat` entry (including non-XML
+    /// payloads) while skipping String allocation, hashing, and sorting for the
+    /// ~98% of X4 archive entries that are binary meshes, textures, or audio.
+    pub fn build_xml_only(
+        game_dir: &Path,
+        profile_dir: Option<&Path>,
+        active_extensions: Option<&[String]>,
+    ) -> Self {
+        Self::build_inner(game_dir, profile_dir, active_extensions, true)
+    }
+
+    fn build_inner(
+        game_dir: &Path,
+        profile_dir: Option<&Path>,
+        active_extensions: Option<&[String]>,
+        xml_only: bool,
+    ) -> Self {
         let mut dat_paths: Vec<PathBuf> = Vec::new();
         let mut base_files: HashMap<String, BaseEntry> = HashMap::new();
 
-        // 1. Base game numbered `.cat`/`.dat` archives (`^(\d+)\.cat$`, numeric order).
-        for (cat_path, dat_path) in enumerate_cat_pairs(game_dir, "") {
-            let entries = parse_cat_entries(&cat_path, &dat_path);
+        // 1. Base game numbered `.cat`/`.dat` archives (`^(\d+)\.cat$`, numeric order) —
+        //    read & parse `.cat` indexes in parallel, then merge in strict numeric order.
+        let base_cat_pairs = enumerate_cat_pairs(game_dir, "");
+        let parsed_base_cats: Vec<(PathBuf, Vec<CatIndexEntry>)> = base_cat_pairs
+            .into_par_iter()
+            .map(|(cat_path, dat_path)| {
+                let entries = parse_cat_entries_filtered(&cat_path, &dat_path, xml_only);
+                (dat_path, entries)
+            })
+            .collect();
+
+        for (dat_path, entries) in parsed_base_cats {
             if entries.is_empty() {
                 continue;
             }
             let dat_id = dat_paths.len();
             dat_paths.push(dat_path);
+            base_files.reserve(entries.len());
             for entry in entries {
                 base_files.insert(
                     entry.path,
@@ -827,7 +904,8 @@ impl VfsIndex {
         // 2. Optional loose files in base `game_dir` subdirectories.
         for &subdir_name in BASE_LOOSE_SUBDIRS {
             if let Some(subdir) = find_child_dir_ci(game_dir, subdir_name) {
-                for (vfs_path, disk_path) in walk_loose_files(&subdir, subdir_name, false) {
+                for (vfs_path, disk_path) in walk_loose_files(&subdir, subdir_name, false, xml_only)
+                {
                     base_files.insert(
                         vfs_path,
                         BaseEntry {
@@ -905,17 +983,49 @@ impl VfsIndex {
             ext_by_folder.insert(ext.folder_name.to_ascii_lowercase(), idx);
         }
 
-        // 6. Per-extension layers:
+        // 6. Per-extension layers parsed in parallel across active extensions, then
+        //    merged in exact topological + numeric order:
         //    - `subst_NN.cat`: globally replaces base files in extension load order.
         //    - `ext_NN.cat`: extension overlay layer.
         //    - Loose files inside extension dir: overrides `ext_NN.cat` for that extension.
+        struct ParsedExtAssets {
+            subst_cats: Vec<(PathBuf, Vec<CatIndexEntry>)>,
+            ext_cats: Vec<(PathBuf, Vec<CatIndexEntry>)>,
+            loose: Vec<(String, PathBuf)>,
+        }
+
+        let parsed_exts: Vec<ParsedExtAssets> = active_extensions
+            .par_iter()
+            .map(|ext| {
+                let subst_cats = enumerate_cat_pairs(&ext.path, "subst_")
+                    .into_par_iter()
+                    .map(|(cat_path, dat_path)| {
+                        let entries = parse_cat_entries_filtered(&cat_path, &dat_path, xml_only);
+                        (dat_path, entries)
+                    })
+                    .collect();
+                let ext_cats = enumerate_cat_pairs(&ext.path, "ext_")
+                    .into_par_iter()
+                    .map(|(cat_path, dat_path)| {
+                        let entries = parse_cat_entries_filtered(&cat_path, &dat_path, xml_only);
+                        (dat_path, entries)
+                    })
+                    .collect();
+                let loose = walk_loose_files(&ext.path, "", true, xml_only);
+                ParsedExtAssets {
+                    subst_cats,
+                    ext_cats,
+                    loose,
+                }
+            })
+            .collect();
+
         let mut extension_layers: Vec<HashMap<String, FileSource>> =
             Vec::with_capacity(active_extensions.len());
 
-        for ext in &active_extensions {
+        for (ext, parsed) in active_extensions.iter().zip(parsed_exts) {
             // 6a. subst_NN.cat -> base layer replacement.
-            for (cat_path, dat_path) in enumerate_cat_pairs(&ext.path, "subst_") {
-                let entries = parse_cat_entries(&cat_path, &dat_path);
+            for (dat_path, entries) in parsed.subst_cats {
                 if entries.is_empty() {
                     continue;
                 }
@@ -937,9 +1047,10 @@ impl VfsIndex {
             }
 
             // 6b. ext_NN.cat -> extension overlay layer.
-            let mut ext_files: HashMap<String, FileSource> = HashMap::new();
-            for (cat_path, dat_path) in enumerate_cat_pairs(&ext.path, "ext_") {
-                let entries = parse_cat_entries(&cat_path, &dat_path);
+            let total_ext_entries: usize = parsed.ext_cats.iter().map(|(_, e)| e.len()).sum();
+            let mut ext_files: HashMap<String, FileSource> =
+                HashMap::with_capacity(total_ext_entries + parsed.loose.len());
+            for (dat_path, entries) in parsed.ext_cats {
                 if entries.is_empty() {
                     continue;
                 }
@@ -958,7 +1069,7 @@ impl VfsIndex {
             }
 
             // 6c. Loose files inside extension dir -> highest precedence within this extension.
-            for (vfs_path, disk_path) in walk_loose_files(&ext.path, "", true) {
+            for (vfs_path, disk_path) in parsed.loose {
                 ext_files.insert(vfs_path, FileSource::LooseFile { path: disk_path });
             }
 

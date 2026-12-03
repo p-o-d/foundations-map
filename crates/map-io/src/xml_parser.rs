@@ -217,26 +217,50 @@ fn classify_translation_path(path: &str) -> Option<Option<u32>> {
 /// 2. English fallback `t/NNNN-l044.xml` (base -> extensions, when `locale != 44`)
 /// 3. Active locale `t/NNNN-l{:03}.xml` (base -> extensions)
 fn load_translations_from_vfs(vfs: &VfsIndex, locale: u32) -> HashMap<(u32, u32), String> {
-    let all_t_files = vfs.read_all_matching("t/", ".xml");
-    let mut neutral: Vec<&[VfsLayerFile]> = Vec::new();
-    let mut english: Vec<&[VfsLayerFile]> = Vec::new();
-    let mut active: Vec<&[VfsLayerFile]> = Vec::new();
+    // Metadata-only path scan first (ZERO `.dat` I/O), filtering strictly to
+    // neutral + English fallback + active locale so we skip the other ~11 languages.
+    let mut neutral_paths: Vec<String> = Vec::new();
+    let mut english_paths: Vec<String> = Vec::new();
+    let mut active_paths: Vec<String> = Vec::new();
+    let mut wanted: HashSet<String> = HashSet::new();
 
-    for (path, layers) in &all_t_files {
-        match classify_translation_path(path) {
-            Some(None) => neutral.push(layers.as_slice()),
-            Some(Some(lang)) if lang == locale => active.push(layers.as_slice()),
-            Some(Some(44)) if locale != 44 => english.push(layers.as_slice()),
+    for path in vfs.list_paths_matching("t/", ".xml") {
+        match classify_translation_path(&path) {
+            Some(None) => {
+                wanted.insert(path.clone());
+                neutral_paths.push(path);
+            }
+            Some(Some(lang)) if lang == locale => {
+                wanted.insert(path.clone());
+                active_paths.push(path);
+            }
+            Some(Some(44)) if locale != 44 => {
+                wanted.insert(path.clone());
+                english_paths.push(path);
+            }
             _ => {}
         }
     }
 
-    let mut translations: HashMap<(u32, u32), String> = HashMap::new();
-    for bucket in [neutral, english, active] {
-        for layers in bucket {
-            for doc in load_merged_xml_layers(layers) {
-                let text = String::from_utf8_lossy(&doc);
-                parse_translations_xml_into(&text, &mut translations);
+    if wanted.is_empty() {
+        return HashMap::new();
+    }
+
+    let t_files = vfs.read_files_with_layers(&wanted);
+    // Merge diff layers per translation path in parallel.
+    let merged_by_path: HashMap<String, Vec<Vec<u8>>> = t_files
+        .into_par_iter()
+        .map(|(path, layers)| (path, load_merged_xml_layers(&layers)))
+        .collect();
+
+    let mut translations: HashMap<(u32, u32), String> = HashMap::with_capacity(65_536);
+    for bucket in [neutral_paths, english_paths, active_paths] {
+        for path in bucket {
+            if let Some(docs) = merged_by_path.get(&path) {
+                for doc in docs {
+                    let text = String::from_utf8_lossy(doc);
+                    parse_translations_xml_into(&text, &mut translations);
+                }
             }
         }
     }
@@ -518,8 +542,9 @@ pub fn parse_galaxy_from_game_with_options(
     locale: u32,
     options: &GalaxyLoadOptions<'_>,
 ) -> Result<Universe, ParseError> {
-    // 1. Build VfsIndex once for this load (metadata only, zero `.dat` I/O).
-    let vfs = VfsIndex::build(game_dir, options.profile_dir, options.active_extensions);
+    // 1. Build XML-only VfsIndex once for this load (metadata only, zero `.dat` I/O,
+    //    parallel `.cat` indexing skipping non-XML binary assets).
+    let vfs = VfsIndex::build_xml_only(game_dir, options.profile_dir, options.active_extensions);
     let active_extensions: Vec<String> = vfs
         .active_extensions()
         .iter()
@@ -547,29 +572,36 @@ pub fn parse_galaxy_from_game_with_options(
     .iter()
     .map(|s| (*s).to_string())
     .collect();
-    let lib_files = vfs.read_files_with_layers(&lib_paths);
+    let mut lib_files_raw = vfs.read_files_with_layers(&lib_paths);
 
     // 4. Build merged `MacroIndex` (with `<diff>` + wildcard + provenance support).
-    let macro_index = build_macro_index_from_layers(
-        lib_files
-            .get("index/macros.xml")
-            .map(Vec::as_slice)
-            .unwrap_or(&[]),
-    );
+    let macro_index_layers = lib_files_raw.remove("index/macros.xml").unwrap_or_default();
+    let macro_index = build_macro_index_from_layers(&macro_index_layers);
+    drop(macro_index_layers);
+
+    // Merge remaining library `<diff>` layers in parallel via Rayon.
+    let merged_lib_files: HashMap<String, Vec<Vec<u8>>> = lib_files_raw
+        .into_par_iter()
+        .map(|(path, layers)| (path, load_merged_xml_layers(&layers)))
+        .collect();
 
     // 5. Scan ALL `maps/**/*.xml` via VFS (not hardcoded to `xu_ep2_universe`),
-    //    merge each path's `<diff>` layers, and classify documents by XML content.
+    //    merge each path's `<diff>` layers and classify documents in parallel.
     let raw_map_files = vfs.read_all_matching("maps/", ".xml");
-    let mut map_docs: Vec<MapDocInfo> = Vec::with_capacity(raw_map_files.len());
-    let mut loaded_map_paths: HashSet<String> = HashSet::new();
-
-    for (path, layers) in raw_map_files {
-        loaded_map_paths.insert(path.clone());
-        for doc_bytes in load_merged_xml_layers(&layers) {
-            let text = String::from_utf8_lossy(&doc_bytes).into_owned();
-            map_docs.push(classify_map_doc(path.clone(), text));
-        }
-    }
+    let mut loaded_map_paths: HashSet<String> =
+        raw_map_files.iter().map(|(p, _)| p.clone()).collect();
+    let mut map_docs: Vec<MapDocInfo> = raw_map_files
+        .into_par_iter()
+        .flat_map(|(path, layers)| {
+            load_merged_xml_layers(&layers)
+                .into_iter()
+                .map(move |doc_bytes| {
+                    let text = String::from_utf8_lossy(&doc_bytes).into_owned();
+                    classify_map_doc(path.clone(), text)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
 
     // If an explicit `options.galaxy_macro` resolves via `macro_index` to a path
     // outside `maps/`, load it too so custom map roots still work.
@@ -578,7 +610,7 @@ pub fn parse_galaxy_from_game_with_options(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         && let Some(resolved_path) = macro_index.resolve(opt_gm)
-        && !loaded_map_paths.contains(resolved_path)
+        && loaded_map_paths.insert(resolved_path.to_string())
     {
         let layers = vfs.read_layers(resolved_path);
         for doc_bytes in load_merged_xml_layers(&layers) {
@@ -736,9 +768,9 @@ pub fn parse_galaxy_from_game_with_options(
     // 10. Resources: parse `libraries/resourceareas.xml` + `libraries/region_definitions.xml`,
     //     then `libraries/mapdefaults.xml` (last-wins per sector dataset, zero duplication).
     let mut resource_area_defs: HashMap<String, Vec<(String, ResourceTier)>> = HashMap::new();
-    if let Some(layers) = lib_files.get("libraries/resourceareas.xml") {
-        for doc in load_merged_xml_layers(layers) {
-            let s = String::from_utf8_lossy(&doc);
+    if let Some(docs) = merged_lib_files.get("libraries/resourceareas.xml") {
+        for doc in docs {
+            let s = String::from_utf8_lossy(doc);
             for (id_lc, defs) in parse_resourceareas_library_xml(&s) {
                 resource_area_defs.insert(id_lc, defs);
             }
@@ -746,9 +778,9 @@ pub fn parse_galaxy_from_game_with_options(
     }
 
     let mut region_defs: HashMap<String, Vec<(String, ResourceTier)>> = HashMap::new();
-    if let Some(layers) = lib_files.get("libraries/region_definitions.xml") {
-        for doc in load_merged_xml_layers(layers) {
-            let s = String::from_utf8_lossy(&doc);
+    if let Some(docs) = merged_lib_files.get("libraries/region_definitions.xml") {
+        for doc in docs {
+            let s = String::from_utf8_lossy(doc);
             for (id_lc, defs) in parse_region_definitions_xml(&s) {
                 region_defs.insert(id_lc, defs);
             }
@@ -757,9 +789,9 @@ pub fn parse_galaxy_from_game_with_options(
 
     let mut name_refs: HashMap<String, String> = HashMap::new();
     let mut resource_areas_by_macro: HashMap<String, Vec<SectorResource>> = HashMap::new();
-    if let Some(layers) = lib_files.get("libraries/mapdefaults.xml") {
-        for doc in load_merged_xml_layers(layers) {
-            let s = String::from_utf8_lossy(&doc);
+    if let Some(docs) = merged_lib_files.get("libraries/mapdefaults.xml") {
+        for doc in docs {
+            let s = String::from_utf8_lossy(doc);
             for (macro_lc, raw_name) in parse_sector_name_refs_raw_xml(&s) {
                 name_refs.insert(macro_lc, raw_name);
             }
@@ -810,24 +842,24 @@ pub fn parse_galaxy_from_game_with_options(
     let mut ware_names: HashMap<String, String> = HashMap::new();
     let mut ware_factory_names: HashMap<String, String> = HashMap::new();
     let mut ware_to_group: HashMap<String, String> = HashMap::new();
-    if let Some(layers) = lib_files.get("libraries/wares.xml") {
-        for doc in load_merged_xml_layers(layers) {
-            for (k, v) in parse_ware_names_xml(&doc, &translations) {
+    if let Some(docs) = merged_lib_files.get("libraries/wares.xml") {
+        for doc in docs {
+            for (k, v) in parse_ware_names_xml(doc, &translations) {
                 ware_names.insert(k, v);
             }
-            for (k, v) in parse_ware_factory_names_xml(&doc, &translations) {
+            for (k, v) in parse_ware_factory_names_xml(doc, &translations) {
                 ware_factory_names.insert(k, v);
             }
-            for (k, v) in parse_ware_to_group_xml(&doc) {
+            for (k, v) in parse_ware_to_group_xml(doc) {
                 ware_to_group.insert(k, v);
             }
         }
     }
 
     let mut ware_groups: HashMap<String, WareGroupMeta> = HashMap::new();
-    if let Some(layers) = lib_files.get("libraries/waregroups.xml") {
-        for doc in load_merged_xml_layers(layers) {
-            for (k, v) in parse_ware_groups_xml(&doc, &translations) {
+    if let Some(docs) = merged_lib_files.get("libraries/waregroups.xml") {
+        for doc in docs {
+            for (k, v) in parse_ware_groups_xml(doc, &translations) {
                 ware_groups.insert(k, v);
             }
         }
@@ -840,9 +872,9 @@ pub fn parse_galaxy_from_game_with_options(
     );
 
     let mut job_names: HashMap<String, String> = HashMap::new();
-    if let Some(layers) = lib_files.get("libraries/jobs.xml") {
-        for doc in load_merged_xml_layers(layers) {
-            for (k, v) in parse_jobs_xml(&doc, &translations) {
+    if let Some(docs) = merged_lib_files.get("libraries/jobs.xml") {
+        for doc in docs {
+            for (k, v) in parse_jobs_xml(doc, &translations) {
                 job_names.insert(k, v);
             }
         }
@@ -857,6 +889,8 @@ pub fn parse_galaxy_from_game_with_options(
         .filter(|path| should_load_macro_file(path))
         .collect();
     let macro_file_layers = vfs.read_files_with_layers(&wanted_macro_files);
+    // Done reading from VFS — release index memory early to keep peak RSS low.
+    drop(vfs);
 
     // Map each path to exact macro keys pointing to it (fallback for unnamed `<macro>`).
     let mut path_to_exact_macros: HashMap<String, Vec<String>> = HashMap::new();
@@ -932,9 +966,9 @@ pub fn parse_galaxy_from_game_with_options(
 
     // 13. Factions & colors (last-wins across merged base/diff/extension layers).
     let mut faction_defs: HashMap<String, crate::faction_parser::FactionDef> = HashMap::new();
-    if let Some(layers) = lib_files.get("libraries/factions.xml") {
-        for doc in load_merged_xml_layers(layers) {
-            let text = String::from_utf8_lossy(&doc);
+    if let Some(docs) = merged_lib_files.get("libraries/factions.xml") {
+        for doc in docs {
+            let text = String::from_utf8_lossy(doc);
             for (k, v) in crate::faction_parser::parse_factions_xml(&text) {
                 faction_defs.insert(k, v);
             }
@@ -943,9 +977,9 @@ pub fn parse_galaxy_from_game_with_options(
 
     let mut colors_map: HashMap<String, [u8; 4]> = HashMap::new();
     let mut mappings_map: HashMap<String, String> = HashMap::new();
-    if let Some(layers) = lib_files.get("libraries/colors.xml") {
-        for doc in load_merged_xml_layers(layers) {
-            let text = String::from_utf8_lossy(&doc);
+    if let Some(docs) = merged_lib_files.get("libraries/colors.xml") {
+        for doc in docs {
+            let text = String::from_utf8_lossy(doc);
             let (c, m) = crate::faction_parser::parse_colors_xml(&text);
             colors_map.extend(c);
             mappings_map.extend(m);
@@ -1334,9 +1368,9 @@ pub fn parse_galaxy_from_game_with_options(
 
     // 19. Fixed objects from merged `libraries/god.xml` (O(1) sector indexing + zone_positions offset).
     let mut god_count = 0u32;
-    if let Some(layers) = lib_files.get("libraries/god.xml") {
-        for doc in load_merged_xml_layers(layers) {
-            let god_str = String::from_utf8_lossy(&doc);
+    if let Some(docs) = merged_lib_files.get("libraries/god.xml") {
+        for doc in docs {
+            let god_str = String::from_utf8_lossy(doc);
             for (sec_lower, x, y, z, kind, name, mac) in
                 parse_god_xml_with_graph(&god_str, &graph, &zone_positions)
             {
@@ -1364,6 +1398,8 @@ pub fn parse_galaxy_from_game_with_options(
             }
         }
     }
+    drop(merged_lib_files);
+    drop(map_docs);
     eprintln!("[map] God objects loaded: {god_count}");
 
     // 20. Superhighways: resolve endpoints via `zone_to_sector` FIRST (fallback `shcon`),
