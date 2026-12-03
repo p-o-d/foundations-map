@@ -337,8 +337,128 @@ pub(crate) fn compute_bounds(vertices: &[ModelVertex]) -> ([f32; 3], [f32; 3]) {
     (min, max)
 }
 
+#[derive(Debug, Clone)]
+struct XmfMaterial {
+    first_index: usize,
+    num_indices: usize,
+    name_lc: String,
+}
+
+/// Returns true when an embedded XMF material name belongs to a non-solid
+/// volumetric/billboard FX, exhaust plume, lightcone, HUD overlay, or floating
+/// decal that would otherwise render as solid opaque triangles in the untextured
+/// 3D preview.
+pub(crate) fn is_xmf_excluded_fx_material(mat_lc: &str) -> bool {
+    // Engine exhaust & RCS thruster plumes
+    if mat_lc.contains("thruster")
+        || mat_lc.contains("engine_fx")
+        || mat_lc.contains("enginefx")
+        || mat_lc.contains("exhaust")
+        || mat_lc.contains("afterburner")
+    {
+        return true;
+    }
+    // Volumetric headlight cones & flares
+    if mat_lc.contains("lightcone") || mat_lc.contains("light_cone") {
+        return true;
+    }
+    // Transparent HUD/screen/window/interior glass overlays
+    if mat_lc.contains("hudframework")
+        || mat_lc.contains("screeneffect")
+        || mat_lc.contains("windowtrim")
+        || mat_lc.contains("modetrim")
+        || mat_lc.contains("cockpitglassinside")
+        || mat_lc.contains("chair_ui")
+    {
+        return true;
+    }
+    // Floating decal / logo / tailnumber quads
+    if mat_lc.contains("decal")
+        || mat_lc.contains("tailnumber")
+        || mat_lc.contains("paint_logo")
+        || mat_lc.contains("paint_idcode")
+        || mat_lc.contains("pnt_p2_logo")
+        || mat_lc.contains("pnt_p2_tailnumber")
+    {
+        return true;
+    }
+    false
+}
+
+fn parse_xmf_materials(
+    bytes: &[u8],
+    desc_table_end: usize,
+    num_materials: usize,
+    material_size: usize,
+) -> Vec<XmfMaterial> {
+    if num_materials == 0 || material_size < 12 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(num_materials);
+    for m in 0..num_materials {
+        let base = desc_table_end + m * material_size;
+        let Ok(first_index) = read_u32_le(bytes, base) else {
+            break;
+        };
+        let Ok(num_indices) = read_u32_le(bytes, base + 4) else {
+            break;
+        };
+        let name_slice = &bytes[base + 8..base + material_size];
+        let nul_pos = name_slice
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(name_slice.len());
+        let name_lc = String::from_utf8_lossy(&name_slice[..nul_pos])
+            .trim()
+            .to_ascii_lowercase();
+        out.push(XmfMaterial {
+            first_index: first_index as usize,
+            num_indices: num_indices as usize,
+            name_lc,
+        });
+    }
+    out
+}
+
+/// Compact vertices and remap indices so unused vertices from stripped material
+/// ranges do not inflate memory or skew the recomputed AABB.
+fn compact_mesh_vertices(
+    positions: Vec<[f32; 3]>,
+    normals: Option<Vec<[f32; 3]>>,
+    indices: &mut [u32],
+) -> (Vec<[f32; 3]>, Option<Vec<[f32; 3]>>) {
+    let mut remap = vec![u32::MAX; positions.len()];
+    let mut new_positions = Vec::new();
+    let mut new_normals = normals.as_ref().map(|_| Vec::new());
+
+    for idx in indices.iter_mut() {
+        let old = *idx as usize;
+        let mapped = if remap[old] == u32::MAX {
+            let next = new_positions.len() as u32;
+            remap[old] = next;
+            new_positions.push(positions[old]);
+            if let (Some(src_n), Some(dst_n)) = (normals.as_ref(), new_normals.as_mut()) {
+                dst_n.push(src_n[old]);
+            }
+            next
+        } else {
+            remap[old]
+        };
+        *idx = mapped;
+    }
+
+    (new_positions, new_normals)
+}
+
 /// Parse an X4: Foundations `.xmf` (XUMF v3) binary buffer into a [`ModelMesh`].
 pub fn parse_xmf(bytes: &[u8]) -> Result<ModelMesh, String> {
+    parse_xmf_filtered(bytes, false)
+}
+
+/// Parse an X4: Foundations `.xmf` (XUMF v3) binary buffer into a [`ModelMesh`],
+/// optionally stripping index ranges belonging to non-solid FX/exhaust/lightcone/
+/// decal/HUD materials recorded in the XMF material table.
+pub fn parse_xmf_filtered(bytes: &[u8], strip_fx_materials: bool) -> Result<ModelMesh, String> {
     if bytes.len() < MIN_HEADER_SIZE {
         return Err(format!("XMF too small for header ({} bytes)", bytes.len()));
     }
@@ -650,14 +770,64 @@ pub fn parse_xmf(bytes: &[u8]) -> Result<ModelMesh, String> {
         }
     }
 
-    // Assemble triangle list from TRIANGLELIST (4) or TRIANGLESTRIP (5).
+    // Assemble triangle list from TRIANGLELIST (4) or TRIANGLESTRIP (5),
+    // optionally stripping excluded FX/exhaust/lightcone/decal material ranges.
+    let mut filtered_indices = false;
     let mut indices = match primitive_type {
         PRIMITIVE_TRIANGLELIST => {
             let tri_count = raw_indices.len() / 3;
             raw_indices.truncate(tri_count * 3);
+
+            if strip_fx_materials {
+                let mats = parse_xmf_materials(bytes, desc_table_end, num_materials, material_size);
+                let has_excluded = mats
+                    .iter()
+                    .any(|m| !m.name_lc.is_empty() && is_xmf_excluded_fx_material(&m.name_lc));
+                if has_excluded {
+                    let all_excluded = mats
+                        .iter()
+                        .all(|m| !m.name_lc.is_empty() && is_xmf_excluded_fx_material(&m.name_lc));
+                    if all_excluded {
+                        return Err("XMF contains only excluded FX/decal materials".to_string());
+                    }
+                    let mut kept = Vec::with_capacity(raw_indices.len());
+                    let mut valid_ranges = true;
+                    for m in &mats {
+                        let Some(end) = m.first_index.checked_add(m.num_indices) else {
+                            valid_ranges = false;
+                            break;
+                        };
+                        if end > raw_indices.len() {
+                            valid_ranges = false;
+                            break;
+                        }
+                        if m.name_lc.is_empty() || !is_xmf_excluded_fx_material(&m.name_lc) {
+                            let aligned_count = (m.num_indices / 3) * 3;
+                            kept.extend_from_slice(
+                                &raw_indices[m.first_index..m.first_index + aligned_count],
+                            );
+                        }
+                    }
+                    if valid_ranges {
+                        filtered_indices = kept.len() != raw_indices.len();
+                        raw_indices = kept;
+                    }
+                }
+            }
+
             raw_indices
         }
         PRIMITIVE_TRIANGLESTRIP => {
+            if strip_fx_materials {
+                let mats = parse_xmf_materials(bytes, desc_table_end, num_materials, material_size);
+                if !mats.is_empty()
+                    && mats
+                        .iter()
+                        .all(|m| !m.name_lc.is_empty() && is_xmf_excluded_fx_material(&m.name_lc))
+                {
+                    return Err("XMF contains only excluded FX/decal materials".to_string());
+                }
+            }
             if raw_indices.len() < 3 {
                 return Err("XMF triangle strip has fewer than 3 indices".to_string());
             }
@@ -692,6 +862,13 @@ pub fn parse_xmf(bytes: &[u8]) -> Result<ModelMesh, String> {
 
     if indices.is_empty() {
         return Err("XMF produced zero valid triangles".to_string());
+    }
+
+    if filtered_indices {
+        let (compacted_pos, compacted_norm) =
+            compact_mesh_vertices(positions, normals, &mut indices);
+        positions = compacted_pos;
+        normals = compacted_norm;
     }
 
     // Preserve Left-Handed Y-up when `right_hand == 0`; convert if `right_hand != 0`.
@@ -1463,5 +1640,95 @@ mod tests {
         assert_eq!(mesh.indices.len(), 6);
         assert_eq!(mesh.vertices[2].pos, [0.0, 0.0, 3.0]);
         assert!((mesh.vertices[0].normal[1] - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn parse_xmf_filtered_strips_fx_materials_and_compacts_bounds() {
+        // Two triangles: tri 0 = solid hull near origin; tri 1 = huge thruster cone at z = -100.
+        let mut vb = Vec::new();
+        for p in [
+            [0.0f32, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [0.0, 2.0, 0.0],
+            [0.0, 0.0, -50.0],
+            [5.0, 0.0, -100.0],
+            [-5.0, 0.0, -100.0],
+        ] {
+            for f in p {
+                vb.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let mut ib = Vec::new();
+        for i in 0u16..6 {
+            ib.extend_from_slice(&i.to_le_bytes());
+        }
+
+        let opts = SynthXmfOptions {
+            num_materials: 2,
+            material_size: 0x88,
+            ..Default::default()
+        };
+        let mut raw = build_synthetic_xmf(
+            &opts,
+            &[
+                SynthBuffer {
+                    buffer_type: 0,
+                    usage_index: 0,
+                    compressed: false,
+                    format: DECLTYPE_FLOAT3,
+                    num_items: 6,
+                    item_size: 12,
+                    num_sections: 1,
+                    elements: vec![SynthElement {
+                        decl_type: DECLTYPE_FLOAT3,
+                        usage: USAGE_POSITION,
+                        usage_index: 0,
+                    }],
+                    raw_data: vb,
+                },
+                SynthBuffer {
+                    buffer_type: BUFFER_TYPE_INDEX,
+                    usage_index: 0,
+                    compressed: false,
+                    format: INDEX_FORMAT_U16,
+                    num_items: 6,
+                    item_size: 2,
+                    num_sections: 1,
+                    elements: Vec::new(),
+                    raw_data: ib,
+                },
+            ],
+        );
+
+        // Populate material table at desc_table_end = 0x40 + 2 * 0xBC.
+        let mat_table = 0x40 + 2 * 0xBC;
+        // Material 0: solid hull (first_index=0, num_indices=3)
+        raw[mat_table..mat_table + 4].copy_from_slice(&0u32.to_le_bytes());
+        raw[mat_table + 4..mat_table + 8].copy_from_slice(&3u32.to_le_bytes());
+        let hull_name = b"p2generic.gen_p2_hulltexture_01";
+        raw[mat_table + 8..mat_table + 8 + hull_name.len()].copy_from_slice(hull_name);
+        // Material 1: exhaust thruster plume (first_index=3, num_indices=3)
+        let m1 = mat_table + 0x88;
+        raw[m1..m1 + 4].copy_from_slice(&3u32.to_le_bytes());
+        raw[m1 + 4..m1 + 8].copy_from_slice(&3u32.to_le_bytes());
+        let fx_name = b"p2fx.fx_p2_thruster_01";
+        raw[m1 + 8..m1 + 8 + fx_name.len()].copy_from_slice(fx_name);
+
+        // Unfiltered parse keeps both triangles and z_min = -100.
+        let unfiltered = parse_xmf(&raw).unwrap();
+        assert_eq!(unfiltered.indices.len(), 6);
+        assert!((unfiltered.bounds_min[2] - (-100.0)).abs() < 1e-4);
+
+        // Filtered parse strips the thruster range, compacts to 3 vertices, and tightens bounds.
+        let filtered = parse_xmf_filtered(&raw, true).unwrap();
+        assert_eq!(filtered.vertices.len(), 3);
+        assert_eq!(filtered.indices.len(), 3);
+        assert!((filtered.bounds_min[2] - 0.0).abs() < 1e-4);
+        assert!((filtered.bounds_max[0] - 2.0).abs() < 1e-4);
+
+        // If all materials are excluded FX (e.g. lightcone), filtered parse rejects cleanly.
+        let lc_name = b"p2fx.fx_p2_lightcones_01_a\0\0\0\0\0";
+        raw[mat_table + 8..mat_table + 8 + lc_name.len()].copy_from_slice(lc_name);
+        assert!(parse_xmf_filtered(&raw, true).is_err());
     }
 }

@@ -73,8 +73,12 @@ pub fn show(
     };
 
     manager.sync_selection(info.selection);
-    let state =
-        manager.lookup_or_request(&info.macro_key, &info.macro_candidates, !manager.collapsed);
+    let state = manager.lookup_or_request_with_modules(
+        &info.macro_key,
+        &info.macro_candidates,
+        &info.station_modules,
+        !manager.collapsed,
+    );
     let is_ready = matches!(state, PreviewState::Ready { .. });
 
     let anchor = Pos2::new(

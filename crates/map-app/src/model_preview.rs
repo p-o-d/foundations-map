@@ -19,7 +19,7 @@ use glam::Vec3;
 use map_domain::ids::ObjectId;
 use map_domain::objects::{StaticObject, StaticObjectKind};
 use map_domain::universe::{Sector, Universe};
-use map_domain::world::{EntityId, LiveObjectKind, World};
+use map_domain::world::{EntityId, LiveObjectKind, StationModulePlacement, World};
 use map_io::model_loader::{ModelLoader, ModelMesh};
 
 use crate::renderer::preview_gpu::{PreviewCamera, PreviewMeshData, PreviewVertex};
@@ -64,7 +64,49 @@ pub struct SelectedObjectInfo {
     pub faction_tint: [f32; 3],
     pub is_wreck: bool,
     pub macro_candidates: Vec<String>,
+    pub station_modules: Vec<StationModulePlacement>,
     pub macro_key: String,
+}
+
+/// Deterministic cache key for a multi-module station assembly layout so two
+/// stations with identical module plans share a cached mesh while distinct
+/// station layouts never collide.
+pub fn station_assembly_cache_key(modules: &[StationModulePlacement]) -> String {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    };
+    mix(&(modules.len() as u64).to_le_bytes());
+    for m in modules {
+        mix(m.macro_name.trim().to_ascii_lowercase().as_bytes());
+        mix(&[0xFF]);
+        let px = (m.position.x * 100.0).round() as i64;
+        let py = (m.position.y * 100.0).round() as i64;
+        let pz = (m.position.z * 100.0).round() as i64;
+        mix(&px.to_le_bytes());
+        mix(&py.to_le_bytes());
+        mix(&pz.to_le_bytes());
+        // Canonicalize quaternion hemisphere (q and -q represent the same rotation).
+        let q = if m.rotation.w < 0.0 {
+            -m.rotation
+        } else {
+            m.rotation
+        };
+        let qx = (q.x * 1000.0).round() as i32;
+        let qy = (q.y * 1000.0).round() as i32;
+        let qz = (q.z * 1000.0).round() as i32;
+        let qw = (q.w * 1000.0).round() as i32;
+        mix(&qx.to_le_bytes());
+        mix(&qy.to_le_bytes());
+        mix(&qz.to_le_bytes());
+        mix(&qw.to_le_bytes());
+    }
+    format!("station:{hash:016x}:{}", modules.len())
 }
 
 /// Current preview readiness for the active selection.
@@ -201,7 +243,16 @@ pub fn resolve_selected_object(
             faction_color
         };
         let macro_candidates = macro_candidates_for_entity(world, eid);
-        let macro_key = canonical_macro_key(&macro_candidates);
+        let station_modules = if matches!(world.kinds.get(&eid), Some(LiveObjectKind::Station)) {
+            world.station_modules_of(eid).to_vec()
+        } else {
+            Vec::new()
+        };
+        let macro_key = if !station_modules.is_empty() {
+            station_assembly_cache_key(&station_modules)
+        } else {
+            canonical_macro_key(&macro_candidates)
+        };
 
         return Some(SelectedObjectInfo {
             selection: PreviewSelection::Entity(eid),
@@ -210,6 +261,7 @@ pub fn resolve_selected_object(
             faction_tint: color32_to_rgb_f32(faction_color),
             is_wreck,
             macro_candidates,
+            station_modules,
             macro_key,
         });
     }
@@ -253,6 +305,7 @@ pub fn resolve_selected_object(
             faction_tint: color32_to_rgb_f32(accent_color),
             is_wreck: false,
             macro_candidates,
+            station_modules: Vec::new(),
             macro_key,
         });
     }
@@ -454,6 +507,7 @@ struct LoadRequest {
     config: PreviewConfig,
     macro_key: String,
     candidates: Vec<String>,
+    station_modules: Vec<StationModulePlacement>,
 }
 
 struct PendingSlot {
@@ -472,13 +526,25 @@ struct ModelLoadResponse {
     outcome: ModelLoadOutcome,
 }
 
+type FullLoaderCallback = Box<
+    dyn FnMut(
+            u64,
+            &PreviewConfig,
+            &[String],
+            &[StationModulePlacement],
+        ) -> Result<PreviewMeshData, String>
+        + Send
+        + 'static,
+>;
+
+#[cfg(test)]
 type LoaderCallback = Box<
     dyn FnMut(u64, &PreviewConfig, &[String]) -> Result<PreviewMeshData, String> + Send + 'static,
 >;
 
-fn make_default_loader() -> LoaderCallback {
+fn make_default_loader() -> FullLoaderCallback {
     let mut loader_slot: Option<(u64, ModelLoader)> = None;
-    Box::new(move |config_gen, config, candidates| {
+    Box::new(move |config_gen, config, candidates, station_modules| {
         let needs_rebuild = loader_slot.as_ref().is_none_or(|(g, _)| *g != config_gen);
         if needs_rebuild {
             let loader = ModelLoader::new(
@@ -491,9 +557,12 @@ fn make_default_loader() -> LoaderCallback {
         let (_, loader) = loader_slot
             .as_mut()
             .expect("model loader initialized for current config generation");
-        loader
-            .load_model_for_macros(candidates)
-            .map(model_mesh_to_preview)
+        let res = if !station_modules.is_empty() {
+            loader.load_station_assembly(station_modules, candidates)
+        } else {
+            loader.load_model_for_macros(candidates)
+        };
+        res.map(model_mesh_to_preview)
     })
 }
 
@@ -516,7 +585,7 @@ pub struct ModelPreviewManager {
     resp_tx: mpsc::Sender<ModelLoadResponse>,
     resp_rx: mpsc::Receiver<ModelLoadResponse>,
     /// Lazily moved into the `"model-preview-loader"` thread on the first load request.
-    loader_fn: Option<LoaderCallback>,
+    loader_fn: Option<FullLoaderCallback>,
     worker_handle: Option<JoinHandle<()>>,
     /// Per-card preview orbit camera (reset to hero 3/4 view whenever selection changes).
     pub camera: PreviewCamera,
@@ -528,7 +597,7 @@ pub struct ModelPreviewManager {
 
 impl ModelPreviewManager {
     pub fn new(egui_ctx: Option<egui::Context>, config: Option<PreviewConfig>) -> Self {
-        Self::with_custom_loader(
+        Self::with_full_loader(
             egui_ctx,
             config,
             make_default_loader(),
@@ -538,10 +607,29 @@ impl ModelPreviewManager {
         )
     }
 
+    #[cfg(test)]
     fn with_custom_loader(
         egui_ctx: Option<egui::Context>,
         config: Option<PreviewConfig>,
-        loader_fn: LoaderCallback,
+        mut loader_fn: LoaderCallback,
+        max_mesh_entries: usize,
+        max_mesh_bytes: usize,
+        max_negative_entries: usize,
+    ) -> Self {
+        Self::with_full_loader(
+            egui_ctx,
+            config,
+            Box::new(move |g, c, candidates, _modules| (loader_fn)(g, c, candidates)),
+            max_mesh_entries,
+            max_mesh_bytes,
+            max_negative_entries,
+        )
+    }
+
+    fn with_full_loader(
+        egui_ctx: Option<egui::Context>,
+        config: Option<PreviewConfig>,
+        loader_fn: FullLoaderCallback,
         max_mesh_entries: usize,
         max_mesh_bytes: usize,
         max_negative_entries: usize,
@@ -649,9 +737,21 @@ impl ModelPreviewManager {
         candidates: &[String],
         allow_dispatch: bool,
     ) -> PreviewState {
+        self.lookup_or_request_with_modules(macro_key, candidates, &[], allow_dispatch)
+    }
+
+    /// Non-blocking state lookup (and optional background load dispatch) supporting
+    /// both single-macro candidates and multi-module station assemblies.
+    pub fn lookup_or_request_with_modules(
+        &mut self,
+        macro_key: &str,
+        candidates: &[String],
+        station_modules: &[StationModulePlacement],
+        allow_dispatch: bool,
+    ) -> PreviewState {
         self.poll_responses();
 
-        if macro_key.is_empty() || candidates.is_empty() {
+        if macro_key.is_empty() || (candidates.is_empty() && station_modules.is_empty()) {
             return PreviewState::Unavailable;
         }
 
@@ -684,6 +784,7 @@ impl ModelPreviewManager {
                 config,
                 macro_key: macro_key.to_string(),
                 candidates: candidates.to_vec(),
+                station_modules: station_modules.to_vec(),
             };
             let mut guard = match self.pending_slot.0.lock() {
                 Ok(g) => g,
@@ -732,26 +833,30 @@ impl ModelPreviewManager {
                         continue;
                     };
 
-                    let outcome =
-                        match (load_fn)(req.config_generation, &req.config, &req.candidates) {
-                            Ok(mesh) if !mesh.vertices.is_empty() && !mesh.indices.is_empty() => {
-                                ModelLoadOutcome::Loaded(Arc::new(mesh))
-                            }
-                            Ok(_) => {
-                                eprintln!(
-                                    "[model-preview] Empty mesh for candidates {:?}",
-                                    req.candidates
-                                );
-                                ModelLoadOutcome::Unavailable
-                            }
-                            Err(err) => {
-                                eprintln!(
-                                    "[model-preview] Model unavailable for {:?}: {err}",
-                                    req.candidates
-                                );
-                                ModelLoadOutcome::Unavailable
-                            }
-                        };
+                    let outcome = match (load_fn)(
+                        req.config_generation,
+                        &req.config,
+                        &req.candidates,
+                        &req.station_modules,
+                    ) {
+                        Ok(mesh) if !mesh.vertices.is_empty() && !mesh.indices.is_empty() => {
+                            ModelLoadOutcome::Loaded(Arc::new(mesh))
+                        }
+                        Ok(_) => {
+                            eprintln!(
+                                "[model-preview] Empty mesh for candidates {:?}",
+                                req.candidates
+                            );
+                            ModelLoadOutcome::Unavailable
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[model-preview] Model unavailable for {:?}: {err}",
+                                req.candidates
+                            );
+                            ModelLoadOutcome::Unavailable
+                        }
+                    };
 
                     let _ = resp_tx.send(ModelLoadResponse {
                         config_generation: req.config_generation,
@@ -1375,5 +1480,105 @@ mod tests {
         mgr.sync_selection(PreviewSelection::Entity(2));
         assert_eq!(mgr.camera, PreviewCamera::default());
         assert!(mgr.collapsed);
+    }
+
+    #[test]
+    fn multi_module_station_selection_populates_modules_and_distinct_cache_keys() {
+        let universe = Universe::default();
+        let mut world = World::new();
+        world.insert_entity(
+            10,
+            "station_gen_factory_base_01_macro".into(),
+            LiveObjectKind::Station,
+            None,
+            Vec3::ZERO,
+            SectorId(1),
+            None,
+            None,
+        );
+        world.insert_entity(
+            11,
+            "station_gen_factory_base_01_macro".into(),
+            LiveObjectKind::Station,
+            None,
+            Vec3::ZERO,
+            SectorId(1),
+            None,
+            None,
+        );
+        let mods_a = vec![
+            StationModulePlacement {
+                macro_name: "pier_spl_harbor_01_macro".into(),
+                position: Vec3::ZERO,
+                rotation: glam::Quat::IDENTITY,
+            },
+            StationModulePlacement {
+                macro_name: "prod_gen_energycells_macro".into(),
+                position: Vec3::new(300.0, 0.0, 0.0),
+                rotation: glam::Quat::IDENTITY,
+            },
+        ];
+        let mods_b = vec![
+            StationModulePlacement {
+                macro_name: "pier_spl_harbor_01_macro".into(),
+                position: Vec3::ZERO,
+                rotation: glam::Quat::IDENTITY,
+            },
+            StationModulePlacement {
+                macro_name: "defence_spl_disc_01_macro".into(),
+                position: Vec3::new(0.0, 0.0, -400.0),
+                rotation: glam::Quat::IDENTITY,
+            },
+        ];
+        world.station_modules.insert(10, mods_a.clone());
+        world.station_modules.insert(11, mods_b);
+
+        let info_a = resolve_selected_object(None, Some(&world), &universe, None, Some(10))
+            .expect("station A");
+        let info_b = resolve_selected_object(None, Some(&world), &universe, None, Some(11))
+            .expect("station B");
+        assert_eq!(info_a.station_modules.len(), 2);
+        assert_eq!(info_b.station_modules.len(), 2);
+        assert!(info_a.macro_key.starts_with("station:"));
+        assert_ne!(
+            info_a.macro_key, info_b.macro_key,
+            "distinct station layouts must not collide in mesh cache"
+        );
+
+        // Verify worker receives full station_modules slice.
+        let received_count = Arc::new(AtomicUsize::new(0));
+        let received_clone = Arc::clone(&received_count);
+        let mut mgr = ModelPreviewManager::with_full_loader(
+            None,
+            Some(dummy_config()),
+            Box::new(move |_, _, _, modules| {
+                received_clone.store(modules.len(), Ordering::SeqCst);
+                Ok(make_mesh(6))
+            }),
+            4,
+            1024 * 1024,
+            8,
+        );
+        assert!(matches!(
+            mgr.lookup_or_request_with_modules(
+                &info_a.macro_key,
+                &info_a.macro_candidates,
+                &mods_a,
+                true,
+            ),
+            PreviewState::Loading
+        ));
+        assert!(wait_until(Duration::from_secs(2), || {
+            matches!(
+                mgr.lookup_or_request_with_modules(
+                    &info_a.macro_key,
+                    &info_a.macro_candidates,
+                    &mods_a,
+                    true,
+                ),
+                PreviewState::Ready { .. }
+            )
+        }));
+        assert_eq!(received_count.load(Ordering::SeqCst), 2);
     }
 }

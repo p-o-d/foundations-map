@@ -1,6 +1,8 @@
 //! Shared types for the parallel save parser.
 
-use map_domain::world::{EntityId, LiveGateState, LiveObjectKind, TradeOffer};
+use map_domain::world::{
+    EntityId, LiveGateState, LiveObjectKind, StationModulePlacement, TradeOffer,
+};
 use std::ops::Range;
 
 /// Map sector_macro (lowercase) → faction owner string from `<sector owner="...">`.
@@ -41,6 +43,9 @@ pub struct EntityRecord {
     pub display_name_ref: Option<String>,
     /// All distinct production-module macros (lowercase, in construction order) on a station.
     pub production_module_macros: Vec<String>,
+    /// Ordered structural module placements (macro + local position/rotation in metres)
+    /// parsed from `<construction><sequence><entry>` for 3D multi-module station previews.
+    pub station_modules: Vec<StationModulePlacement>,
     /// Station carries a wharf build-module (builds S/M ships).
     pub is_wharf: bool,
     /// Station carries a shipyard build-module (builds L/XL ships / carriers).
@@ -109,6 +114,7 @@ mod tests {
             trade_offers: vec![],
             display_name_ref: Some("{20102,1701}".into()),
             production_module_macros: vec![],
+            station_modules: vec![],
             is_wharf: false,
             is_shipyard: false,
             is_trade: false,

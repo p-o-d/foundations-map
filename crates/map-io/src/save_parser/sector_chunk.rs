@@ -3,12 +3,18 @@
 //! Runs inside a rayon worker; called once per `SectorChunk`. Returns
 //! `Vec<EntityRecord>` with ships and stations. No shared state.
 
-use glam::Vec3;
-use map_domain::world::{EntityId, LiveGateState, LiveObjectKind, TradeOffer};
+use glam::{EulerRot, Quat, Vec3};
+use map_domain::world::{
+    EntityId, LiveGateState, LiveObjectKind, StationModulePlacement, TradeOffer,
+};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
 use super::types::{EntityRecord, GateRecord, SectorChunkResult};
+
+/// Cap on stored structural module placements per station so mega-complexes
+/// stay fast and bounded in RAM while preserving full station silhouettes.
+const MAX_PARSED_STATION_MODULES: usize = 128;
 
 /// Parse one sector subtree, returning only live ships/stations. Thin wrapper
 /// over [`parse_sector_chunk_full`] for callers/tests that only inspect entities.
@@ -50,6 +56,9 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
     // Counters to track <construction><sequence> nesting for module detection.
     let mut in_construction: u32 = 0;
     let mut in_seq_under_construction: u32 = 0;
+    // Active `<entry>` inside `<construction><sequence>` when capturing module
+    // placements (macro + local position/rotation in metres) for a station.
+    let mut pending_entry: Option<PendingConstructionEntry> = None;
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -136,10 +145,27 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                             && xml_depth == frame.open_xml_depth + 1
                         {
                             offset_xml_depth = Some(xml_depth);
+                        } else if let Some(ref mut pe) = pending_entry
+                            && xml_depth == pe.entry_xml_depth + 1
+                        {
+                            pe.offset_xml_depth = Some(xml_depth);
                         }
                     }
                     "position" => {
                         apply_position_attrs(comp_stack.last_mut(), offset_xml_depth, xml_depth, e);
+                        if let Some(ref mut pe) = pending_entry {
+                            apply_entry_position(pe, xml_depth, e);
+                        }
+                    }
+                    "rotation" if pending_entry.is_some() => {
+                        if let Some(ref mut pe) = pending_entry {
+                            apply_entry_rotation(pe, xml_depth, e);
+                        }
+                    }
+                    "quaternion" if pending_entry.is_some() => {
+                        if let Some(ref mut pe) = pending_entry {
+                            apply_entry_quaternion(pe, xml_depth, e);
+                        }
                     }
                     "offers" => {
                         in_offers += 1;
@@ -153,7 +179,22 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                         }
                     }
                     "entry" if in_seq_under_construction > 0 => {
-                        apply_construction_entry(stack.last_mut(), e);
+                        if let Some(macro_lc) = apply_construction_entry(stack.last_mut(), e)
+                            && pending_entry.is_none()
+                            && stack.last().is_some_and(|p| {
+                                p.kind == LiveObjectKind::Station
+                                    && p.station_modules.len() < MAX_PARSED_STATION_MODULES
+                            })
+                        {
+                            pending_entry = Some(PendingConstructionEntry {
+                                entry_xml_depth: xml_depth,
+                                offset_xml_depth: None,
+                                macro_name: macro_lc,
+                                position: Vec3::ZERO,
+                                rotation: Quat::IDENTITY,
+                                has_quat: false,
+                            });
+                        }
                     }
                     "trade" if in_offers > 0 => {
                         apply_trade_offer(stack.last_mut(), comp_depth, e);
@@ -247,9 +288,33 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                             elem_depth,
                             e,
                         );
+                        if let Some(ref mut pe) = pending_entry {
+                            apply_entry_position(pe, elem_depth, e);
+                        }
+                    }
+                    "rotation" if pending_entry.is_some() => {
+                        if let Some(ref mut pe) = pending_entry {
+                            apply_entry_rotation(pe, elem_depth, e);
+                        }
+                    }
+                    "quaternion" if pending_entry.is_some() => {
+                        if let Some(ref mut pe) = pending_entry {
+                            apply_entry_quaternion(pe, elem_depth, e);
+                        }
                     }
                     "entry" if in_seq_under_construction > 0 => {
-                        apply_construction_entry(stack.last_mut(), e);
+                        if let Some(macro_lc) = apply_construction_entry(stack.last_mut(), e)
+                            && let Some(station) = stack
+                                .last_mut()
+                                .filter(|p| p.kind == LiveObjectKind::Station)
+                            && station.station_modules.len() < MAX_PARSED_STATION_MODULES
+                        {
+                            station.station_modules.push(StationModulePlacement {
+                                macro_name: macro_lc,
+                                position: Vec3::ZERO,
+                                rotation: Quat::IDENTITY,
+                            });
+                        }
                     }
                     "trade" if in_offers > 0 => {
                         apply_trade_offer(stack.last_mut(), comp_depth, e);
@@ -311,6 +376,28 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                             }
                             offset_xml_depth = None;
                         }
+                        if let Some(ref mut pe) = pending_entry
+                            && pe.offset_xml_depth == Some(xml_depth)
+                        {
+                            pe.offset_xml_depth = None;
+                        }
+                    }
+                    "entry" if pending_entry.is_some() => {
+                        if pending_entry
+                            .as_ref()
+                            .is_some_and(|pe| pe.entry_xml_depth == xml_depth)
+                            && let Some(pe) = pending_entry.take()
+                            && let Some(station) = stack
+                                .last_mut()
+                                .filter(|p| p.kind == LiveObjectKind::Station)
+                            && station.station_modules.len() < MAX_PARSED_STATION_MODULES
+                        {
+                            station.station_modules.push(StationModulePlacement {
+                                macro_name: pe.macro_name,
+                                position: pe.position,
+                                rotation: pe.rotation,
+                            });
+                        }
                     }
                     "offers" => {
                         in_offers = in_offers.saturating_sub(1);
@@ -320,6 +407,9 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                     }
                     "sequence" => {
                         in_seq_under_construction = in_seq_under_construction.saturating_sub(1);
+                        if in_seq_under_construction == 0 {
+                            pending_entry = None;
+                        }
                     }
                     _ => {}
                 }
@@ -395,6 +485,7 @@ fn pending_to_record(
         trade_offers: std::mem::take(&mut p.trade_offers),
         display_name_ref: p.display_name_ref.take(),
         production_module_macros: std::mem::take(&mut p.production_module_macros),
+        station_modules: std::mem::take(&mut p.station_modules),
         is_wharf: p.is_wharf,
         is_shipyard: p.is_shipyard,
         is_trade: p.is_trade,
@@ -479,14 +570,13 @@ fn apply_station_subcomponent(station: &mut Pending, class_raw: Option<&str>, e:
     }
 }
 
-fn apply_construction_entry(top: Option<&mut Pending>, e: &BytesStart<'_>) {
-    let Some(station) = top.filter(|p| p.kind == LiveObjectKind::Station) else {
-        return;
-    };
-    let Some(macro_val) = attr_str(e, "macro") else {
-        return;
-    };
+fn apply_construction_entry(top: Option<&mut Pending>, e: &BytesStart<'_>) -> Option<String> {
+    let station = top.filter(|p| p.kind == LiveObjectKind::Station)?;
+    let macro_val = attr_str(e, "macro")?;
     let macro_lc = macro_val.to_lowercase();
+    if macro_lc.is_empty() {
+        return None;
+    }
     if macro_lc.contains("prod_") && !station.production_module_macros.contains(&macro_lc) {
         station.production_module_macros.push(macro_lc.clone());
     }
@@ -498,6 +588,72 @@ fn apply_construction_entry(top: Option<&mut Pending>, e: &BytesStart<'_>) {
     }
     if is_trade_station_macro(&macro_lc) {
         station.is_trade = true;
+    }
+    Some(macro_lc)
+}
+
+fn apply_entry_position(pe: &mut PendingConstructionEntry, elem_depth: u32, e: &BytesStart<'_>) {
+    if pe.offset_xml_depth == Some(elem_depth.saturating_sub(1)) {
+        let (mut x, mut y, mut z) = (0.0f32, 0.0f32, 0.0f32);
+        for attr in e.attributes().filter_map(Result::ok) {
+            match attr.key.as_ref() {
+                "x" => x = attr.value.parse::<f32>().unwrap_or(0.0),
+                "y" => y = attr.value.parse::<f32>().unwrap_or(0.0),
+                "z" => z = attr.value.parse::<f32>().unwrap_or(0.0),
+                _ => {}
+            }
+        }
+        if x.is_finite() && y.is_finite() && z.is_finite() {
+            // Keep station-local module offsets in metres to match `.xmf` geometry space.
+            pe.position = Vec3::new(x, y, z);
+        }
+    }
+}
+
+fn apply_entry_rotation(pe: &mut PendingConstructionEntry, elem_depth: u32, e: &BytesStart<'_>) {
+    if pe.offset_xml_depth == Some(elem_depth.saturating_sub(1)) && !pe.has_quat {
+        let (mut yaw, mut pitch, mut roll) = (0.0f32, 0.0f32, 0.0f32);
+        for attr in e.attributes().filter_map(Result::ok) {
+            match attr.key.as_ref() {
+                "yaw" => yaw = attr.value.parse::<f32>().unwrap_or(0.0),
+                "pitch" => pitch = attr.value.parse::<f32>().unwrap_or(0.0),
+                "roll" => roll = attr.value.parse::<f32>().unwrap_or(0.0),
+                _ => {}
+            }
+        }
+        if yaw.is_finite() && pitch.is_finite() && roll.is_finite() {
+            pe.rotation = Quat::from_euler(
+                EulerRot::YXZ,
+                yaw.to_radians(),
+                pitch.to_radians(),
+                roll.to_radians(),
+            )
+            .normalize();
+        }
+    }
+}
+
+fn apply_entry_quaternion(pe: &mut PendingConstructionEntry, elem_depth: u32, e: &BytesStart<'_>) {
+    if pe.offset_xml_depth == Some(elem_depth.saturating_sub(1)) {
+        let (mut qx, mut qy, mut qz, mut qw) = (0.0f32, 0.0f32, 0.0f32, 1.0f32);
+        for attr in e.attributes().filter_map(Result::ok) {
+            match attr.key.as_ref() {
+                "qx" => qx = attr.value.parse::<f32>().unwrap_or(0.0),
+                "qy" => qy = attr.value.parse::<f32>().unwrap_or(0.0),
+                "qz" => qz = attr.value.parse::<f32>().unwrap_or(0.0),
+                "qw" => qw = attr.value.parse::<f32>().unwrap_or(1.0),
+                _ => {}
+            }
+        }
+        if qx.is_finite() && qy.is_finite() && qz.is_finite() && qw.is_finite() {
+            let q = Quat::from_xyzw(qx, qy, qz, qw);
+            pe.rotation = if q.length_squared() > 1e-12 {
+                q.normalize()
+            } else {
+                Quat::IDENTITY
+            };
+            pe.has_quat = true;
+        }
     }
 }
 
@@ -518,6 +674,15 @@ fn apply_source_job(top: Option<&mut Pending>, comp_depth: u32, e: &BytesStart<'
     {
         top.job = Some(job.to_lowercase());
     }
+}
+
+struct PendingConstructionEntry {
+    entry_xml_depth: u32,
+    offset_xml_depth: Option<u32>,
+    macro_name: String,
+    position: Vec3,
+    rotation: Quat,
+    has_quat: bool,
 }
 
 struct PendingGate {
@@ -541,6 +706,7 @@ struct Pending {
     trade_offers: Vec<TradeOffer>,
     display_name_ref: Option<String>,
     production_module_macros: Vec<String>,
+    station_modules: Vec<StationModulePlacement>,
     is_wharf: bool,
     is_shipyard: bool,
     is_trade: bool,
@@ -685,6 +851,7 @@ fn build_pending_with_class(
         trade_offers: Vec::new(),
         display_name_ref,
         production_module_macros: Vec::new(),
+        station_modules: Vec::new(),
         is_wharf,
         is_shipyard,
         is_trade,
@@ -1512,5 +1679,68 @@ mod tests {
         assert_eq!(g2.connected_id, Some(0x3_0000_0021));
         assert!((g2.position.x - 46.0).abs() < 1e-3);
         assert_eq!(g2.state.explicit_active, Some(false));
+    }
+
+    #[test]
+    fn captures_station_module_placements_with_positions_rotations_and_ignores_upgrades() {
+        let chunk: &[u8] = br#"<component class="sector" macro="sec_01">
+  <component class="station" macro="station_gen_factory_base_01_macro" id="[0x500]">
+    <offset><position x="10000" y="0" z="0"/></offset>
+    <construction>
+      <sequence>
+        <entry id="[0x501]" index="1" macro="pier_spl_harbor_01_macro">
+          <offset>
+            <position x="-4.05" y="-632.3" z="77.28"/>
+            <rotation yaw="30"/>
+          </offset>
+          <upgrades>
+            <offset><position x="9999" y="9999" z="9999"/></offset>
+          </upgrades>
+        </entry>
+        <entry id="[0x502]" index="2" macro="prod_gen_energycells_macro">
+          <offset>
+            <position x="500" z="-250"/>
+            <quaternion qx="0" qy="0.7071068" qz="0" qw="0.7071068"/>
+          </offset>
+        </entry>
+        <entry id="[0x503]" index="3" macro="defence_spl_disc_01_macro"/>
+      </sequence>
+    </construction>
+  </component>
+</component>"#;
+
+        let out = parse_sector_chunk(chunk, "sec_01");
+        assert_eq!(out.len(), 1);
+        let st = &out[0];
+        assert_eq!(st.station_modules.len(), 3);
+        assert!(st.is_defence);
+        assert_eq!(
+            st.production_module_macros,
+            vec!["prod_gen_energycells_macro"]
+        );
+
+        assert_eq!(st.station_modules[0].macro_name, "pier_spl_harbor_01_macro");
+        assert!((st.station_modules[0].position.x - (-4.05)).abs() < 1e-3);
+        assert!((st.station_modules[0].position.y - (-632.3)).abs() < 1e-3);
+        assert!((st.station_modules[0].position.z - 77.28).abs() < 1e-3);
+        // +30 deg yaw rotates (0,0,200) -> (+100, 0, +173.205)
+        let rot_v = st.station_modules[0].rotation * Vec3::new(0.0, 0.0, 200.0);
+        assert!((rot_v.x - 100.0).abs() < 1e-2);
+        assert!((rot_v.z - 173.205).abs() < 1e-2);
+
+        assert_eq!(
+            st.station_modules[1].macro_name,
+            "prod_gen_energycells_macro"
+        );
+        assert!((st.station_modules[1].position.x - 500.0).abs() < 1e-3);
+        assert!((st.station_modules[1].position.z - (-250.0)).abs() < 1e-3);
+        let rot_q = st.station_modules[1].rotation * Vec3::new(0.0, 0.0, 10.0);
+        assert!((rot_q.x - 10.0).abs() < 1e-2);
+
+        assert_eq!(
+            st.station_modules[2].macro_name,
+            "defence_spl_disc_01_macro"
+        );
+        assert_eq!(st.station_modules[2].position, Vec3::ZERO);
     }
 }

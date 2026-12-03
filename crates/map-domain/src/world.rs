@@ -1,8 +1,17 @@
 use crate::ids::{FactionId, SectorId};
-use glam::Vec3;
+use glam::{Quat, Vec3};
 use std::collections::{HashMap, HashSet};
 
 pub type EntityId = u64;
+
+/// One structural station module placement parsed from a savegame's
+/// `<construction><sequence><entry>` block, in station-local metres (Left-Handed Y-up).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StationModulePlacement {
+    pub macro_name: String,
+    pub position: Vec3,
+    pub rotation: Quat,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveObjectKind {
@@ -69,6 +78,10 @@ pub struct World {
     /// Resolved at display time via `waregroups.xml` priority and `wares.xml`
     /// `factoryname` so single-ware factories and multi-ware complexes match X4.
     pub production_modules: HashMap<EntityId, Vec<String>>,
+    /// Ordered structural module placements (macro + station-local position/rotation
+    /// in metres) captured from `<construction><sequence><entry>` for 3D multi-module
+    /// station previews.
+    pub station_modules: HashMap<EntityId, Vec<StationModulePlacement>>,
     /// Stations carrying a wharf build-module (builds S/M ships). Drives the
     /// "Wharfs" map filter.
     pub wharf_stations: HashSet<EntityId>,
@@ -133,6 +146,7 @@ impl World {
             trade_offers: HashMap::new(),
             display_name_refs: HashMap::with_capacity(entity_count / 2),
             production_modules: HashMap::new(),
+            station_modules: HashMap::new(),
             wharf_stations: HashSet::new(),
             shipyard_stations: HashSet::new(),
             trade_stations: HashSet::new(),
@@ -217,6 +231,13 @@ impl World {
 
     pub fn trade_offers_of(&self, id: EntityId) -> &[TradeOffer] {
         self.trade_offers.get(&id).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub fn station_modules_of(&self, id: EntityId) -> &[StationModulePlacement] {
+        self.station_modules
+            .get(&id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     pub fn entities_in_sector(&self, sector: SectorId) -> &[EntityId] {

@@ -12,21 +12,26 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use glam::{EulerRot, Mat4, Quat, Vec3};
+use map_domain::world::StationModulePlacement;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
 use crate::macro_index::MacroIndex;
 use crate::vfs::{VfsIndex, VfsLayerFile, normalize_vfs_path};
-use crate::xmf::{compute_bounds, parse_xmf};
+use crate::xmf::{compute_bounds, parse_xmf_filtered};
 use crate::xml_parser::load_merged_xml_layers;
 
 pub use crate::xmf::{ModelMesh, ModelVertex};
 
 const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
-/// Preferred LOD lookup order for fast 3D preview loading (`lod1` is 5–10× smaller
-/// than `lod0` while visually indistinguishable in the preview card).
+/// Preferred LOD lookup order for single objects (`lod1` is 5–10× smaller than
+/// `lod0` while visually crisp in the preview card).
 const PREFERRED_LODS: [u32; 4] = [1, 0, 2, 3];
+/// Lighter LOD preference for medium multi-module stations (2–40 modules).
+const STATION_MED_LODS: [u32; 4] = [2, 3, 1, 0];
+/// Lightest LOD preference for huge multi-module complexes (> 40 modules).
+const STATION_LARGE_LODS: [u32; 4] = [3, 2, 1, 0];
 
 /// Cycle guard for component `<connection parent="...">` chains.
 const MAX_HIERARCHY_DEPTH: usize = 16;
@@ -34,6 +39,10 @@ const MAX_HIERARCHY_DEPTH: usize = 16;
 /// Station preset fallback caps (depth-1 child modules).
 const MAX_STATION_CHILD_MODULES: usize = 16;
 const MAX_STATION_TOTAL_VERTS: usize = 200_000;
+
+/// Multi-module station assembly vertex cap and per-module cache cap.
+const MAX_STATION_ASSEMBLY_VERTS: usize = 450_000;
+const MAX_CACHED_STATION_MODULES: usize = 256;
 
 /// General cap on merged vertices for any single loaded model.
 const MAX_MERGED_VERTICES: usize = 500_000;
@@ -43,6 +52,8 @@ pub struct ModelLoader {
     vfs: VfsIndex,
     macro_index: MacroIndex,
     component_index: MacroIndex,
+    /// Bounded cache of decoded station module meshes keyed by `(macro_lc, lod_tier)`.
+    module_cache: HashMap<(String, u8), Option<ModelMesh>>,
 }
 
 impl ModelLoader {
@@ -79,6 +90,7 @@ impl ModelLoader {
             vfs,
             macro_index,
             component_index,
+            module_cache: HashMap::new(),
         }
     }
 
@@ -90,7 +102,7 @@ impl ModelLoader {
             if trimmed.is_empty() {
                 continue;
             }
-            match self.load_single_macro(trimmed, 0) {
+            match self.load_single_macro(trimmed, 0, &PREFERRED_LODS, false) {
                 Ok(mesh) if !mesh.vertices.is_empty() && !mesh.indices.is_empty() => {
                     return Ok(mesh);
                 }
@@ -105,7 +117,100 @@ impl ModelLoader {
         Err(last_err)
     }
 
-    fn load_single_macro(&self, macro_name: &str, depth: usize) -> Result<ModelMesh, String> {
+    /// Assemble a complete multi-module station mesh from savegame module placements
+    /// (macro + station-local position/rotation in metres). Repeated module macros
+    /// are decoded once and cached internally so large complexes assemble quickly.
+    /// Falls back to [`Self::load_model_for_macros`] when `modules` is empty or
+    /// resolves zero visual geometry.
+    pub fn load_station_assembly(
+        &mut self,
+        modules: &[StationModulePlacement],
+        fallback_macros: &[String],
+    ) -> Result<ModelMesh, String> {
+        if modules.is_empty() {
+            return self.load_model_for_macros(fallback_macros);
+        }
+
+        let (lod_tier, preferred_lods, skip_details): (u8, &[u32; 4], bool) = if modules.len() == 1
+        {
+            (0, &PREFERRED_LODS, false)
+        } else if modules.len() <= 5 {
+            (1, &STATION_MED_LODS, true)
+        } else {
+            (2, &STATION_LARGE_LODS, true)
+        };
+
+        let mut merged_vertices: Vec<ModelVertex> = Vec::new();
+        let mut merged_indices: Vec<u32> = Vec::new();
+
+        for placement in modules {
+            let trimmed = placement.macro_name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let macro_lc = trimmed.to_ascii_lowercase();
+            if is_skipped_station_child_macro(&macro_lc) {
+                continue;
+            }
+
+            let cache_key = (macro_lc, lod_tier);
+            if !self.module_cache.contains_key(&cache_key) {
+                if self.module_cache.len() >= MAX_CACHED_STATION_MODULES {
+                    self.module_cache.clear();
+                }
+                let loaded = self
+                    .load_single_macro(trimmed, 1, preferred_lods, skip_details)
+                    .ok()
+                    .filter(|m| !m.vertices.is_empty() && !m.indices.is_empty());
+                self.module_cache.insert(cache_key.clone(), loaded);
+            }
+
+            let Some(Some(mod_mesh)) = self.module_cache.get(&cache_key) else {
+                continue;
+            };
+            if merged_vertices.len() + mod_mesh.vertices.len() > MAX_STATION_ASSEMBLY_VERTS {
+                continue;
+            }
+
+            let rot = if placement.rotation.length_squared() > 1e-12 {
+                placement.rotation.normalize()
+            } else {
+                Quat::IDENTITY
+            };
+            let mat = Mat4::from_rotation_translation(rot, placement.position);
+            append_transformed_mesh(
+                &mut merged_vertices,
+                &mut merged_indices,
+                mod_mesh,
+                mat,
+                rot,
+            );
+        }
+
+        if !merged_vertices.is_empty() && !merged_indices.is_empty() {
+            let (bounds_min, bounds_max) = compute_bounds(&merged_vertices);
+            return Ok(ModelMesh {
+                vertices: merged_vertices,
+                indices: merged_indices,
+                bounds_min,
+                bounds_max,
+            });
+        }
+
+        if !fallback_macros.is_empty() {
+            return self.load_model_for_macros(fallback_macros);
+        }
+
+        Err("station assembly resolved 0 visual modules".to_string())
+    }
+
+    fn load_single_macro(
+        &self,
+        macro_name: &str,
+        depth: usize,
+        preferred_lods: &[u32; 4],
+        skip_details: bool,
+    ) -> Result<ModelMesh, String> {
         let macro_path = self
             .macro_index
             .resolve(macro_name)
@@ -122,7 +227,7 @@ impl ModelLoader {
 
         // 1. Primary path: resolve `<component ref="..."/>` into visual parts.
         let comp_err = if let Some(ref comp_ref) = macro_info.component_ref {
-            match self.load_component_mesh(comp_ref) {
+            match self.load_component_mesh(comp_ref, preferred_lods, skip_details) {
                 Ok(mesh) if !mesh.vertices.is_empty() && !mesh.indices.is_empty() => {
                     return Ok(mesh);
                 }
@@ -163,7 +268,9 @@ impl ModelLoader {
             if is_skipped_station_child_macro(&child_lc) {
                 continue;
             }
-            let Ok(child_mesh) = self.load_single_macro(&child.macro_ref, 1) else {
+            let Ok(child_mesh) =
+                self.load_single_macro(&child.macro_ref, 1, &STATION_MED_LODS, true)
+            else {
                 continue;
             };
             if child_mesh.vertices.is_empty() || child_mesh.indices.is_empty() {
@@ -197,7 +304,12 @@ impl ModelLoader {
         })
     }
 
-    fn load_component_mesh(&self, component_ref: &str) -> Result<ModelMesh, String> {
+    fn load_component_mesh(
+        &self,
+        component_ref: &str,
+        preferred_lods: &[u32; 4],
+        skip_details: bool,
+    ) -> Result<ModelMesh, String> {
         let comp_path = self.component_index.resolve(component_ref).ok_or_else(|| {
             format!("component '{component_ref}' not found in index/components.xml")
         })?;
@@ -215,12 +327,32 @@ impl ModelLoader {
         let ext_prefix = extract_extension_prefix(comp_path);
         let world_transforms = resolve_connection_transforms(&parsed.connections);
 
-        // First try strict visual filtering; if 0 visual parts load, retry allowing decal/fx.
+        // When assembling multi-module stations, first try skipping close-up greeble
+        // `detail_*` parts (which only have lod0) so every module in a large complex
+        // stays light and fits inside the vertex budget. Fall back automatically if
+        // a module only declares `detail_*` parts.
+        if skip_details
+            && let Some(mesh) = self.assemble_component_parts(
+                &parsed,
+                &world_transforms,
+                ext_prefix,
+                preferred_lods,
+                /* allow_decal_fx */ false,
+                /* skip_details */ true,
+            )
+        {
+            return Ok(mesh);
+        }
+
+        // Strict exterior solid filtering; if 0 visual parts load (e.g. a pure FX/
+        // hologram object), retry relaxing non-exhaust decals/interior parts.
         if let Some(mesh) = self.assemble_component_parts(
             &parsed,
             &world_transforms,
             ext_prefix,
+            preferred_lods,
             /* allow_decal_fx */ false,
+            /* skip_details */ false,
         ) {
             return Ok(mesh);
         }
@@ -228,7 +360,9 @@ impl ModelLoader {
             &parsed,
             &world_transforms,
             ext_prefix,
+            preferred_lods,
             /* allow_decal_fx */ true,
+            /* skip_details */ false,
         ) {
             return Ok(mesh);
         }
@@ -243,13 +377,15 @@ impl ModelLoader {
         comp: &ParsedComponent,
         world_transforms: &[(Mat4, Quat)],
         ext_prefix: Option<&str>,
+        preferred_lods: &[u32; 4],
         allow_decal_fx: bool,
+        skip_details: bool,
     ) -> Option<ModelMesh> {
         let mut merged_vertices: Vec<ModelVertex> = Vec::new();
         let mut merged_indices: Vec<u32> = Vec::new();
 
         for (conn_idx, conn) in comp.connections.iter().enumerate() {
-            if is_skipped_connection_tags(&conn.tags, allow_decal_fx) {
+            if is_skipped_connection_tags(&conn.tags, allow_decal_fx, skip_details) {
                 continue;
             }
             let (world_mat, world_rot) = world_transforms[conn_idx];
@@ -262,10 +398,21 @@ impl ModelLoader {
                 if is_skipped_part_name(&part_lc, allow_decal_fx) {
                     continue;
                 }
+                if skip_details && part_lc.starts_with("detail_") {
+                    continue;
+                }
+                if is_skipped_part_materials(&part.materials, allow_decal_fx) {
+                    continue;
+                }
 
-                let Some(part_mesh) =
-                    self.load_part_mesh(&comp.source_geometry, ext_prefix, &part_lc, &part.lods)
-                else {
+                let Some(part_mesh) = self.load_part_mesh(
+                    &comp.source_geometry,
+                    ext_prefix,
+                    &part_lc,
+                    &part.lods,
+                    preferred_lods,
+                    /* strip_fx_materials */ !allow_decal_fx,
+                ) else {
                     continue;
                 };
                 if part_mesh.vertices.is_empty() || part_mesh.indices.is_empty() {
@@ -304,10 +451,12 @@ impl ModelLoader {
         ext_prefix: Option<&str>,
         part_name_lc: &str,
         available_lods: &[u32],
+        preferred_lods: &[u32; 4],
+        strip_fx_materials: bool,
     ) -> Option<ModelMesh> {
-        // Preferred order `[1, 0, 2, 3]`, then any remaining declared LODs ascending.
+        // Preferred LOD order, then any remaining declared LODs ascending.
         let mut candidate_lods: Vec<u32> = Vec::with_capacity(available_lods.len());
-        for &lod in &PREFERRED_LODS {
+        for &lod in preferred_lods {
             if available_lods.contains(&lod) {
                 candidate_lods.push(lod);
             }
@@ -315,7 +464,7 @@ impl ModelLoader {
         let mut extra: Vec<u32> = available_lods
             .iter()
             .copied()
-            .filter(|lod| !PREFERRED_LODS.contains(lod))
+            .filter(|lod| !preferred_lods.contains(lod))
             .collect();
         extra.sort_unstable();
         extra.dedup();
@@ -341,12 +490,12 @@ impl ModelLoader {
             let Some(raw) = bytes else {
                 continue;
             };
-            match parse_xmf(&raw) {
+            match parse_xmf_filtered(&raw, strip_fx_materials) {
                 Ok(mesh) if !mesh.vertices.is_empty() && !mesh.indices.is_empty() => {
                     return Some(mesh);
                 }
                 Ok(_) | Err(_) => {
-                    // Try next available LOD if this file was empty or malformed.
+                    // Try next available LOD if this file was empty, FX-only, or malformed.
                     continue;
                 }
             }
@@ -410,6 +559,7 @@ struct ParsedMacroInfo {
 struct ParsedPart {
     name: String,
     lods: Vec<u32>,
+    materials: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -783,6 +933,7 @@ fn parse_components_in_xml(xml: &[u8], fallback_geometry: &str) -> Vec<ParsedCom
                                         cur_part = Some(ParsedPart {
                                             name: trimmed.to_string(),
                                             lods: Vec::new(),
+                                            materials: Vec::new(),
                                         });
                                     }
                                 }
@@ -798,6 +949,16 @@ fn parse_components_in_xml(xml: &[u8], fallback_geometry: &str) -> Vec<ParsedCom
                             && !part.lods.contains(&idx)
                         {
                             part.lods.push(idx);
+                        } else if part_depth == 1
+                            && lods_depth == 1
+                            && name.eq_ignore_ascii_case("material")
+                            && let Some(ref mut part) = cur_part
+                            && let Some(mref) = attr_unescaped(e, "ref")
+                        {
+                            let m_lc = mref.trim().to_ascii_lowercase();
+                            if !m_lc.is_empty() && !part.materials.contains(&m_lc) {
+                                part.materials.push(m_lc);
+                            }
                         }
                     }
                 }
@@ -839,6 +1000,16 @@ fn parse_components_in_xml(xml: &[u8], fallback_geometry: &str) -> Vec<ParsedCom
                             && !part.lods.contains(&idx)
                         {
                             part.lods.push(idx);
+                        } else if part_depth == 1
+                            && lods_depth == 1
+                            && name.eq_ignore_ascii_case("material")
+                            && let Some(ref mut part) = cur_part
+                            && let Some(mref) = attr_unescaped(e, "ref")
+                        {
+                            let m_lc = mref.trim().to_ascii_lowercase();
+                            if !m_lc.is_empty() && !part.materials.contains(&m_lc) {
+                                part.materials.push(m_lc);
+                            }
                         }
                     }
                 }
@@ -966,11 +1137,29 @@ fn resolve_connection_transforms(connections: &[ParsedConnection]) -> Vec<(Mat4,
     world
 }
 
-fn is_skipped_connection_tags(tags: &[String], allow_decal_fx: bool) -> bool {
+fn is_skipped_connection_tags(tags: &[String], allow_decal_fx: bool, skip_details: bool) -> bool {
     for tag in tags {
         match tag.as_str() {
-            "collision" | "wreck" | "nocam" => return true,
-            "decal" if !allow_decal_fx => return true,
+            // Never render collision hulls, wrecks, camera-culled helpers, or
+            // velocity-scaled engine exhaust / RCS thruster plumes.
+            "collision" | "collisiononly" | "wreck" | "nocam" | "speedscale"
+            | "speedscale_forward" => return true,
+            // In strict exterior mode, also skip FX, decals, animated FX strips,
+            // and cockpit/walkway interior parts.
+            "fx" | "decal" | "textureanimation" | "visible_inside" | "trigger_inside"
+            | "trigger_interact" | "elevator_button"
+                if !allow_decal_fx =>
+            {
+                return true;
+            }
+            // In multi-module station assembly mode, skip close-up greeble detail
+            // parts (which only have lod0) so all modules fit cleanly in budget.
+            "detail_xs" | "detail_s" | "detail_m" | "detail_l" | "detail_xl" | "anim_cockpit"
+            | "envmap_cockpit" | "walk_stairway"
+                if skip_details =>
+            {
+                return true;
+            }
             _ => {}
         }
     }
@@ -978,13 +1167,83 @@ fn is_skipped_connection_tags(tags: &[String], allow_decal_fx: bool) -> bool {
 }
 
 fn is_skipped_part_name(part_name_lc: &str, allow_decal_fx: bool) -> bool {
-    if part_name_lc.ends_with("_wreck") || part_name_lc.ends_with("_collision") {
+    // Always skip collision volumes, wrecks, helper/anchor dummies, IK lookat
+    // targets, engine exhaust cones, and headlight cones.
+    if part_name_lc.ends_with("_wreck")
+        || part_name_lc.ends_with("_collision")
+        || part_name_lc.ends_with("_collisiononly")
+        || part_name_lc.starts_with("collisionsphere")
+        || part_name_lc.starts_with("dummy_")
+        || part_name_lc.contains("_dummy")
+        || part_name_lc.contains("lookat_target")
+        || part_name_lc.contains("lightcone")
+        || part_name_lc.contains("light_cone")
+        || part_name_lc.contains("exhaust")
+        || part_name_lc.starts_with("anim_flame")
+        || part_name_lc.starts_with("flame_")
+        || part_name_lc.contains("_flame_")
+        || part_name_lc.ends_with("_flame")
+        || part_name_lc.starts_with("anim_thruster")
+        || part_name_lc.starts_with("fx_thruster")
+    {
         return true;
     }
-    if !allow_decal_fx && (part_name_lc.starts_with("fx_") || part_name_lc.starts_with("decal_")) {
+
+    if !allow_decal_fx
+        && (part_name_lc.starts_with("fx_")
+            || part_name_lc.starts_with("part_fx_")
+            || part_name_lc.starts_with("decal_")
+            || part_name_lc.contains("_decals")
+            || part_name_lc.ends_with("_decal")
+            || part_name_lc.contains("poslight")
+            || part_name_lc.contains("screeneffect")
+            || part_name_lc.contains("screenborder")
+            || part_name_lc.contains("modetrim")
+            || part_name_lc.contains("windowtrim")
+            || part_name_lc.contains("cockpitglassinside")
+            || part_name_lc.contains("glass_inside")
+            || part_name_lc.contains("glass_dirt")
+            || part_name_lc.contains("glass_mode")
+            || part_name_lc.contains("glass_trim"))
+    {
         return true;
     }
     false
+}
+
+/// Returns true when a part declares XML materials and EVERY material belongs to
+/// non-solid FX, exhaust, lightcone, HUD overlay, interior glass, or floating decals.
+/// Multi-material hull parts (like `part_main` mixing hull + tiny emissive strips)
+/// are never skipped here.
+fn is_skipped_part_materials(materials: &[String], allow_decal_fx: bool) -> bool {
+    if materials.is_empty() {
+        return false;
+    }
+    // Always exclude pure exhaust / thruster / lightcone parts even on fallback.
+    if materials.iter().all(|m| {
+        m.contains("thruster")
+            || m.contains("engine_fx")
+            || m.contains("enginefx")
+            || m.contains("exhaust")
+            || m.contains("lightcone")
+            || m.contains("light_cone")
+    }) {
+        return true;
+    }
+    if allow_decal_fx {
+        return false;
+    }
+    materials.iter().all(|m| is_non_solid_part_material(m))
+}
+
+fn is_non_solid_part_material(mat_lc: &str) -> bool {
+    mat_lc.starts_with("p2fx.")
+        || mat_lc.starts_with("p1effects.")
+        || mat_lc.starts_with("effects.")
+        || mat_lc.starts_with("enginefx")
+        || crate::xmf::is_xmf_excluded_fx_material(mat_lc)
+        || mat_lc.contains("gradientcolour")
+        || mat_lc.contains("gradient_colour")
 }
 
 fn is_skipped_station_child_macro(macro_ref_lc: &str) -> bool {
@@ -1549,5 +1808,219 @@ mod tests {
         // After 90 deg yaw + translate (10, 0, 0): (2,0,0) becomes (10, 0, -2)
         assert!((mesh.vertices[1].pos[0] - 10.0).abs() < 1e-4);
         assert!((mesh.vertices[1].pos[2] - (-2.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn skips_exhaust_lightcone_dummy_and_decal_parts_while_keeping_dummy_parent_transforms() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = tmp.path();
+
+        let hull =
+            build_simple_triangle_xmf([[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [0.0, 2.0, 0.0]], false);
+        let thruster_housing = build_simple_triangle_xmf(
+            [[0.0, 0.0, -2.0], [1.0, 0.0, -2.0], [0.0, 1.0, -2.0]],
+            false,
+        );
+        let gear_child =
+            build_simple_triangle_xmf([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], false);
+        // Huge stray geometry for parts that MUST be excluded.
+        let stray = build_simple_triangle_xmf(
+            [[0.0, 0.0, 200.0], [50.0, 0.0, 200.0], [-50.0, 0.0, -200.0]],
+            false,
+        );
+
+        let macros_xml = br#"<index>
+  <entry name="ship_pe_test_macro" value="assets\ship_pe_test_macro"/>
+</index>"#;
+        let comps_xml = br#"<index>
+  <entry name="ship_pe_test" value="assets\ship_pe_test"/>
+</index>"#;
+        let macro_xml = br#"<macros>
+  <macro name="ship_pe_test_macro"><component ref="ship_pe_test"/></macro>
+</macros>"#;
+        let comp_xml = br#"<components>
+  <component name="ship_pe_test">
+    <source geometry="assets\ship_pe_test_data"/>
+    <connections>
+      <connection name="c_main" tags="engineeffect part">
+        <parts>
+          <part name="part_main">
+            <lods><lod index="0"><materials><material id="1" ref="p2generic.gen_p2_hulltexture_02_a"/></materials></lod></lods>
+          </part>
+        </parts>
+      </connection>
+      <connection name="c_thruster_housing" tags="part">
+        <parts>
+          <part name="detail_l_thrusters">
+            <lods><lod index="0"><materials><material id="1" ref="p2generic.gen_p2_hulltexture_01"/></materials></lod></lods>
+          </part>
+        </parts>
+      </connection>
+      <connection name="c_dummy" tags="animation nocollision part">
+        <offset><position x="10.0" y="0.0" z="0.0"/></offset>
+        <parts>
+          <part name="dummy_rear_landinggear"><lods><lod index="0"/></lods></part>
+        </parts>
+      </connection>
+      <connection name="c_gear" parent="dummy_rear_landinggear" tags="animation part">
+        <offset><position x="0.0" y="3.0" z="0.0"/></offset>
+        <parts>
+          <part name="part_rear_foot">
+            <lods><lod index="0"><materials><material id="1" ref="p2generic.gen_p2_hulltexture_02_a"/></materials></lod></lods>
+          </part>
+        </parts>
+      </connection>
+      <connection name="c_lightcone" tags="animation detail_l fx nocollision part textureanimation visible_inside">
+        <parts>
+          <part name="anim_lightcone_01001">
+            <lods><lod index="0"><materials><material id="1" ref="p2fx.fx_p2_lightcones_01_a"/></materials></lod></lods>
+          </part>
+        </parts>
+      </connection>
+      <connection name="c_flame" tags="animation detail_l engineeffect fx nocollision part speedscale_forward textureanimation">
+        <parts>
+          <part name="anim_flame_01">
+            <lods><lod index="0"><materials><material id="1" ref="p2fx.fx_p2_thruster_01"/></materials></lod></lods>
+          </part>
+        </parts>
+      </connection>
+      <connection name="c_decal_only" tags="detail_l nocollision part">
+        <parts>
+          <part name="detail_l_engines">
+            <lods><lod index="0"><materials><material id="1" ref="p2generic.gen_p2_decal_01"/></materials></lod></lods>
+          </part>
+        </parts>
+      </connection>
+      <connection name="c_lookat" tags="animation detail_xs nocollision part">
+        <parts>
+          <part name="detail_xs_lookat_target">
+            <lods><lod index="0"><materials><material id="1" ref="p2generic.gen_p2_hullpattern_01"/></materials></lod></lods>
+          </part>
+        </parts>
+      </connection>
+    </connections>
+  </component>
+</components>"#;
+
+        write_cat_dat(
+            game,
+            "01.cat",
+            "01.dat",
+            &[
+                ("index/macros.xml", macros_xml),
+                ("index/components.xml", comps_xml),
+                ("assets/ship_pe_test_macro.xml", macro_xml),
+                ("assets/ship_pe_test.xml", comp_xml),
+                ("assets/ship_pe_test_data/part_main-lod0.xmf", &hull),
+                (
+                    "assets/ship_pe_test_data/detail_l_thrusters-lod0.xmf",
+                    &thruster_housing,
+                ),
+                (
+                    "assets/ship_pe_test_data/dummy_rear_landinggear-lod0.xmf",
+                    &stray,
+                ),
+                (
+                    "assets/ship_pe_test_data/part_rear_foot-lod0.xmf",
+                    &gear_child,
+                ),
+                (
+                    "assets/ship_pe_test_data/anim_lightcone_01001-lod0.xmf",
+                    &stray,
+                ),
+                ("assets/ship_pe_test_data/anim_flame_01-lod0.xmf", &stray),
+                ("assets/ship_pe_test_data/detail_l_engines-lod0.xmf", &stray),
+                (
+                    "assets/ship_pe_test_data/detail_xs_lookat_target-lod0.xmf",
+                    &stray,
+                ),
+            ],
+        );
+
+        let mut loader = ModelLoader::new(game, None, None);
+        let mesh = loader
+            .load_model_for_macros(&["ship_pe_test_macro".to_string()])
+            .unwrap();
+
+        // Exactly 3 solid parts kept (part_main, detail_l_thrusters, part_rear_foot) = 9 vertices.
+        assert_eq!(mesh.vertices.len(), 9);
+        // Bounds stay tightly within solid hull + gear child (x: 0..11, y: 0..4, z: -2..0),
+        // proving lightcone / flame / dummy / decal / lookat_target were all excluded AND
+        // part_rear_foot inherited dummy_rear_landinggear's x=+10 parent offset.
+        assert!((mesh.bounds_min[2] - (-2.0)).abs() < 1e-4);
+        assert!((mesh.bounds_max[2] - 0.0).abs() < 1e-4);
+        assert!((mesh.bounds_max[0] - 11.0).abs() < 1e-4);
+        assert!((mesh.bounds_max[1] - 4.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn load_station_assembly_places_and_caches_multiple_modules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = tmp.path();
+
+        let mod_a_lod2 =
+            build_simple_triangle_xmf([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]], false);
+        let mod_b_lod2 =
+            build_simple_triangle_xmf([[0.0, 0.0, 0.0], [0.0, 0.0, 20.0], [0.0, 5.0, 0.0]], false);
+
+        let macros_xml = br#"<index>
+  <entry name="mod_a_macro" value="assets\mod_a_macro"/>
+  <entry name="mod_b_macro" value="assets\mod_b_macro"/>
+</index>"#;
+        let comps_xml = br#"<index>
+  <entry name="mod_a" value="assets\mod_a"/>
+  <entry name="mod_b" value="assets\mod_b"/>
+</index>"#;
+        let mac_a =
+            br#"<macros><macro name="mod_a_macro"><component ref="mod_a"/></macro></macros>"#;
+        let mac_b =
+            br#"<macros><macro name="mod_b_macro"><component ref="mod_b"/></macro></macros>"#;
+        let comp_a = br#"<components><component name="mod_a"><source geometry="assets\mod_a_data"/><connections><connection name="c0" tags="part"><parts><part name="part_main"><lods><lod index="0"/><lod index="2"/></lods></part></parts></connection></connections></component></components>"#;
+        let comp_b = br#"<components><component name="mod_b"><source geometry="assets\mod_b_data"/><connections><connection name="c0" tags="part"><parts><part name="part_main"><lods><lod index="2"/></lods></part></parts></connection></connections></component></components>"#;
+
+        write_cat_dat(
+            game,
+            "01.cat",
+            "01.dat",
+            &[
+                ("index/macros.xml", macros_xml),
+                ("index/components.xml", comps_xml),
+                ("assets/mod_a_macro.xml", mac_a),
+                ("assets/mod_b_macro.xml", mac_b),
+                ("assets/mod_a.xml", comp_a),
+                ("assets/mod_b.xml", comp_b),
+                ("assets/mod_a_data/part_main-lod2.xmf", &mod_a_lod2),
+                ("assets/mod_b_data/part_main-lod2.xmf", &mod_b_lod2),
+            ],
+        );
+
+        let mut loader = ModelLoader::new(game, None, None);
+        let placements = vec![
+            StationModulePlacement {
+                macro_name: "mod_a_macro".to_string(),
+                position: Vec3::new(0.0, 0.0, 0.0),
+                rotation: Quat::IDENTITY,
+            },
+            StationModulePlacement {
+                macro_name: "mod_a_macro".to_string(),
+                position: Vec3::new(100.0, 0.0, 0.0),
+                rotation: Quat::IDENTITY,
+            },
+            StationModulePlacement {
+                macro_name: "mod_b_macro".to_string(),
+                position: Vec3::new(-50.0, 0.0, 0.0),
+                rotation: Quat::from_euler(EulerRot::YXZ, 90.0f32.to_radians(), 0.0, 0.0),
+            },
+        ];
+
+        let mesh = loader.load_station_assembly(&placements, &[]).unwrap();
+        // 3 placed modules × 3 vertices each = 9 vertices.
+        assert_eq!(mesh.vertices.len(), 9);
+        assert_eq!(mesh.indices.len(), 9);
+        // Second mod_a at x=100 reaches x=110; mod_b at x=-50 rotated +90 deg yaw maps +Z(20) to +X(20) -> -30.
+        assert!((mesh.bounds_min[0] - (-50.0)).abs() < 1e-3);
+        assert!((mesh.bounds_max[0] - 110.0).abs() < 1e-3);
+        // Only 2 unique module macros cached.
+        assert_eq!(loader.module_cache.len(), 2);
     }
 }
