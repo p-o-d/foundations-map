@@ -591,6 +591,9 @@ pub struct ModelPreviewManager {
     pub camera: PreviewCamera,
     /// Sticky collapsed/expanded state preserved across selections.
     pub collapsed: bool,
+    /// Optional user-enlarged `(card_width, viewport_height)` preserved across selections.
+    /// `None` uses the default (and minimum) compact preview size.
+    pub custom_size: Option<egui::Vec2>,
     /// Last active selection seen by the preview card, used to detect selection changes.
     last_selection: Option<PreviewSelection>,
 }
@@ -656,6 +659,7 @@ impl ModelPreviewManager {
             worker_handle: None,
             camera: PreviewCamera::default(),
             collapsed: false,
+            custom_size: None,
             last_selection: None,
         }
     }

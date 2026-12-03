@@ -29,7 +29,76 @@ const CARD_ANCHOR_OFFSET: f32 = 14.0;
 const VIEWPORT_HEIGHT_NORMAL: f32 = 188.0;
 const VIEWPORT_HEIGHT_COMPACT: f32 = 132.0;
 const COMPACT_VIEWPORT_THRESHOLD: f32 = 420.0;
+/// Preset enlarged card width / viewport height toggled by the header resize button.
+const EXPANDED_CARD_WIDTH: f32 = 460.0;
+const EXPANDED_VIEWPORT_HEIGHT: f32 = 340.0;
+/// Approximate vertical chrome overhead (frame margins + header + item spacing).
+const CARD_CHROME_HEIGHT: f32 = 44.0;
+/// Hit target size for the bottom-right corner drag-resize handle.
+const RESIZE_GRIP_SIZE: f32 = 16.0;
 const ANIM_TICK_MS: u64 = 33;
+
+#[derive(Clone, Copy, Debug)]
+struct CardDimensions {
+    default_card_w: f32,
+    default_vp_h: f32,
+    max_card_w: f32,
+    max_vp_h: f32,
+    card_w: f32,
+    vp_h: f32,
+}
+
+impl CardDimensions {
+    fn compute(view_rect: Rect, collapsed: bool, custom_size: Option<Vec2>) -> Self {
+        let avail_w = (view_rect.width() - CARD_ANCHOR_OFFSET * 2.0).max(0.0);
+        let default_card_w = avail_w.clamp(CARD_MIN_WIDTH, CARD_MAX_WIDTH);
+        let default_vp_h = if view_rect.height() < COMPACT_VIEWPORT_THRESHOLD {
+            VIEWPORT_HEIGHT_COMPACT
+        } else {
+            VIEWPORT_HEIGHT_NORMAL
+        };
+
+        let max_card_w = (avail_w * 0.85).max(default_card_w);
+        let avail_vp_h =
+            (view_rect.height() - CARD_ANCHOR_OFFSET * 2.0 - CARD_CHROME_HEIGHT).max(0.0);
+        let max_vp_h = (avail_vp_h * 0.85).max(default_vp_h);
+
+        let (card_w, vp_h) = if collapsed {
+            (default_card_w, default_vp_h)
+        } else if let Some(sz) = custom_size {
+            (
+                sz.x.clamp(default_card_w, max_card_w),
+                sz.y.clamp(default_vp_h, max_vp_h),
+            )
+        } else {
+            (default_card_w, default_vp_h)
+        };
+
+        Self {
+            default_card_w,
+            default_vp_h,
+            max_card_w,
+            max_vp_h,
+            card_w,
+            vp_h,
+        }
+    }
+
+    fn can_enlarge(&self) -> bool {
+        self.max_card_w > self.default_card_w + 8.0 || self.max_vp_h > self.default_vp_h + 8.0
+    }
+
+    fn is_enlarged(&self) -> bool {
+        self.card_w > self.default_card_w + 1.0 || self.vp_h > self.default_vp_h + 1.0
+    }
+
+    fn preset_expanded_size(&self) -> Vec2 {
+        Vec2::new(
+            EXPANDED_CARD_WIDTH.clamp(self.default_card_w, self.max_card_w),
+            EXPANDED_VIEWPORT_HEIGHT.clamp(self.default_vp_h, self.max_vp_h),
+        )
+    }
+}
 
 /// Layout and interaction result returned by [`show`] so `SectorView3D` can
 /// shield the underlying 3D canvas and route 2D labels around the card.
@@ -85,14 +154,9 @@ pub fn show(
         view_rect.left() + CARD_ANCHOR_OFFSET,
         view_rect.top() + CARD_ANCHOR_OFFSET,
     );
-    let card_w =
-        (view_rect.width() - CARD_ANCHOR_OFFSET * 2.0).clamp(CARD_MIN_WIDTH, CARD_MAX_WIDTH);
-    let inner_w = (card_w - 16.0).max(160.0);
-    let vp_h = if view_rect.height() < COMPACT_VIEWPORT_THRESHOLD {
-        VIEWPORT_HEIGHT_COMPACT
-    } else {
-        VIEWPORT_HEIGHT_NORMAL
-    };
+    let dims = CardDimensions::compute(view_rect, manager.collapsed, manager.custom_size);
+    let inner_w = (dims.card_w - 16.0).max(160.0);
+    let vp_h = dims.vp_h;
 
     let mut interacted = false;
 
@@ -111,7 +175,9 @@ pub fn show(
 
                     // ── Header Bar (~22 px inner, ~34-38 px collapsed card) ──
                     let show_reset = !manager.collapsed && is_ready;
-                    let right_btns_w = if show_reset { 46.0 } else { 22.0 };
+                    let show_size_toggle = !manager.collapsed && dims.can_enlarge();
+                    let btn_count = 1 + usize::from(show_reset) + usize::from(show_size_toggle);
+                    let right_btns_w = (btn_count as f32) * 24.0 - 2.0;
                     let name_max_w = (inner_w - 14.0 - right_btns_w).max(60.0);
 
                     ui.horizontal(|ui| {
@@ -157,6 +223,24 @@ pub fn show(
                                 interacted = true;
                             }
 
+                            if show_size_toggle {
+                                let enlarged = dims.is_enlarged();
+                                let tip = if enlarged {
+                                    "Restore default preview size"
+                                } else {
+                                    "Enlarge 3D model preview"
+                                };
+                                if draw_resize_toggle_btn(ui, enlarged, tip).clicked() {
+                                    manager.custom_size = if enlarged {
+                                        None
+                                    } else {
+                                        Some(dims.preset_expanded_size())
+                                    };
+                                    interacted = true;
+                                    ctx.request_repaint();
+                                }
+                            }
+
                             if show_reset
                                 && draw_header_icon_btn(ui, "↺", "Reset view (double-click)")
                                     .clicked()
@@ -170,8 +254,61 @@ pub fn show(
 
                     // ── Recessed 3D Viewport Well (expanded only) ────────────
                     if !manager.collapsed {
-                        let (vp_rect, vp_resp) = ui
-                            .allocate_exact_size(Vec2::new(inner_w, vp_h), Sense::click_and_drag());
+                        let (vp_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(inner_w, vp_h), Sense::hover());
+
+                        // Register bottom-right corner drag-resize handle BEFORE viewport
+                        // orbit interaction so resizing never steals camera drag or orbits.
+                        let grip_resp = if dims.can_enlarge() {
+                            let grip_rect = Rect::from_min_max(
+                                Pos2::new(
+                                    vp_rect.right() - RESIZE_GRIP_SIZE,
+                                    vp_rect.bottom() - RESIZE_GRIP_SIZE,
+                                ),
+                                vp_rect.max,
+                            );
+                            Some(ui.interact(
+                                grip_rect,
+                                ui.scope_id().with("preview_resize_grip"),
+                                Sense::click_and_drag(),
+                            ))
+                        } else {
+                            None
+                        };
+
+                        let vp_resp = ui.interact(
+                            vp_rect,
+                            ui.scope_id().with("preview_viewport"),
+                            Sense::click_and_drag(),
+                        );
+
+                        let mut grip_active = false;
+                        if let Some(ref g) = grip_resp {
+                            if g.dragged_by(egui::PointerButton::Primary) {
+                                let delta = g.drag_delta();
+                                let new_w = (dims.card_w + delta.x)
+                                    .clamp(dims.default_card_w, dims.max_card_w);
+                                let new_h =
+                                    (dims.vp_h + delta.y).clamp(dims.default_vp_h, dims.max_vp_h);
+                                if new_w <= dims.default_card_w + 0.5
+                                    && new_h <= dims.default_vp_h + 0.5
+                                {
+                                    manager.custom_size = None;
+                                } else {
+                                    manager.custom_size = Some(Vec2::new(new_w, new_h));
+                                }
+                                ctx.request_repaint();
+                            } else if g.double_clicked() {
+                                manager.custom_size = None;
+                                ctx.request_repaint();
+                            }
+                            if g.hovered() || g.dragged() {
+                                ctx.set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+                                grip_active = true;
+                            }
+                            interacted |= g.clicked() || g.double_clicked() || g.dragged();
+                        }
+
                         interacted |=
                             vp_resp.clicked() || vp_resp.double_clicked() || vp_resp.dragged();
 
@@ -184,7 +321,8 @@ pub fn show(
                             PreviewState::Ready { mesh_id, mesh } => {
                                 let mut user_moved = false;
 
-                                if vp_resp.dragged_by(egui::PointerButton::Primary) {
+                                if !grip_active && vp_resp.dragged_by(egui::PointerButton::Primary)
+                                {
                                     let delta = vp_resp.drag_delta();
                                     manager.camera.orbit(delta.x * 0.011, -delta.y * 0.011);
                                     user_moved = true;
@@ -197,15 +335,17 @@ pub fn show(
                                     user_moved = true;
                                 }
 
-                                if vp_resp.double_clicked() {
+                                if !grip_active && vp_resp.double_clicked() {
                                     manager.camera.reset();
                                     user_moved = true;
                                 }
 
-                                if vp_resp.dragged() {
-                                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-                                } else if vp_resp.hovered() {
-                                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                                if !grip_active {
+                                    if vp_resp.dragged() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                                    } else if vp_resp.hovered() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                                    }
                                 }
 
                                 let dt = ui.input(|i| i.unstable_dt).min(0.1);
@@ -236,7 +376,7 @@ pub fn show(
                                 );
                                 ui.painter().add(cb);
 
-                                if vp_resp.hovered() {
+                                if vp_resp.hovered() && !grip_active {
                                     ui.painter().text(
                                         Pos2::new(vp_rect.left() + 7.0, vp_rect.bottom() - 6.0),
                                         egui::Align2::LEFT_BOTTOM,
@@ -263,6 +403,17 @@ pub fn show(
                             Stroke::new(1.0, theme::BORDER_SUBTLE),
                             egui::StrokeKind::Inside,
                         );
+
+                        // Subtle bottom-right diagonal resize grip ticks
+                        if let Some(g) = grip_resp {
+                            let grip_col = if g.dragged() || g.hovered() {
+                                theme::ACCENT
+                            } else {
+                                theme::with_alpha(theme::TEXT_MUTED, 145)
+                            };
+                            draw_resize_grip(ui.painter(), vp_rect, grip_col);
+                            g.on_hover_text("Drag to resize · Double-click to reset");
+                        }
                     }
                 });
         });
@@ -304,6 +455,68 @@ fn draw_header_icon_btn(ui: &mut egui::Ui, glyph: &str, tooltip: &str) -> egui::
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp.on_hover_text(tooltip)
+}
+
+/// Compact 20×20 vector-drawn expand/restore button (avoids font-glyph fallback issues).
+fn draw_resize_toggle_btn(ui: &mut egui::Ui, enlarged: bool, tooltip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+    let bg = if resp.is_pointer_button_down_on() {
+        theme::BG_ACTIVE
+    } else if resp.hovered() {
+        theme::BG_WIDGET
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
+    }
+    let col = if resp.hovered() {
+        theme::TEXT_PRIMARY
+    } else {
+        theme::TEXT_MUTED
+    };
+    let stroke = Stroke::new(1.3, col);
+    let c = rect.center();
+    let d = 4.5_f32;
+    let p = ui.painter();
+
+    if !enlarged {
+        // Outward arrows pointing toward top-right and bottom-left corners
+        let tr = Pos2::new(c.x + d, c.y - d);
+        let bl = Pos2::new(c.x - d, c.y + d);
+        p.line_segment([bl, tr], stroke);
+        p.line_segment([Pos2::new(tr.x - 3.5, tr.y), tr], stroke);
+        p.line_segment([tr, Pos2::new(tr.x, tr.y + 3.5)], stroke);
+        p.line_segment([Pos2::new(bl.x + 3.5, bl.y), bl], stroke);
+        p.line_segment([bl, Pos2::new(bl.x, bl.y - 3.5)], stroke);
+    } else {
+        // Inward arrows pointing toward center (restore default size)
+        let tr_outer = Pos2::new(c.x + d, c.y - d);
+        let tr_tip = Pos2::new(c.x + 1.2, c.y - 1.2);
+        let bl_outer = Pos2::new(c.x - d, c.y + d);
+        let bl_tip = Pos2::new(c.x - 1.2, c.y + 1.2);
+        p.line_segment([tr_outer, tr_tip], stroke);
+        p.line_segment([Pos2::new(tr_tip.x + 3.2, tr_tip.y), tr_tip], stroke);
+        p.line_segment([tr_tip, Pos2::new(tr_tip.x, tr_tip.y - 3.2)], stroke);
+        p.line_segment([bl_outer, bl_tip], stroke);
+        p.line_segment([Pos2::new(bl_tip.x - 3.2, bl_tip.y), bl_tip], stroke);
+        p.line_segment([bl_tip, Pos2::new(bl_tip.x, bl_tip.y + 3.2)], stroke);
+    }
+
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text(tooltip)
+}
+
+/// Draw 3 subtle diagonal grip ticks in the bottom-right corner of the viewport well.
+fn draw_resize_grip(painter: &egui::Painter, vp_rect: Rect, color: Color32) {
+    let stroke = Stroke::new(1.15, color);
+    let r = vp_rect.right() - 2.5;
+    let b = vp_rect.bottom() - 2.5;
+    for offset in [3.5_f32, 7.0, 10.5] {
+        painter.line_segment([Pos2::new(r - offset, b), Pos2::new(r, b - offset)], stroke);
+    }
 }
 
 /// Animated cyan 3-arc tactical spinner + crosshair reticle + centered status label.
@@ -562,6 +775,71 @@ mod tests {
             col.height() < 56.0,
             "collapsed height should be compact header only, got {}",
             col.height()
+        );
+    }
+
+    #[test]
+    fn preview_card_enlarges_above_default_and_clamps_minimum_to_default() {
+        let view_rect = Rect::from_min_size(Pos2::new(0.0, 40.0), Vec2::new(1280.0, 800.0));
+
+        // Default size when custom_size is None
+        let def = CardDimensions::compute(view_rect, false, None);
+        assert!((def.card_w - CARD_MAX_WIDTH).abs() < 1e-3);
+        assert!((def.vp_h - VIEWPORT_HEIGHT_NORMAL).abs() < 1e-3);
+        assert!(!def.is_enlarged());
+        assert!(def.can_enlarge());
+
+        // Attempting to shrink below default clamps strictly to the default (smallest) size
+        let shrunk = CardDimensions::compute(view_rect, false, Some(Vec2::new(100.0, 80.0)));
+        assert!((shrunk.card_w - def.default_card_w).abs() < 1e-3);
+        assert!((shrunk.vp_h - def.default_vp_h).abs() < 1e-3);
+        assert!(!shrunk.is_enlarged());
+
+        // Preset expanded size grows cleanly above default and renders larger card
+        let preset = def.preset_expanded_size();
+        assert!(preset.x > def.default_card_w + 100.0);
+        assert!(preset.y > def.default_vp_h + 100.0);
+
+        // Oversized custom_size is clamped to the responsive viewport cap
+        let huge = CardDimensions::compute(view_rect, false, Some(Vec2::new(5000.0, 5000.0)));
+        assert!(huge.card_w <= view_rect.width());
+        assert!(huge.vp_h <= view_rect.height());
+        assert!(huge.is_enlarged());
+
+        // Full UI render check with custom_size set
+        let ctx = egui::Context::default();
+        let sector = test_sector();
+        let universe = Universe::default();
+        let mut manager = ModelPreviewManager::new(None, None);
+        manager.custom_size = Some(preset);
+
+        let mut enlarged_rect = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            enlarged_rect = show(
+                ui.ctx(),
+                view_rect,
+                Some(&sector),
+                None,
+                &universe,
+                Some(ObjectId(7)),
+                None,
+                &mut manager,
+            )
+            .rect;
+        });
+        out.textures_delta.clear();
+        let rect = enlarged_rect.expect("enlarged preview card should render");
+        assert!(
+            rect.width() >= EXPANDED_CARD_WIDTH - 2.0,
+            "expected enlarged width >= {}, got {}",
+            EXPANDED_CARD_WIDTH,
+            rect.width()
+        );
+        assert!(
+            rect.height() >= EXPANDED_VIEWPORT_HEIGHT,
+            "expected enlarged height >= {}, got {}",
+            EXPANDED_VIEWPORT_HEIGHT,
+            rect.height()
         );
     }
 }
