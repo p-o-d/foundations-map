@@ -12,9 +12,9 @@ use quick_xml::events::{BytesStart, Event};
 
 use super::types::{EntityRecord, GateRecord, SectorChunkResult};
 
-/// Cap on stored structural module placements per station so mega-complexes
-/// stay fast and bounded in RAM while preserving full station silhouettes.
-const MAX_PARSED_STATION_MODULES: usize = 128;
+/// Cap on stored structural module placements per station so even massive
+/// player mega-complexes (500+ modules) render completely while staying bounded.
+const MAX_PARSED_STATION_MODULES: usize = 2048;
 
 /// Parse one sector subtree, returning only live ships/stations. Thin wrapper
 /// over [`parse_sector_chunk_full`] for callers/tests that only inspect entities.

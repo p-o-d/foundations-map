@@ -40,8 +40,12 @@ const MAX_HIERARCHY_DEPTH: usize = 16;
 const MAX_STATION_CHILD_MODULES: usize = 16;
 const MAX_STATION_TOTAL_VERTS: usize = 200_000;
 
-/// Multi-module station assembly vertex cap and per-module cache cap.
-const MAX_STATION_ASSEMBLY_VERTS: usize = 450_000;
+/// Multi-module station assembly vertex budgets and per-module cache cap.
+/// Above `STATION_SIMPLIFY_THRESHOLD_VERTS`, unique modules are lightly grid-welded
+/// so 100% of modules in 400+ module mega-complexes render without dropping wings.
+const STATION_SIMPLIFY_THRESHOLD_VERTS: usize = 900_000;
+const STATION_SIMPLIFY_TARGET_VERTS: f32 = 650_000.0;
+const MAX_STATION_ASSEMBLY_VERTS: usize = 2_500_000;
 const MAX_CACHED_STATION_MODULES: usize = 256;
 
 /// General cap on merged vertices for any single loaded model.
@@ -140,8 +144,11 @@ impl ModelLoader {
             (2, &STATION_LARGE_LODS, true)
         };
 
-        let mut merged_vertices: Vec<ModelVertex> = Vec::new();
-        let mut merged_indices: Vec<u32> = Vec::new();
+        // Pass 1: resolve & cache every unique module macro (exact-welding UV-split
+        // duplicate vertices) and compute total vertex count across all placements.
+        let mut estimated_verts: usize = 0;
+        let mut active_placements: Vec<(&StationModulePlacement, String)> =
+            Vec::with_capacity(modules.len());
 
         for placement in modules {
             let trimmed = placement.macro_name.trim();
@@ -153,7 +160,7 @@ impl ModelLoader {
                 continue;
             }
 
-            let cache_key = (macro_lc, lod_tier);
+            let cache_key = (macro_lc.clone(), lod_tier);
             if !self.module_cache.contains_key(&cache_key) {
                 if self.module_cache.len() >= MAX_CACHED_STATION_MODULES {
                     self.module_cache.clear();
@@ -161,11 +168,56 @@ impl ModelLoader {
                 let loaded = self
                     .load_single_macro(trimmed, 1, preferred_lods, skip_details)
                     .ok()
-                    .filter(|m| !m.vertices.is_empty() && !m.indices.is_empty());
+                    .filter(|m| !m.vertices.is_empty() && !m.indices.is_empty())
+                    .map(weld_exact_vertices);
                 self.module_cache.insert(cache_key.clone(), loaded);
             }
 
-            let Some(Some(mod_mesh)) = self.module_cache.get(&cache_key) else {
+            if let Some(Some(mod_mesh)) = self.module_cache.get(&cache_key) {
+                estimated_verts = estimated_verts.saturating_add(mod_mesh.vertices.len());
+                active_placements.push((placement, macro_lc));
+            }
+        }
+
+        // Pass 2: for huge mega-complexes (e.g. 400+ modules) exceeding the vertex
+        // threshold, lightly cluster-simplify each unique module ONCE so every single
+        // module in the complex stays visible instead of truncating later wings.
+        let simplified_map: Option<HashMap<String, ModelMesh>> = if estimated_verts
+            > STATION_SIMPLIFY_THRESHOLD_VERTS
+        {
+            let ratio = (estimated_verts as f32 / STATION_SIMPLIFY_TARGET_VERTS).sqrt();
+            let cell_fraction = (0.014 * ratio).clamp(0.014, 0.065);
+            let mut map = HashMap::new();
+            for (_, macro_lc) in &active_placements {
+                if map.contains_key(macro_lc) {
+                    continue;
+                }
+                if let Some(Some(base_mesh)) = self.module_cache.get(&(macro_lc.clone(), lod_tier))
+                {
+                    map.insert(
+                        macro_lc.clone(),
+                        simplify_module_mesh(base_mesh, cell_fraction),
+                    );
+                }
+            }
+            Some(map)
+        } else {
+            None
+        };
+
+        // Pass 3: transform and merge every module placement.
+        let mut merged_vertices: Vec<ModelVertex> = Vec::new();
+        let mut merged_indices: Vec<u32> = Vec::new();
+
+        for (placement, macro_lc) in &active_placements {
+            let mod_mesh = if let Some(ref smap) = simplified_map {
+                smap.get(macro_lc)
+            } else {
+                self.module_cache
+                    .get(&(macro_lc.clone(), lod_tier))
+                    .and_then(Option::as_ref)
+            };
+            let Some(mod_mesh) = mod_mesh else {
                 continue;
             };
             if merged_vertices.len() + mod_mesh.vertices.len() > MAX_STATION_ASSEMBLY_VERTS {
@@ -1142,8 +1194,8 @@ fn is_skipped_connection_tags(tags: &[String], allow_decal_fx: bool, skip_detail
         match tag.as_str() {
             // Never render collision hulls, wrecks, camera-culled helpers, or
             // velocity-scaled engine exhaust / RCS thruster plumes.
-            "collision" | "collisiononly" | "wreck" | "nocam" | "speedscale"
-            | "speedscale_forward" => return true,
+            "collision" | "collisiononly" | "collisionbox" | "geometryinvisible" | "wreck"
+            | "nocam" | "speedscale" | "speedscale_forward" => return true,
             // In strict exterior mode, also skip FX, decals, animated FX strips,
             // and cockpit/walkway interior parts.
             "fx" | "decal" | "textureanimation" | "visible_inside" | "trigger_inside"
@@ -1173,6 +1225,8 @@ fn is_skipped_part_name(part_name_lc: &str, allow_decal_fx: bool) -> bool {
         || part_name_lc.ends_with("_collision")
         || part_name_lc.ends_with("_collisiononly")
         || part_name_lc.starts_with("collisionsphere")
+        || part_name_lc.starts_with("bounding_box")
+        || part_name_lc.starts_with("damagearea")
         || part_name_lc.starts_with("dummy_")
         || part_name_lc.contains("_dummy")
         || part_name_lc.contains("lookat_target")
@@ -1280,6 +1334,163 @@ fn append_transformed_mesh(
 
     for &idx in &part_mesh.indices {
         out_indices.push(base_vertex + idx);
+    }
+}
+
+/// Deduplicate vertices that share identical `(position, normal)` (split only by
+/// UVs or material seams in X4 `.xmf` buffers, which the untextured preview ignores).
+fn weld_exact_vertices(mesh: ModelMesh) -> ModelMesh {
+    if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+        return mesh;
+    }
+
+    let mut map: HashMap<[u32; 6], u32> = HashMap::with_capacity(mesh.vertices.len());
+    let mut new_verts: Vec<ModelVertex> = Vec::with_capacity(mesh.vertices.len());
+    let mut remap: Vec<u32> = Vec::with_capacity(mesh.vertices.len());
+
+    let canonical_bits = |f: f32| -> u32 {
+        if f == 0.0 {
+            0.0f32.to_bits()
+        } else {
+            f.to_bits()
+        }
+    };
+
+    for v in &mesh.vertices {
+        let key = [
+            canonical_bits(v.pos[0]),
+            canonical_bits(v.pos[1]),
+            canonical_bits(v.pos[2]),
+            canonical_bits(v.normal[0]),
+            canonical_bits(v.normal[1]),
+            canonical_bits(v.normal[2]),
+        ];
+        let idx = *map.entry(key).or_insert_with(|| {
+            let next = new_verts.len() as u32;
+            new_verts.push(*v);
+            next
+        });
+        remap.push(idx);
+    }
+
+    let mut new_indices = Vec::with_capacity(mesh.indices.len());
+    for tri in mesh.indices.as_chunks::<3>().0 {
+        let a = remap[tri[0] as usize];
+        let b = remap[tri[1] as usize];
+        let c = remap[tri[2] as usize];
+        if a != b && b != c && a != c {
+            new_indices.push(a);
+            new_indices.push(b);
+            new_indices.push(c);
+        }
+    }
+
+    if new_verts.is_empty() || new_indices.is_empty() {
+        return mesh;
+    }
+
+    ModelMesh {
+        vertices: new_verts,
+        indices: new_indices,
+        bounds_min: mesh.bounds_min,
+        bounds_max: mesh.bounds_max,
+    }
+}
+
+/// Lightweight spatial-grid vertex clustering for huge multi-module mega-complexes.
+/// Merges nearby vertices within `cell_fraction` of the module's bounding diagonal,
+/// drops degenerate triangles, and preserves the module's 3D silhouette.
+fn simplify_module_mesh(mesh: &ModelMesh, cell_fraction: f32) -> ModelMesh {
+    if mesh.vertices.len() < 120 || mesh.indices.len() < 360 || cell_fraction <= 0.0 {
+        return mesh.clone();
+    }
+
+    let min = Vec3::from_array(mesh.bounds_min);
+    let max = Vec3::from_array(mesh.bounds_max);
+    let diag = (max - min).length();
+    if !diag.is_finite() || diag < 1e-4 {
+        return mesh.clone();
+    }
+    let cell = (diag * cell_fraction).max(0.25);
+    let inv_cell = 1.0 / cell;
+
+    // Cluster by `(cell_x, cell_y, cell_z, normal_octant)` so sharp corners stay crisp.
+    struct Accum {
+        pos_sum: Vec3,
+        norm_sum: Vec3,
+        count: u32,
+        out_idx: u32,
+    }
+
+    let mut cells: HashMap<(i32, i32, i32, u8), usize> =
+        HashMap::with_capacity(mesh.vertices.len() / 2);
+    let mut accums: Vec<Accum> = Vec::with_capacity(mesh.vertices.len() / 2);
+    let mut vert_to_cell: Vec<u32> = Vec::with_capacity(mesh.vertices.len());
+
+    for v in &mesh.vertices {
+        let p = Vec3::from_array(v.pos);
+        let n = Vec3::from_array(v.normal);
+        let cx = ((p.x - min.x) * inv_cell).floor() as i32;
+        let cy = ((p.y - min.y) * inv_cell).floor() as i32;
+        let cz = ((p.z - min.z) * inv_cell).floor() as i32;
+        let oct =
+            (u8::from(n.x >= 0.0)) | (u8::from(n.y >= 0.0) << 1) | (u8::from(n.z >= 0.0) << 2);
+        let key = (cx, cy, cz, oct);
+        let slot = if let Some(&existing) = cells.get(&key) {
+            existing
+        } else {
+            let next = accums.len();
+            cells.insert(key, next);
+            accums.push(Accum {
+                pos_sum: Vec3::ZERO,
+                norm_sum: Vec3::ZERO,
+                count: 0,
+                out_idx: next as u32,
+            });
+            next
+        };
+        accums[slot].pos_sum += p;
+        accums[slot].norm_sum += n;
+        accums[slot].count += 1;
+        vert_to_cell.push(accums[slot].out_idx);
+    }
+
+    let mut new_indices = Vec::with_capacity(mesh.indices.len() / 2);
+    for tri in mesh.indices.as_chunks::<3>().0 {
+        let a = vert_to_cell[tri[0] as usize];
+        let b = vert_to_cell[tri[1] as usize];
+        let c = vert_to_cell[tri[2] as usize];
+        if a != b && b != c && a != c {
+            new_indices.push(a);
+            new_indices.push(b);
+            new_indices.push(c);
+        }
+    }
+
+    if new_indices.is_empty() {
+        return mesh.clone();
+    }
+
+    let new_vertices: Vec<ModelVertex> = accums
+        .into_iter()
+        .map(|a| {
+            let pos = (a.pos_sum / (a.count.max(1) as f32)).to_array();
+            let unit = a.norm_sum.normalize_or_zero();
+            let normal = if unit.length_squared() > 0.0 {
+                unit.to_array()
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+            ModelVertex { pos, normal }
+        })
+        .collect();
+
+    let (bounds_min, bounds_max) = compute_bounds(&new_vertices);
+    ModelMesh {
+        vertices: new_vertices,
+        indices: new_indices,
+        bounds_min,
+        bounds_max,
     }
 }
 
@@ -2022,5 +2233,79 @@ mod tests {
         assert!((mesh.bounds_max[0] - 110.0).abs() < 1e-3);
         // Only 2 unique module macros cached.
         assert_eq!(loader.module_cache.len(), 2);
+    }
+
+    #[test]
+    fn weld_exact_vertices_and_simplify_module_mesh_reduce_duplicate_and_dense_geometry() {
+        // Duplicate vertices with identical (pos, normal) collapse cleanly.
+        let dup_mesh = ModelMesh {
+            vertices: vec![
+                ModelVertex {
+                    pos: [0.0, 0.0, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                },
+                ModelVertex {
+                    pos: [10.0, 0.0, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                },
+                ModelVertex {
+                    pos: [0.0, 0.0, 10.0],
+                    normal: [0.0, 1.0, 0.0],
+                },
+                // Exact duplicate of vertex 0 & 1 (e.g. UV seam split)
+                ModelVertex {
+                    pos: [0.0, 0.0, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                },
+                ModelVertex {
+                    pos: [10.0, 0.0, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                },
+                ModelVertex {
+                    pos: [10.0, 0.0, 10.0],
+                    normal: [0.0, 1.0, 0.0],
+                },
+            ],
+            indices: vec![0, 1, 2, 3, 4, 5],
+            bounds_min: [0.0, 0.0, 0.0],
+            bounds_max: [10.0, 0.0, 10.0],
+        };
+        let welded = weld_exact_vertices(dup_mesh);
+        assert_eq!(welded.vertices.len(), 4);
+        assert_eq!(welded.indices.len(), 6);
+
+        // Dense grid (> 120 verts, > 360 indices) simplifies cleanly while preserving bounds.
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        let n = 15usize;
+        for z in 0..n {
+            for x in 0..n {
+                vertices.push(ModelVertex {
+                    pos: [x as f32 * 2.0, 0.0, z as f32 * 2.0],
+                    normal: [0.0, 1.0, 0.0],
+                });
+            }
+        }
+        for z in 0..(n - 1) {
+            for x in 0..(n - 1) {
+                let i0 = (z * n + x) as u32;
+                let i1 = i0 + 1;
+                let i2 = i0 + n as u32;
+                let i3 = i2 + 1;
+                indices.extend_from_slice(&[i0, i1, i2, i1, i3, i2]);
+            }
+        }
+        let (bounds_min, bounds_max) = compute_bounds(&vertices);
+        let dense = ModelMesh {
+            vertices,
+            indices,
+            bounds_min,
+            bounds_max,
+        };
+        let simplified = simplify_module_mesh(&dense, 0.12);
+        assert!(simplified.vertices.len() < dense.vertices.len());
+        assert!(!simplified.indices.is_empty());
+        assert!(simplified.bounds_max[0] > 20.0);
+        assert!(simplified.bounds_max[2] > 20.0);
     }
 }

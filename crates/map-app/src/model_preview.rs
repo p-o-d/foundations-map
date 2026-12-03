@@ -28,7 +28,7 @@ use crate::theme;
 /// Maximum number of decoded preview meshes retained in CPU RAM.
 pub const MAX_MESH_CACHE_ENTRIES: usize = 32;
 /// Soft byte budget (vertex + index buffers) for the decoded preview mesh LRU.
-pub const MAX_MESH_CACHE_BYTES: usize = 48 * 1024 * 1024;
+pub const MAX_MESH_CACHE_BYTES: usize = 96 * 1024 * 1024;
 /// Maximum number of unavailable macro keys retained in the negative LRU.
 pub const MAX_NEGATIVE_CACHE_ENTRIES: usize = 256;
 
