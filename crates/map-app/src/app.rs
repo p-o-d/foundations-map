@@ -11,6 +11,7 @@ use map_domain::world::{SnapshotMeta, World};
 use map_io::game_path::{self, ResolvedPath};
 
 use crate::folder_picker::{self, FolderTarget};
+use crate::model_preview::{ModelPreviewManager, PreviewConfig};
 use crate::renderer::camera::OrbitCamera;
 use crate::settings::AppSettings;
 use crate::theme;
@@ -54,6 +55,7 @@ pub struct App {
     map_view: MapView,
     sector_panel: SectorPanel,
     sector_view: SectorView3D,
+    model_preview: ModelPreviewManager,
     /// Shared parse context read by the background watcher thread.
     watcher_state: Arc<Mutex<WatcherParseState>>,
     /// Keeps the save-dir watcher alive; dropping it stops monitoring.
@@ -80,8 +82,22 @@ impl App {
 
         if let Some(rs) = &cc.wgpu_render_state {
             let scene = crate::renderer::gpu::GpuScene::new(&rs.device, rs.target_format);
-            rs.renderer.write().callback_resources.insert(scene);
+            let preview_scene =
+                crate::renderer::preview_gpu::PreviewGpuScene::new(&rs.device, rs.target_format);
+            let mut renderer = rs.renderer.write();
+            renderer.callback_resources.insert(scene);
+            renderer.callback_resources.insert(preview_scene);
         }
+
+        let initial_preview_config = active_game_dir.as_ref().map(|resolved| PreviewConfig {
+            game_dir: resolved.path.clone(),
+            profile_dir: game_path::detect_profile_dir(
+                active_save_dir.as_ref().map(|r| r.path.as_path()),
+            ),
+            active_extensions: None,
+        });
+        let model_preview =
+            ModelPreviewManager::new(Some(cc.egui_ctx.clone()), initial_preview_config);
 
         let setup_game_input = active_game_dir
             .as_ref()
@@ -147,6 +163,7 @@ impl App {
             sector_panel: SectorPanel::default(),
             #[allow(clippy::default_constructed_unit_structs)]
             sector_view: SectorView3D::default(),
+            model_preview,
             watcher_state,
             save_watcher,
         }
@@ -173,6 +190,21 @@ impl App {
 
     fn current_profile_dir(&self) -> Option<PathBuf> {
         game_path::detect_profile_dir(self.active_save_dir.as_ref().map(|r| r.path.as_path()))
+    }
+
+    fn current_preview_config(&self) -> Option<PreviewConfig> {
+        let game_dir = self.active_game_dir.as_ref()?.path.clone();
+        let profile_dir = self.current_profile_dir();
+        let active_extensions = self
+            .applied_mod_profile
+            .as_ref()
+            .map(|(exts, _)| exts.clone())
+            .filter(|v| !v.is_empty());
+        Some(PreviewConfig {
+            game_dir,
+            profile_dir,
+            active_extensions,
+        })
     }
 
     /// Validate that `self.view_mode` still points to an existing sector, static
@@ -256,6 +288,8 @@ impl App {
         self.map_view.request_fit();
         self.bump_data_revision();
         let generation = self.bump_generation();
+        self.model_preview.set_config(self.current_preview_config());
+        self.model_preview.invalidate_config();
 
         if let Some(ref save_res) = self.active_save_dir {
             self.snapshot_loading = true;
@@ -409,6 +443,8 @@ impl App {
                 });
             }
         }
+        self.model_preview.set_config(self.current_preview_config());
+        self.model_preview.invalidate_config();
         self.sync_all_path_drafts();
         self.persist_settings_if_changed();
     }
@@ -424,6 +460,8 @@ impl App {
         self.snapshot_error = None;
         self.bump_data_revision();
         let generation = self.bump_generation();
+        self.model_preview.set_config(self.current_preview_config());
+        self.model_preview.invalidate_config();
         self.restart_save_watcher();
         if !self.universe.sectors.is_empty() && self.active_save_dir.is_some() {
             self.snapshot_loading = true;
@@ -1290,6 +1328,7 @@ impl eframe::App for App {
                             self.snapshot.as_ref().map(|(_, w)| w),
                             &self.universe,
                             &mut self.settings,
+                            &mut self.model_preview,
                         );
                         if sv_resp.close_clicked {
                             self.view_mode = self.view_mode.clone().close_sector_3d();

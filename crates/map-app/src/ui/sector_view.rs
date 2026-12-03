@@ -45,6 +45,11 @@ pub struct SectorView3D {
     /// frame so clicks/drags/scrolls on the HUD frame padding never leak through
     /// to the 3D canvas beneath it.
     last_hud_rect: Option<Rect>,
+    /// Cached screen rect of the floating top-left 3D model preview card from
+    /// the previous frame (cleared immediately when nothing is selected) so
+    /// pointer events never leak to the main 3D camera/picking and 2D labels
+    /// route cleanly around the card.
+    last_preview_rect: Option<Rect>,
 }
 
 /// Collect representative 3D positions for framing & sector boundary calculation:
@@ -208,6 +213,7 @@ impl SectorView3D {
         world: Option<&World>,
         universe: &Universe,
         settings: &mut AppSettings,
+        model_preview: &mut crate::model_preview::ModelPreviewManager,
     ) -> SectorViewResponse {
         let mut close_clicked = false;
         let mut fit_all_clicked = false;
@@ -403,9 +409,16 @@ impl SectorView3D {
             Pos2::new(hud_left, view_rect.bottom() - 12.0 - hud_h),
             Pos2::new(hud_right, view_rect.bottom() - 12.0),
         );
+        if selected_obj.is_none() && selected_entity.is_none() {
+            self.last_preview_rect = None;
+        }
         let prev_hud_rect = self.last_hud_rect;
-        let in_prev_chrome =
-            |p: Pos2| compass_rect.contains(p) || prev_hud_rect.is_some_and(|r| r.contains(p));
+        let prev_preview_rect = self.last_preview_rect;
+        let in_prev_chrome = |p: Pos2| {
+            compass_rect.contains(p)
+                || prev_hud_rect.is_some_and(|r| r.contains(p))
+                || prev_preview_rect.is_some_and(|r| r.contains(p))
+        };
 
         let canvas_resp = ui.allocate_rect(view_rect, Sense::click_and_drag());
         let ptr_pos = ui.ctx().pointer_latest_pos();
@@ -599,6 +612,7 @@ impl SectorView3D {
                 sector_radius,
                 compass_rect,
                 hud_guard_rect,
+                prev_preview_rect,
             );
         }
 
@@ -619,6 +633,7 @@ impl SectorView3D {
                 settings.show_3d_gate_labels,
                 compass_rect,
                 hud_guard_rect,
+                prev_preview_rect,
             );
         }
 
@@ -642,7 +657,7 @@ impl SectorView3D {
             );
         }
 
-        // Hover Tooltip Card (clamped cleanly inside view_rect, above HUD bar).
+        // Hover Tooltip Card (clamped cleanly inside view_rect, above HUD bar & clear of preview).
         // Drawn before stem altitude pills so pills can flip cleanly away from it.
         let hover_card_rect = if let (Some(target), Some(sec)) = (hovered, sector) {
             draw_hover_card(
@@ -655,6 +670,7 @@ impl SectorView3D {
                 &fid_to_str,
                 target,
                 hud_guard_rect,
+                prev_preview_rect,
             )
         } else {
             None
@@ -676,6 +692,7 @@ impl SectorView3D {
                 settings,
                 compass_rect,
                 hud_guard_rect,
+                prev_preview_rect,
                 hover_card_rect,
             );
         }
@@ -770,9 +787,43 @@ impl SectorView3D {
             self.last_hud_rect = None;
         }
 
+        // ── 8b. Floating Top-Left 3D Selected Object Model Preview Card ───
+        if selected_obj.is_some() || selected_entity.is_some() {
+            // Register an interactive backdrop shield on the previous preview card
+            // rect (above canvas_resp, below the Order::Middle Area) so clicks or
+            // drags on the card's frame margin or header never leak to the 3D canvas.
+            if let Some(prev_pr) = prev_preview_rect {
+                let bg_resp = ui.interact(
+                    prev_pr,
+                    ui.scope_id().with("sector_3d_preview_bg"),
+                    Sense::click_and_drag(),
+                );
+                chrome_interacted |= bg_resp.clicked() || bg_resp.dragged();
+            }
+
+            let preview_resp = crate::ui::model_preview_card::show(
+                ui.ctx(),
+                view_rect,
+                sector,
+                world,
+                universe,
+                selected_obj,
+                selected_entity,
+                model_preview,
+            );
+            self.last_preview_rect = preview_resp.rect;
+            chrome_interacted |= preview_resp.interacted;
+        } else {
+            model_preview.clear_selection();
+            self.last_preview_rect = None;
+        }
+
         // ── 9. Finalize Canvas Click & Double-Click (strictly after chrome) ─
-        let in_chrome_now =
-            |p: Pos2| compass_rect.contains(p) || self.last_hud_rect.is_some_and(|r| r.contains(p));
+        let in_chrome_now = |p: Pos2| {
+            compass_rect.contains(p)
+                || self.last_hud_rect.is_some_and(|r| r.contains(p))
+                || self.last_preview_rect.is_some_and(|r| r.contains(p))
+        };
         let mut clicked: Option<ClickedTarget> = None;
         let mut clicked_empty = false;
         if !chrome_interacted {
@@ -856,6 +907,7 @@ fn format_ring_km(km: f32) -> String {
 /// Project crisp distance labels (e.g. `50 km`, `100 km`, `200 km`) onto the
 /// 3D ecliptic radar range rings along the North (+Z) axis, falling back to
 /// East (+X) when offscreen or colliding with HUD/compass chrome.
+#[allow(clippy::too_many_arguments)]
 fn draw_range_ring_labels(
     painter: &egui::Painter,
     view_rect: Rect,
@@ -864,10 +916,14 @@ fn draw_range_ring_labels(
     sector_radius: f32,
     compass_rect: Rect,
     hud_rect: Rect,
+    preview_rect: Option<Rect>,
 ) {
     let radii = radar_ring_radii(sector_radius);
     let safe_rect = view_rect.shrink(10.0);
     let mut placed: Vec<Rect> = vec![compass_rect.expand(6.0), hud_rect.expand(6.0)];
+    if let Some(pr) = preview_rect {
+        placed.push(pr.expand(6.0));
+    }
     let font = FontId::monospace(9.5);
     let text_col = theme::with_alpha(
         theme::lerp_color(theme::TEXT_MUTED, theme::ACCENT, 0.50),
@@ -1447,6 +1503,7 @@ fn draw_stem_altitude_callouts(
     settings: &AppSettings,
     compass_rect: Rect,
     hud_guard_rect: Rect,
+    preview_guard_rect: Option<Rect>,
     hover_card_rect: Option<Rect>,
 ) {
     let selected_target = selected_obj
@@ -1468,6 +1525,9 @@ fn draw_stem_altitude_callouts(
 
     let safe_rect = view_rect.shrink(8.0);
     let mut occupied: Vec<Rect> = vec![compass_rect.expand(6.0), hud_guard_rect.expand(6.0)];
+    if let Some(pr) = preview_guard_rect {
+        occupied.push(pr.expand(6.0));
+    }
     if let Some(hc) = hover_card_rect {
         occupied.push(hc.expand(6.0));
     }
@@ -2081,6 +2141,7 @@ fn draw_hover_card(
     fid_to_str: &HashMap<FactionId, &str>,
     target: ClickedTarget,
     hud_guard_rect: Rect,
+    preview_guard_rect: Option<Rect>,
 ) -> Option<Rect> {
     let mut lines: Vec<(String, Color32, bool)> = Vec::new();
     let anchor_pos: Option<Pos2> = match target {
@@ -2220,7 +2281,8 @@ fn draw_hover_card(
     let card_w = max_w + pad_x * 2.0;
     let card_h = pad_y * 2.0 + line_h * fitted_lines.len() as f32;
 
-    // Prefer top-right of anchor, clamped neatly inside view_rect and above the bottom HUD.
+    // Prefer top-right of anchor, clamped neatly inside view_rect, above the bottom HUD,
+    // and clear of the floating top-left 3D model preview card when visible.
     let mut x = anchor.x + 14.0;
     let mut y = anchor.y - card_h - 10.0;
     if x + card_w > view_rect.right() - 8.0 {
@@ -2234,7 +2296,19 @@ fn draw_hover_card(
         view_rect.top() + 8.0,
         (max_bottom - card_h).max(view_rect.top() + 8.0),
     );
-    let card_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(card_w, card_h));
+    let mut card_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(card_w, card_h));
+    if let Some(pr) = preview_guard_rect {
+        let guard = pr.expand(6.0);
+        if card_rect.intersects(guard) {
+            let right_x = pr.right() + 8.0;
+            let below_y = pr.bottom() + 8.0;
+            if right_x + card_w <= view_rect.right() - 8.0 {
+                card_rect = Rect::from_min_size(Pos2::new(right_x, y), Vec2::new(card_w, card_h));
+            } else if below_y + card_h <= max_bottom {
+                card_rect = Rect::from_min_size(Pos2::new(x, below_y), Vec2::new(card_w, card_h));
+            }
+        }
+    }
 
     // Drop shadow + solid obsidian card surface
     painter.rect_filled(
@@ -2652,12 +2726,16 @@ fn draw_gate_overlays_2d(
     show_labels: bool,
     compass_rect: Rect,
     hud_guard_rect: Rect,
+    preview_guard_rect: Option<Rect>,
 ) {
     let fov_factor = 2.0 * 30.0_f32.to_radians().tan();
     let safe_vh = view_rect.height().max(1.0);
 
     let mut pending_tags: Vec<GateTagPlacement> = Vec::new();
     let mut obstacles: Vec<Rect> = vec![compass_rect.expand(6.0), hud_guard_rect.expand(6.0)];
+    if let Some(pr) = preview_guard_rect {
+        obstacles.push(pr.expand(6.0));
+    }
 
     for obj in &sector.static_objects {
         if !matches!(obj.kind, StaticObjectKind::Gate | StaticObjectKind::Highway) {

@@ -1,6 +1,7 @@
 mod app;
 pub mod colors;
 mod folder_picker;
+mod model_preview;
 mod renderer;
 mod settings;
 mod theme;
