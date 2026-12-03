@@ -6,6 +6,7 @@
 //! through `egui::Painter`.
 
 use std::f32::consts::{FRAC_1_SQRT_2, PI};
+use std::sync::OnceLock;
 
 use egui::{
     Color32, CornerRadius, FontId, Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2,
@@ -488,20 +489,23 @@ fn glyph_wharf_shipyard(p: &Painter, c: Pos2, s: f32, white: Color32, accent: Co
         1.1,
     );
 
-    // Precision ship-keel silhouette centered in the drydock bay.
-    let keel_pts = scale_pts(
-        c,
-        s,
-        &[
-            (0.0, -3.1),
-            (2.25, 1.75),
-            (1.1, 2.55),
-            (0.0, 4.1),
-            (-1.1, 2.55),
-            (-2.25, 1.75),
-        ],
+    // Precision ship-keel silhouette centered in the drydock bay (pre-triangulated once).
+    const WHARF_KEEL: &[(f32, f32)] = &[
+        (0.0, -3.1),
+        (2.25, 1.75),
+        (1.1, 2.55),
+        (0.0, 4.1),
+        (-1.1, 2.55),
+        (-2.25, 1.75),
+    ];
+    static WHARF_KEEL_TRIS: OnceLock<Vec<[u32; 3]>> = OnceLock::new();
+    let keel_pts = scale_pts(c, s, WHARF_KEEL);
+    fill_pretriangulated(
+        p,
+        &keel_pts,
+        cached_hull_triangles(WHARF_KEEL, &WHARF_KEEL_TRIS),
+        keel_col,
     );
-    fill_polygon(p, &keel_pts, keel_col);
     p.line_segment(
         [Pos2::new(c.x, c.y - 2.2 * s), Pos2::new(c.x, c.y + 3.0 * s)],
         Stroke::new((0.85 * s).max(0.8), keel_hi),
@@ -906,10 +910,30 @@ const TRANSPORT_HULL: &[(f32, f32)] = &[
     (-2.95, -5.0),
 ];
 
+static CAPITAL_HULL_TRIS: OnceLock<Vec<[u32; 3]>> = OnceLock::new();
+static MEDIUM_HULL_TRIS: OnceLock<Vec<[u32; 3]>> = OnceLock::new();
+static SMALL_HULL_TRIS: OnceLock<Vec<[u32; 3]>> = OnceLock::new();
+static TRANSPORT_HULL_TRIS: OnceLock<Vec<[u32; 3]>> = OnceLock::new();
+
+/// Compute ear-clipping indices for a static hull polygon once and reuse them
+/// across all frames and all ship instances (eliminating O(n²) per-ship work).
+fn cached_hull_triangles<'a>(
+    pts: &[(f32, f32)],
+    cache: &'a OnceLock<Vec<[u32; 3]>>,
+) -> &'a [[u32; 3]] {
+    cache
+        .get_or_init(|| {
+            let unit_pts: Vec<Pos2> = pts.iter().map(|&(x, y)| Pos2::new(x, y)).collect();
+            triangulate_polygon(&unit_pts)
+        })
+        .as_slice()
+}
+
 /// Commanding wide delta dreadnought/destroyer hull with twin rear engine pods,
 /// ambient outer glow, dark contour rim, and bright spine ridge + bridge highlight.
 fn glyph_capital(p: &Painter, c: Pos2, s: f32, col: Color32, wreck: bool) {
-    ship_hull(p, c, s, col, wreck, CAPITAL_HULL, 26);
+    let tris = cached_hull_triangles(CAPITAL_HULL, &CAPITAL_HULL_TRIS);
+    ship_hull(p, c, s, col, wreck, CAPITAL_HULL, tris, 26);
     if wreck {
         return;
     }
@@ -951,7 +975,8 @@ fn glyph_capital(p: &Painter, c: Pos2, s: f32, col: Color32, wreck: bool) {
 /// Sleek swept-wing corvette/frigate chevron with twin tail fins and a crisp
 /// luminous nose/cockpit highlight.
 fn glyph_medium(p: &Painter, c: Pos2, s: f32, col: Color32, wreck: bool) {
-    ship_hull(p, c, s, col, wreck, MEDIUM_HULL, 22);
+    let tris = cached_hull_triangles(MEDIUM_HULL, &MEDIUM_HULL_TRIS);
+    ship_hull(p, c, s, col, wreck, MEDIUM_HULL, tris, 22);
     if wreck {
         return;
     }
@@ -990,7 +1015,8 @@ fn glyph_medium(p: &Painter, c: Pos2, s: f32, col: Color32, wreck: bool) {
 
 /// Crisp, airy, razor-sharp interceptor dart with subtle bright nose glint.
 fn glyph_small(p: &Painter, c: Pos2, s: f32, col: Color32, wreck: bool) {
-    ship_hull(p, c, s, col, wreck, SMALL_HULL, 18);
+    let tris = cached_hull_triangles(SMALL_HULL, &SMALL_HULL_TRIS);
+    ship_hull(p, c, s, col, wreck, SMALL_HULL, tris, 18);
     if wreck {
         return;
     }
@@ -1008,7 +1034,8 @@ fn glyph_small(p: &Painter, c: Pos2, s: f32, col: Color32, wreck: bool) {
 /// Armored bulk-freighter silhouette with unmistakable twin rectangular cargo-bay
 /// pods flanking a central spine + bright bridge bar.
 fn glyph_transport(p: &Painter, c: Pos2, s: f32, col: Color32, wreck: bool) {
-    ship_hull(p, c, s, col, wreck, TRANSPORT_HULL, 22);
+    let tris = cached_hull_triangles(TRANSPORT_HULL, &TRANSPORT_HULL_TRIS);
+    ship_hull(p, c, s, col, wreck, TRANSPORT_HULL, tris, 22);
     if wreck {
         return;
     }
@@ -1403,20 +1430,21 @@ fn triangulate_polygon(points: &[Pos2]) -> Vec<[u32; 3]> {
     triangles
 }
 
-/// Fill an arbitrary simple (possibly concave) polygon with exact geometry.
-fn fill_polygon(p: &Painter, points: &[Pos2], col: Color32) {
-    let tris = triangulate_polygon(points);
+/// Fill a polygon using pre-computed triangle indices in O(n) with zero per-frame ear-clipping.
+fn fill_pretriangulated(p: &Painter, points: &[Pos2], tris: &[[u32; 3]], col: Color32) {
     if tris.is_empty() {
         return;
     }
     let mut mesh = Mesh::default();
+    mesh.vertices.reserve(points.len());
+    mesh.indices.reserve(tris.len() * 3);
     mesh.vertices
         .extend(points.iter().map(|&pos| egui::epaint::Vertex {
             pos,
             uv: egui::epaint::WHITE_UV,
             color: col,
         }));
-    for [i0, i1, i2] in tris {
+    for &[i0, i1, i2] in tris {
         mesh.indices.push(i0);
         mesh.indices.push(i1);
         mesh.indices.push(i2);
@@ -1513,7 +1541,14 @@ fn hatched_wreck_station(p: &Painter, c: Pos2, half: f32, frame_color: Color32) 
 
 /// Desaturated slate-tinted diagonal hatched hull + crisp hollow wireframe
 /// outline for ship wrecks.
-fn path_hatched_ship(p: &Painter, c: Pos2, s: f32, col: Color32, pts: &[(f32, f32)]) {
+fn path_hatched_ship(
+    p: &Painter,
+    c: Pos2,
+    s: f32,
+    col: Color32,
+    pts: &[(f32, f32)],
+    tris: &[[u32; 3]],
+) {
     let points = scale_pts(c, s, pts);
     let wreck_col = if col == SELECTION_COLOR {
         theme::lerp_color(SELECTION_COLOR, theme::WRECK_SLATE, 0.28)
@@ -1522,7 +1557,7 @@ fn path_hatched_ship(p: &Painter, c: Pos2, s: f32, col: Color32, pts: &[(f32, f3
     };
 
     // Subtle dark hollow glass fill so the wireframe wreck separates over bright grids.
-    fill_polygon(p, &points, theme::with_alpha(theme::BG_VOID, 150));
+    fill_pretriangulated(p, &points, tris, theme::with_alpha(theme::BG_VOID, 150));
 
     let hatch_stroke = Stroke::new(
         (0.78 * s).clamp(0.8, 1.3),
@@ -1540,6 +1575,7 @@ fn path_hatched_ship(p: &Painter, c: Pos2, s: f32, col: Color32, pts: &[(f32, f3
     }));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ship_hull(
     p: &Painter,
     c: Pos2,
@@ -1547,10 +1583,11 @@ fn ship_hull(
     col: Color32,
     wreck: bool,
     pts: &[(f32, f32)],
+    tris: &[[u32; 3]],
     glow_alpha: u8,
 ) {
     if wreck {
-        path_hatched_ship(p, c, s, col, pts);
+        path_hatched_ship(p, c, s, col, pts, tris);
         return;
     }
 
@@ -1564,10 +1601,10 @@ fn ship_hull(
     } else {
         glow_alpha
     };
-    fill_polygon(p, &glow_pts, theme::with_alpha(col, ga));
+    fill_pretriangulated(p, &glow_pts, tris, theme::with_alpha(col, ga));
 
-    // 2. Solid exact ear-clipped ship silhouette fill.
-    fill_polygon(p, &points, col);
+    // 2. Solid exact pre-triangulated ship silhouette fill.
+    fill_pretriangulated(p, &points, tris, col);
 
     // 3. Dark crisp contour rim so overlapping fleet icons separate cleanly.
     p.add(Shape::Path(egui::epaint::PathShape {

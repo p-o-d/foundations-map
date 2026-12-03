@@ -11,8 +11,10 @@ use map_domain::world::{LiveObjectKind, World};
 use crate::settings::AppSettings;
 use crate::theme;
 
-/// Pixel-space layout offset for a sector inside its cluster.
-fn hex_offset_pixels(index: u32, total: u32, r: f32) -> Vec2 {
+/// Pixel-space layout offset for a sector inside its cluster (safe for `total == 0`).
+#[allow(dead_code)]
+pub(crate) fn hex_offset_pixels(index: u32, total: u32, r: f32) -> Vec2 {
+    let total = total.max(1);
     match (total, index) {
         (1, _) => Vec2::ZERO,
         (2, 0) => Vec2::new(-r * 0.5, 0.0),
@@ -21,9 +23,356 @@ fn hex_offset_pixels(index: u32, total: u32, r: f32) -> Vec2 {
         (3, 1) => Vec2::new(-r * 0.55, r * 0.4),
         (3, 2) => Vec2::new(r * 0.55, r * 0.4),
         (_, i) => {
-            let theta = i as f32 / total as f32 * std::f32::consts::TAU;
+            let theta = (i % total) as f32 / total as f32 * std::f32::consts::TAU;
             Vec2::new(r * theta.cos(), r * theta.sin())
         }
+    }
+}
+
+/// Packed pixel-space layout for all sectors inside a single cluster.
+pub(crate) struct ClusterSectorLayout {
+    pub cluster_radius_px: f32,
+    pub sub_hex_r: f32,
+    pub offsets: HashMap<SectorId, Vec2>,
+}
+
+/// Derive base sector hex circumradius from actual nearest-neighbour cluster
+/// spacing in screen space, dropping the old `12.0` px floor so 250–400+ sector
+/// modded galaxies stay crisp and non-overlapping when zoomed out.
+pub(crate) fn compute_hex_r(zoom: f32, nn_spacing_u: f32) -> f32 {
+    let nn_px = nn_spacing_u.max(0.5) * zoom;
+    (nn_px * 0.24).clamp(1.5, 80.0)
+}
+
+/// Pack `sector_ids` compactly inside an enclosing flat-top cluster hex so
+/// sibling hexes never overlap each other, never poke outside the cluster hex,
+/// and never collide with the cluster title above. Preserves authored
+/// `relative_positions` when available and non-degenerate; guards `total == 0`.
+pub(crate) fn pack_cluster_sectors(
+    sector_ids: &[SectorId],
+    relative_positions: &HashMap<SectorId, GVec2>,
+    hex_r: f32,
+) -> ClusterSectorLayout {
+    let total = sector_ids.len();
+    let mut offsets = HashMap::with_capacity(total);
+    if total == 0 {
+        return ClusterSectorLayout {
+            cluster_radius_px: hex_r,
+            sub_hex_r: hex_r,
+            offsets,
+        };
+    }
+    if total == 1 {
+        offsets.insert(sector_ids[0], Vec2::ZERO);
+        return ClusterSectorLayout {
+            cluster_radius_px: hex_r,
+            sub_hex_r: hex_r,
+            offsets,
+        };
+    }
+
+    // Compact enclosing cluster circumradius scaled to `hex_r` so even 4+
+    // sector clusters fit inside the inter-cluster spacing.
+    let cluster_r = match total {
+        2 => hex_r * 1.65,
+        3 => hex_r * 1.85,
+        _ => hex_r * 2.05,
+    };
+    // Flat-top hex apothem (inradius) minus inner margin so every sub-hex vertex
+    // stays strictly inside the enclosing cluster hexagon.
+    let pad = (cluster_r * 0.08).clamp(1.0, 5.0);
+    let avail_r = (cluster_r * 0.866_025_4 - pad).max(1.0);
+
+    // 1. Try preserving authored `sector_relative_positions` if all sectors in
+    //    this cluster carry distinct positions.
+    let authored: Vec<Option<Vec2>> = sector_ids
+        .iter()
+        .map(|id| relative_positions.get(id).map(|p| Vec2::new(p.x, -p.y)))
+        .collect();
+    if authored.iter().all(Option::is_some) {
+        let raw: Vec<Vec2> = authored.into_iter().map(Option::unwrap).collect();
+        let (mut lo_x, mut hi_x) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut lo_y, mut hi_y) = (f32::INFINITY, f32::NEG_INFINITY);
+        for p in &raw {
+            lo_x = lo_x.min(p.x);
+            hi_x = hi_x.max(p.x);
+            lo_y = lo_y.min(p.y);
+            hi_y = hi_y.max(p.y);
+        }
+        let center = Vec2::new((lo_x + hi_x) * 0.5, (lo_y + hi_y) * 0.5);
+        let centered: Vec<Vec2> = raw.into_iter().map(|p| p - center).collect();
+        let max_rad = centered
+            .iter()
+            .map(|p| p.length())
+            .fold(0.0_f32, f32::max);
+        let mut min_pair = f32::INFINITY;
+        for i in 0..centered.len() {
+            for j in (i + 1)..centered.len() {
+                min_pair = min_pair.min((centered[i] - centered[j]).length());
+            }
+        }
+        if max_rad > 1e-3 && min_pair.is_finite() && min_pair > max_rad * 0.12 {
+            // Solve scale `s` and `sub_r` so:
+            //   max_rad * s + sub_r <= avail_r   (strict containment)
+            //   min_pair * s >= 2.08 * sub_r     (zero sibling overlap)
+            let ratio = min_pair / max_rad;
+            let k = (ratio / 2.08).min(0.62);
+            let outer_r = avail_r / (1.0 + k);
+            let sub_r = (avail_r - outer_r).min(hex_r * 0.78).max(1.0);
+            let scale = (avail_r - sub_r) / max_rad;
+            for (&sid, &p) in sector_ids.iter().zip(centered.iter()) {
+                offsets.insert(sid, p * scale);
+            }
+            return ClusterSectorLayout {
+                cluster_radius_px: cluster_r,
+                sub_hex_r: sub_r,
+                offsets,
+            };
+        }
+    }
+
+    // 2. Deterministic compact geometric packing fallback.
+    let sub_r = match total {
+        2 => {
+            let sr = (avail_r * 0.46).min(hex_r * 0.80).max(1.0);
+            let d = (avail_r - sr).max(sr * 1.06);
+            offsets.insert(sector_ids[0], Vec2::new(-d, 0.0));
+            offsets.insert(sector_ids[1], Vec2::new(d, 0.0));
+            sr
+        }
+        3 => {
+            let sr = (avail_r * 0.43).min(hex_r * 0.75).max(1.0);
+            let d = (avail_r - sr).max(sr * 1.18);
+            let angles = [
+                -std::f32::consts::FRAC_PI_2,
+                std::f32::consts::FRAC_PI_6,
+                5.0 * std::f32::consts::FRAC_PI_6,
+            ];
+            for (&sid, a) in sector_ids.iter().zip(angles) {
+                offsets.insert(sid, Vec2::new(d * a.cos(), d * a.sin()));
+            }
+            sr
+        }
+        4..=6 => {
+            let s = (std::f32::consts::PI / total as f32).sin() / 1.08;
+            let sr = (avail_r * s / (1.0 + s)).min(hex_r * 0.64).max(1.0);
+            let ring_r = (avail_r - sr).max(0.0);
+            let start = if total.is_multiple_of(2) {
+                -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI / total as f32
+            } else {
+                -std::f32::consts::FRAC_PI_2
+            };
+            for (i, &sid) in sector_ids.iter().enumerate() {
+                let a = start + (i as f32 / total as f32) * std::f32::consts::TAU;
+                offsets.insert(sid, Vec2::new(ring_r * a.cos(), ring_r * a.sin()));
+            }
+            sr
+        }
+        7 => {
+            let sr = (avail_r / 3.16).min(hex_r * 0.55).max(1.0);
+            let ring_r = (avail_r - sr).max(sr * 2.08);
+            offsets.insert(sector_ids[0], Vec2::ZERO);
+            for (i, &sid) in sector_ids[1..].iter().enumerate() {
+                let a = -std::f32::consts::FRAC_PI_2 + (i as f32 / 6.0) * std::f32::consts::TAU;
+                offsets.insert(sid, Vec2::new(ring_r * a.cos(), ring_r * a.sin()));
+            }
+            sr
+        }
+        _ => {
+            // Concentric rings: 1 center + ring 1 (6) + ring 2 (up to 12) + ring 3 (rest).
+            let mut rings: Vec<Vec<SectorId>> = Vec::new();
+            rings.push(vec![sector_ids[0]]);
+            let mut cursor = 1usize;
+            let mut cap = 6usize;
+            while cursor < total {
+                let take = (total - cursor).min(cap);
+                rings.push(sector_ids[cursor..cursor + take].to_vec());
+                cursor += take;
+                cap += 6;
+            }
+            let num_outer = (rings.len() - 1).max(1) as f32;
+            let max_ring_n = rings.iter().skip(1).map(Vec::len).max().unwrap_or(6);
+            let radial_limit = avail_r / (1.0 + num_outer * 2.12);
+            let angular_sin = (std::f32::consts::PI / max_ring_n as f32).sin();
+            let angular_limit =
+                avail_r * angular_sin / (1.08 + angular_sin);
+            let sr = radial_limit.min(angular_limit).min(hex_r * 0.50).max(1.0);
+            let max_ring_r = (avail_r - sr).max(0.0);
+            offsets.insert(rings[0][0], Vec2::ZERO);
+            for (ring_idx, members) in rings.iter().enumerate().skip(1) {
+                let frac = ring_idx as f32 / num_outer;
+                let r = max_ring_r * frac;
+                let n = members.len().max(1);
+                for (i, &sid) in members.iter().enumerate() {
+                    let a = -std::f32::consts::FRAC_PI_2
+                        + (i as f32 / n as f32) * std::f32::consts::TAU;
+                    offsets.insert(sid, Vec2::new(r * a.cos(), r * a.sin()));
+                }
+            }
+            sr
+        }
+    };
+
+    ClusterSectorLayout {
+        cluster_radius_px: cluster_r,
+        sub_hex_r: sub_r,
+        offsets,
+    }
+}
+
+/// Resolved cluster/sector map positions after deterministically nudging any
+/// clusters sharing identical `(0, 0)` (or identical) coordinates, plus the
+/// representative nearest-neighbour spacing in universe units.
+pub(crate) struct GalaxyLayoutMetrics {
+    pub cluster_positions: HashMap<ClusterId, GVec2>,
+    pub sector_cluster_positions: HashMap<SectorId, GVec2>,
+    pub cluster_sectors: HashMap<ClusterId, Vec<SectorId>>,
+    pub nn_spacing_u: f32,
+}
+
+fn nearest_neighbour_spacing(points: &[GVec2]) -> f32 {
+    if points.len() < 2 {
+        return 15.0;
+    }
+    let mut nn_dists: Vec<f32> = Vec::with_capacity(points.len());
+    for (i, &p) in points.iter().enumerate() {
+        let mut best = f32::INFINITY;
+        for (j, &q) in points.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let d = (p - q).length();
+            if d > 1e-3 && d < best {
+                best = d;
+            }
+        }
+        if best.is_finite() {
+            nn_dists.push(best);
+        }
+    }
+    if nn_dists.is_empty() {
+        return 15.0;
+    }
+    nn_dists.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    // 10th percentile resists a single malformed near-duplicate pair while
+    // accurately matching uniform grid spacing on 300-400+ sector galaxies.
+    let idx = ((nn_dists.len() - 1) as f32 * 0.10).floor() as usize;
+    nn_dists[idx].max(1.0)
+}
+
+/// Compute deterministic nudged cluster coordinates (separating clusters stacked
+/// at identical `(0, 0)` / identical coordinates), per-cluster sector lists, and
+/// global nearest-neighbour spacing in universe units.
+pub(crate) fn compute_galaxy_layout(universe: &Universe) -> GalaxyLayoutMetrics {
+    let mut cluster_sectors: HashMap<ClusterId, Vec<SectorId>> = HashMap::new();
+    for s in &universe.sectors {
+        if let Some(cid) = s.cluster_id {
+            cluster_sectors.entry(cid).or_default().push(s.id);
+        }
+    }
+    // Keep sectors ordered deterministically by `index_in_cluster`, then `SectorId`.
+    let sector_order: HashMap<SectorId, u32> = universe
+        .sectors
+        .iter()
+        .map(|s| (s.id, s.index_in_cluster))
+        .collect();
+    for list in cluster_sectors.values_mut() {
+        list.sort_by_key(|sid| (sector_order.get(sid).copied().unwrap_or(0), sid.0));
+    }
+
+    // Collect distinct node anchors: clusters plus standalone (unclustered) sectors.
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum AnchorKey {
+        Cluster(u32),
+        Standalone(u32),
+    }
+
+    let mut raw_nodes: Vec<(AnchorKey, GVec2)> = Vec::new();
+    let mut seen_clusters: HashSet<ClusterId> = HashSet::new();
+    for c in &universe.clusters {
+        seen_clusters.insert(c.id);
+        raw_nodes.push((AnchorKey::Cluster(c.id.0), c.map_position));
+    }
+    for s in &universe.sectors {
+        match s.cluster_id {
+            Some(cid) => {
+                if seen_clusters.insert(cid) {
+                    raw_nodes.push((AnchorKey::Cluster(cid.0), s.map_position));
+                }
+            }
+            None => {
+                raw_nodes.push((AnchorKey::Standalone(s.id.0), s.map_position));
+            }
+        }
+    }
+
+    let raw_pts: Vec<GVec2> = raw_nodes.iter().map(|(_, p)| *p).collect();
+    let base_spacing = nearest_neighbour_spacing(&raw_pts);
+
+    // Group anchors sharing identical quantized coordinates (e.g. `(0, 0)` default fallback).
+    let mut buckets: HashMap<(i64, i64), Vec<(AnchorKey, GVec2)>> = HashMap::new();
+    for (k, p) in raw_nodes {
+        let q = ((p.x * 100.0).round() as i64, (p.y * 100.0).round() as i64);
+        buckets.entry(q).or_default().push((k, p));
+    }
+
+    let mut cluster_positions: HashMap<ClusterId, GVec2> =
+        HashMap::with_capacity(universe.clusters.len());
+    let mut standalone_positions: HashMap<SectorId, GVec2> = HashMap::new();
+    let mut nudged_pts: Vec<GVec2> = Vec::with_capacity(raw_pts.len());
+
+    for mut group in buckets.into_values() {
+        group.sort_by_key(|(k, _)| *k);
+        let step = base_spacing.max(10.0);
+        for (idx, (key, base_pos)) in group.into_iter().enumerate() {
+            let pos = if idx == 0 {
+                base_pos
+            } else {
+                // Deterministic hex-spiral ring around the shared anchor.
+                let ring = (((3.0 + (9.0 + 12.0 * (idx as f32 - 1.0)).sqrt()) / 6.0).floor()
+                    as usize)
+                    .max(1);
+                let prev_cap = 1 + 3 * ring * (ring - 1);
+                let slot = idx - prev_cap;
+                let ring_len = 6 * ring;
+                let angle = (slot as f32 / ring_len as f32) * std::f32::consts::TAU;
+                let r = ring as f32 * step;
+                base_pos + GVec2::new(r * angle.cos(), r * angle.sin())
+            };
+            nudged_pts.push(pos);
+            match key {
+                AnchorKey::Cluster(cid) => {
+                    cluster_positions.insert(ClusterId(cid), pos);
+                }
+                AnchorKey::Standalone(sid) => {
+                    standalone_positions.insert(SectorId(sid), pos);
+                }
+            }
+        }
+    }
+
+    let mut sector_cluster_positions: HashMap<SectorId, GVec2> =
+        HashMap::with_capacity(universe.sectors.len());
+    for s in &universe.sectors {
+        let pos = match s.cluster_id {
+            Some(cid) => cluster_positions
+                .get(&cid)
+                .copied()
+                .unwrap_or(s.map_position),
+            None => standalone_positions
+                .get(&s.id)
+                .copied()
+                .unwrap_or(s.map_position),
+        };
+        sector_cluster_positions.insert(s.id, pos);
+    }
+
+    let nn_spacing_u = nearest_neighbour_spacing(&nudged_pts);
+    GalaxyLayoutMetrics {
+        cluster_positions,
+        sector_cluster_positions,
+        cluster_sectors,
+        nn_spacing_u,
     }
 }
 
@@ -93,11 +442,7 @@ fn filter_tooltip_ui(
                 });
             }
             FilterHit::Resource(res) => {
-                let ware = universe
-                    .ware_names
-                    .get(&res.ware)
-                    .cloned()
-                    .unwrap_or_else(|| title_case(&res.ware));
+                let ware = crate::colors::resolve_ware_name(universe, &res.ware);
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(ware)
@@ -236,14 +581,6 @@ fn normal_tooltip_ui(
             .size(10.0)
             .color(theme::TEXT_FAINT),
     );
-}
-
-fn title_case(s: &str) -> String {
-    let mut c = s.chars();
-    match c.next() {
-        Some(f) => f.to_uppercase().chain(c).collect(),
-        None => String::new(),
-    }
 }
 
 /// Returns quadratic bezier control point in universe space, or None if straight.
@@ -447,12 +784,13 @@ fn prepare_route(
     fp: Pos2,
     tp: Pos2,
     ctrl_screen: Option<Pos2>,
-    hex_r: f32,
+    from_hex_r: f32,
+    to_hex_r: f32,
     is_highlighted: bool,
 ) -> PreparedRoute {
     // Only keep a bezier control point when it sits cleanly outside both sector hexes.
     let effective_ctrl = ctrl_screen
-        .filter(|&c| (c - fp).length() > hex_r * 1.05 && (c - tp).length() > hex_r * 1.05);
+        .filter(|&c| (c - fp).length() > from_hex_r * 1.05 && (c - tp).length() > to_hex_r * 1.05);
 
     let dir_from = match effective_ctrl {
         Some(c) => c - fp,
@@ -463,16 +801,17 @@ fn prepare_route(
         None => fp - tp,
     };
 
-    let mut a_from = hex_perimeter_point(fp, dir_from, hex_r);
-    let mut a_to = hex_perimeter_point(tp, dir_to, hex_r);
+    let mut a_from = hex_perimeter_point(fp, dir_from, from_hex_r);
+    let mut a_to = hex_perimeter_point(tp, dir_to, to_hex_r);
 
     let (has_span, show_pips) = if effective_ctrl.is_none() {
         let chord = tp - fp;
         let chord_len = chord.length();
         let span = a_to - a_from;
         if span.dot(chord) <= 0.5 {
-            // Hexes touch (e.g. 2-sector cluster) or overlap at extreme zoom-out.
-            if chord_len >= hex_r * 1.5 {
+            // Hexes touch (e.g. tight cluster) or overlap at extreme zoom-out.
+            let min_r = from_hex_r.min(to_hex_r);
+            if chord_len >= min_r * 1.5 {
                 let mid = Pos2::new((fp.x + tp.x) * 0.5, (fp.y + tp.y) * 0.5);
                 a_from = mid;
                 a_to = mid;
@@ -880,9 +1219,17 @@ pub struct MapView {
     anim_goal_zoom: Option<f32>,
     pending_focus_sector: Option<SectorId>,
 
+    // Cached nudged cluster layout & spacing metrics
+    layout_cache_key: (usize, usize, u64),
+    cached_layout: Option<GalaxyLayoutMetrics>,
+
     // Cached obstacle-avoiding connection routes in universe space
     route_cache_key: (usize, usize, u64),
     cached_routes: Vec<CachedRoute>,
+
+    // Cached per-sector badge counts `(total_non_wreck, player_ships)` keyed by `snapshot_gen`
+    badge_cache_gen: Option<u64>,
+    cached_badges: HashMap<SectorId, (usize, usize)>,
 
     // Screen rects occupied by floating HUD overlays on the previous frame,
     // used to block hover/drag/click-through onto the underlying map canvas.
@@ -894,15 +1241,19 @@ impl Default for MapView {
         Self {
             pan: Vec2::ZERO,
             zoom: 4.0,
-            min_zoom: 1.0,
+            min_zoom: 0.05,
             fit_zoom: 4.0,
             fit_pending: true,
             last_rect_size: Vec2::ZERO,
             anim_goal_pan: None,
             anim_goal_zoom: None,
             pending_focus_sector: None,
+            layout_cache_key: (0, 0, 0),
+            cached_layout: None,
             route_cache_key: (0, 0, 0),
             cached_routes: Vec::new(),
+            badge_cache_gen: None,
+            cached_badges: HashMap::new(),
             last_hud_rects: Vec::new(),
         }
     }
@@ -917,12 +1268,23 @@ impl MapView {
         )
     }
 
-    /// Schedule a fit-to-universe reset on the next frame (used by `F` / `Fit` button).
+    fn max_zoom(&self) -> f32 {
+        (400.0_f32).max(self.fit_zoom * 40.0)
+    }
+
+    /// Schedule a fit-to-universe reset on the next frame (used by `F` / `Fit` button
+    /// and galaxy reloads), also invalidating cached layout & route geometry.
     pub fn request_fit(&mut self) {
         self.fit_pending = true;
         self.anim_goal_pan = None;
         self.anim_goal_zoom = None;
         self.pending_focus_sector = None;
+        self.layout_cache_key = (0, 0, 0);
+        self.cached_layout = None;
+        self.route_cache_key = (0, 0, 0);
+        self.cached_routes.clear();
+        self.badge_cache_gen = None;
+        self.cached_badges.clear();
     }
 
     /// Smoothly glide the 2D map to center and zoom comfortably onto `sector_id`.
@@ -934,7 +1296,7 @@ impl MapView {
     /// Step zoom in (`factor > 1.0`) or out (`factor < 1.0`) around viewport center.
     pub fn zoom_by(&mut self, factor: f32) {
         let old = self.zoom;
-        let next = (old * factor).clamp(self.min_zoom, 400.0);
+        let next = (old * factor).clamp(self.min_zoom, self.max_zoom());
         let scale = next / old;
         self.zoom = next;
         self.pan *= scale;
@@ -942,33 +1304,159 @@ impl MapView {
         self.anim_goal_zoom = None;
     }
 
-    fn fit_to(&mut self, universe: &Universe, rect: Rect) {
+    fn ensure_layout_cache(&mut self, universe: &Universe) {
+        let key = (
+            universe.sectors.len(),
+            universe.clusters.len(),
+            universe.route_revision,
+        );
+        if self.layout_cache_key == key && self.cached_layout.is_some() {
+            return;
+        }
+        self.layout_cache_key = key;
+        self.cached_layout = Some(compute_galaxy_layout(universe));
+    }
+
+    fn ensure_badge_cache(
+        &mut self,
+        universe: &Universe,
+        world: Option<&World>,
+        snapshot_gen: u64,
+    ) {
+        if self.badge_cache_gen == Some(snapshot_gen) {
+            return;
+        }
+        self.badge_cache_gen = Some(snapshot_gen);
+        self.cached_badges.clear();
+        let Some(w) = world else {
+            return;
+        };
+        let player_fid = universe.faction_strings.get("player").copied();
+        for sector in &universe.sectors {
+            let entities = w.entities_in_sector(sector.id);
+            if entities.is_empty() {
+                continue;
+            }
+            let mut total_count = 0usize;
+            let mut player_count = 0usize;
+            for &eid in entities {
+                if w.wreck_entities.contains(&eid) {
+                    continue;
+                }
+                total_count += 1;
+                if let Some(pid) = player_fid
+                    && w.factions.get(&eid).copied() == Some(pid)
+                    && !matches!(w.kinds.get(&eid), Some(LiveObjectKind::Station) | None)
+                {
+                    player_count += 1;
+                }
+            }
+            if total_count > 0 || player_count > 0 {
+                self.cached_badges
+                    .insert(sector.id, (total_count, player_count));
+            }
+        }
+    }
+
+    pub(crate) fn fit_to(&mut self, universe: &Universe, rect: Rect) {
         if universe.sectors.is_empty() {
             return;
         }
-        let mut min_x = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut min_z = f32::INFINITY;
-        let mut max_z = f32::NEG_INFINITY;
-        for s in &universe.sectors {
-            min_x = min_x.min(s.map_position.x);
-            max_x = max_x.max(s.map_position.x);
-            min_z = min_z.min(s.map_position.y);
-            max_z = max_z.max(s.map_position.y);
+        self.ensure_layout_cache(universe);
+        let layout = self.cached_layout.as_ref().unwrap();
+        let points: Vec<GVec2> = universe
+            .sectors
+            .iter()
+            .map(|s| {
+                layout
+                    .sector_cluster_positions
+                    .get(&s.id)
+                    .copied()
+                    .unwrap_or(s.map_position)
+            })
+            .collect();
+
+        let (mut full_min_x, mut full_max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut full_min_z, mut full_max_z) = (f32::INFINITY, f32::NEG_INFINITY);
+        for &p in &points {
+            full_min_x = full_min_x.min(p.x);
+            full_max_x = full_max_x.max(p.x);
+            full_min_z = full_min_z.min(p.y);
+            full_max_z = full_max_z.max(p.y);
         }
-        let span_x = (max_x - min_x).max(1.0);
-        let span_z = (max_z - min_z).max(1.0);
+        let pad_u = layout.nn_spacing_u * 0.65;
+        let full_span_x = (full_max_x - full_min_x + pad_u * 2.0).max(1.0);
+        let full_span_z = (full_max_z - full_min_z + pad_u * 2.0).max(1.0);
         let margin = 0.14;
+        let full_fit_zoom = ((rect.width() / full_span_x)
+            .min(rect.height() / full_span_z)
+            * (1.0 - margin))
+            .clamp(0.005, 400.0);
+
+        // Outlier-aware core framing: when a distant mission island sits well
+        // outside the IQR fence (and >= 80% of sectors belong to the main galaxy),
+        // frame the core galaxy nicely while keeping `min_zoom` low enough to
+        // zoom out and see the outlier too.
+        let (mut frame_min_x, mut frame_max_x) = (full_min_x, full_max_x);
+        let (mut frame_min_z, mut frame_max_z) = (full_min_z, full_max_z);
+        if points.len() >= 8 {
+            let mut xs: Vec<f32> = points.iter().map(|p| p.x).collect();
+            let mut zs: Vec<f32> = points.iter().map(|p| p.y).collect();
+            xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            zs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let n = points.len();
+            let q1_x = xs[n / 4];
+            let q3_x = xs[(3 * n) / 4];
+            let iqr_x = (q3_x - q1_x).max(layout.nn_spacing_u);
+            let q1_z = zs[n / 4];
+            let q3_z = zs[(3 * n) / 4];
+            let iqr_z = (q3_z - q1_z).max(layout.nn_spacing_u);
+
+            let lo_x = q1_x - 2.5 * iqr_x;
+            let hi_x = q3_x + 2.5 * iqr_x;
+            let lo_z = q1_z - 2.5 * iqr_z;
+            let hi_z = q3_z + 2.5 * iqr_z;
+
+            let inliers: Vec<GVec2> = points
+                .iter()
+                .copied()
+                .filter(|p| p.x >= lo_x && p.x <= hi_x && p.y >= lo_z && p.y <= hi_z)
+                .collect();
+            if inliers.len() < n && inliers.len() * 10 >= n * 8 {
+                let (mut c_min_x, mut c_max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+                let (mut c_min_z, mut c_max_z) = (f32::INFINITY, f32::NEG_INFINITY);
+                for &p in &inliers {
+                    c_min_x = c_min_x.min(p.x);
+                    c_max_x = c_max_x.max(p.x);
+                    c_min_z = c_min_z.min(p.y);
+                    c_max_z = c_max_z.max(p.y);
+                }
+                let core_span_x = (c_max_x - c_min_x + pad_u * 2.0).max(1.0);
+                let core_span_z = (c_max_z - c_min_z + pad_u * 2.0).max(1.0);
+                if full_span_x > core_span_x * 1.4 || full_span_z > core_span_z * 1.4 {
+                    frame_min_x = c_min_x;
+                    frame_max_x = c_max_x;
+                    frame_min_z = c_min_z;
+                    frame_max_z = c_max_z;
+                }
+            }
+        }
+
+        let span_x = (frame_max_x - frame_min_x + pad_u * 2.0).max(1.0);
+        let span_z = (frame_max_z - frame_min_z + pad_u * 2.0).max(1.0);
         self.zoom = ((rect.width() / span_x).min(rect.height() / span_z) * (1.0 - margin))
-            .clamp(1.0, 400.0);
+            .clamp(0.005, 400.0);
         self.fit_zoom = self.zoom;
-        self.min_zoom = (self.zoom * 0.75).max(0.5);
-        let cx = (min_x + max_x) / 2.0;
-        let cz = (min_z + max_z) / 2.0;
+        // Dynamically derived `min_zoom` with no `0.5` hard floor so huge modded
+        // galaxies and distant mission islands can always be zoomed out cleanly.
+        self.min_zoom = (full_fit_zoom.min(self.fit_zoom) * 0.65).max(0.002);
+        let cx = (frame_min_x + frame_max_x) * 0.5;
+        let cz = (frame_min_z + frame_max_z) * 0.5;
         self.pan = Vec2::new(-cx * self.zoom, cz * self.zoom);
     }
 
     fn ensure_route_cache(&mut self, universe: &Universe) {
+        self.ensure_layout_cache(universe);
         let key = (
             universe.sectors.len(),
             universe.connections.len(),
@@ -980,6 +1468,36 @@ impl MapView {
         self.route_cache_key = key;
         self.cached_routes.clear();
 
+        let layout = self.cached_layout.as_ref().unwrap();
+        let ref_hex_r_u = layout.nn_spacing_u * 0.24;
+
+        // Compute effective universe-space sector centers including compact
+        // cluster-scaled sector offsets for accurate route obstacle avoidance.
+        let mut effective_sector_pos: HashMap<SectorId, GVec2> =
+            HashMap::with_capacity(universe.sectors.len());
+        for (&cid, sids) in &layout.cluster_sectors {
+            let base = layout
+                .cluster_positions
+                .get(&cid)
+                .copied()
+                .unwrap_or(GVec2::ZERO);
+            let packed =
+                pack_cluster_sectors(sids, &universe.sector_relative_positions, ref_hex_r_u);
+            for (&sid, &off_px) in &packed.offsets {
+                // Convert screen-Y-down offset back to universe-Z-up offset.
+                effective_sector_pos.insert(sid, base + GVec2::new(off_px.x, -off_px.y));
+            }
+        }
+        for s in &universe.sectors {
+            effective_sector_pos.entry(s.id).or_insert_with(|| {
+                layout
+                    .sector_cluster_positions
+                    .get(&s.id)
+                    .copied()
+                    .unwrap_or(s.map_position)
+            });
+        }
+
         let sh_pairs: HashSet<(SectorId, SectorId)> = universe
             .connections
             .iter()
@@ -990,13 +1508,23 @@ impl MapView {
         let all_positions: Vec<(SectorId, GVec2)> = universe
             .sectors
             .iter()
-            .map(|s| (s.id, s.map_position))
+            .map(|s| {
+                (
+                    s.id,
+                    effective_sector_pos
+                        .get(&s.id)
+                        .copied()
+                        .unwrap_or(s.map_position),
+                )
+            })
             .collect();
-        let obstacle_clearance_u = 3.0_f32;
+        let obstacle_clearance_u = (layout.nn_spacing_u * 0.26).max(1.5);
 
         for conn in &universe.connections {
-            let (Some(from_s), Some(to_s)) = (universe.sector(conn.from), universe.sector(conn.to))
-            else {
+            let (Some(&from_pos), Some(&to_pos)) = (
+                effective_sector_pos.get(&conn.from),
+                effective_sector_pos.get(&conn.to),
+            ) else {
                 continue;
             };
             let is_sh = matches!(conn.gate_type, GateType::Superhighway);
@@ -1010,8 +1538,8 @@ impl MapView {
                 .map(|(_, p)| *p)
                 .collect();
             let ctrl_u = route_ctrl_point(
-                from_s.map_position,
-                to_s.map_position,
+                from_pos,
+                to_pos,
                 &obstacles_u,
                 obstacle_clearance_u,
                 conn.from.0,
@@ -1034,6 +1562,7 @@ impl MapView {
         ui: &mut egui::Ui,
         universe: &Universe,
         world: Option<&World>,
+        snapshot_gen: u64,
         selected: Option<SectorId>,
         player_sector: Option<SectorId>,
         filter_mode: MapFilterMode,
@@ -1051,17 +1580,52 @@ impl MapView {
         }
         self.last_rect_size = rect.size();
 
-        // Resolve pending focus_sector into smooth animation goals
+        // Ensure cached layout, routes & per-sector badges are up to date.
+        if !universe.sectors.is_empty() {
+            self.ensure_route_cache(universe);
+            self.ensure_badge_cache(universe, world, snapshot_gen);
+        }
+
+        // Resolve pending focus_sector into smooth animation goals using local
+        // nearest-neighbour spacing so zoomed-in focus feels right on any galaxy scale.
         if let Some(target_sid) = self.pending_focus_sector.take()
             && let Some(sec) = universe.sector(target_sid)
+            && let Some(layout) = self.cached_layout.as_ref()
         {
-            let target_zoom = self.zoom.max(11.0).clamp(self.min_zoom, 400.0);
-            let hex_r = (target_zoom * 3.0).clamp(12.0, 80.0);
-            let off =
-                hex_offset_pixels(sec.index_in_cluster, sec.cluster_sector_count, hex_r * 2.0);
+            let base_pos = layout
+                .sector_cluster_positions
+                .get(&sec.id)
+                .copied()
+                .unwrap_or(sec.map_position);
+            let local_nn_u = layout
+                .cluster_positions
+                .values()
+                .map(|&p| (p - base_pos).length())
+                .filter(|&d| d > 1e-3)
+                .fold(f32::INFINITY, f32::min);
+            let spacing_u = if local_nn_u.is_finite() {
+                local_nn_u
+            } else {
+                layout.nn_spacing_u
+            };
+            let desired_zoom = (96.0 / spacing_u.max(1.0)).clamp(self.min_zoom, self.max_zoom());
+            let target_zoom = self.zoom.max(desired_zoom).clamp(self.min_zoom, self.max_zoom());
+            let target_hex_r = compute_hex_r(target_zoom, layout.nn_spacing_u);
+            let off = sec
+                .cluster_id
+                .and_then(|cid| layout.cluster_sectors.get(&cid))
+                .and_then(|sids| {
+                    let packed = pack_cluster_sectors(
+                        sids,
+                        &universe.sector_relative_positions,
+                        target_hex_r,
+                    );
+                    packed.offsets.get(&sec.id).copied()
+                })
+                .unwrap_or(Vec2::ZERO);
             let goal_pan = Vec2::new(
-                -sec.map_position.x * target_zoom - off.x,
-                sec.map_position.y * target_zoom - off.y,
+                -base_pos.x * target_zoom - off.x,
+                base_pos.y * target_zoom - off.y,
             );
             self.anim_goal_zoom = Some(target_zoom);
             self.anim_goal_pan = Some(goal_pan);
@@ -1101,43 +1665,68 @@ impl MapView {
             };
         }
 
-        self.ensure_route_cache(universe);
-
+        let layout = self.cached_layout.as_ref().unwrap();
         let player_faction_id = universe.faction_strings.get("player").copied();
         let ownerless_fid = universe.faction_strings.get("ownerless").copied();
 
-        let hex_r = (self.zoom * 3.0).clamp(12.0, 80.0);
-        let sector_layout_r = hex_r * 2.0;
+        let hex_r = compute_hex_r(self.zoom, layout.nn_spacing_u);
 
-        // Precompute sector screen positions once in both Vec and O(1) HashMap
+        // Precompute packed layouts for multi-sector clusters and screen positions + radii
+        // for every sector.
+        let mut cluster_layouts: HashMap<ClusterId, ClusterSectorLayout> =
+            HashMap::with_capacity(layout.cluster_sectors.len());
+        for (&cid, sids) in &layout.cluster_sectors {
+            if sids.len() >= 2 {
+                cluster_layouts.insert(
+                    cid,
+                    pack_cluster_sectors(sids, &universe.sector_relative_positions, hex_r),
+                );
+            }
+        }
+
         let mut sector_pos_map: HashMap<SectorId, Pos2> =
             HashMap::with_capacity(universe.sectors.len());
-        let sector_screens: Vec<(SectorId, Pos2)> = universe
+        let mut sector_rad_map: HashMap<SectorId, f32> =
+            HashMap::with_capacity(universe.sectors.len());
+        let sector_screens: Vec<(SectorId, Pos2, f32)> = universe
             .sectors
             .iter()
             .map(|s| {
-                let cluster_center = self.universe_to_screen(rect, s.map_position);
-                let offset =
-                    hex_offset_pixels(s.index_in_cluster, s.cluster_sector_count, sector_layout_r);
+                let base_pos = layout
+                    .sector_cluster_positions
+                    .get(&s.id)
+                    .copied()
+                    .unwrap_or(s.map_position);
+                let cluster_center = self.universe_to_screen(rect, base_pos);
+                let (offset, sec_r) = if let Some(cid) = s.cluster_id
+                    && let Some(cl_layout) = cluster_layouts.get(&cid)
+                {
+                    (
+                        cl_layout.offsets.get(&s.id).copied().unwrap_or(Vec2::ZERO),
+                        cl_layout.sub_hex_r,
+                    )
+                } else {
+                    (Vec2::ZERO, hex_r)
+                };
                 let pos = Pos2::new(cluster_center.x + offset.x, cluster_center.y + offset.y);
                 sector_pos_map.insert(s.id, pos);
-                (s.id, pos)
+                sector_rad_map.insert(s.id, sec_r);
+                (s.id, pos, sec_r)
             })
             .collect();
 
-        // Hit detection helper (ignore pointer positions over floating HUD pills)
-        let hit_r = hex_r + 3.0;
+        // Hit detection helper (uses each sector's actual radius, ignoring HUD pills)
         let pick_at = |ptr: Pos2| -> Option<SectorId> {
             sector_screens
                 .iter()
-                .filter(|(_, p)| (*p - ptr).length() < hit_r)
-                .min_by(|(_, a), (_, b)| {
+                .filter(|(_, p, sr)| (*p - ptr).length() < (*sr + 3.0))
+                .min_by(|(_, a, _), (_, b, _)| {
                     (*a - ptr)
                         .length()
                         .partial_cmp(&(*b - ptr).length())
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
-                .map(|(id, _)| *id)
+                .map(|(id, _, _)| *id)
         };
         let effective_hover_pos = response
             .hover_pos()
@@ -1149,21 +1738,17 @@ impl MapView {
         }
 
         // ── 2. Multi-Sector Cluster Hexagons ──────────────────────────────
-        let mut cluster_sector_counts: HashMap<ClusterId, u32> = HashMap::new();
-        for s in &universe.sectors {
-            if let Some(cid) = s.cluster_id {
-                cluster_sector_counts.insert(cid, s.cluster_sector_count);
-            }
-        }
-
         for cluster in &universe.clusters {
-            let count = cluster_sector_counts.get(&cluster.id).copied().unwrap_or(0);
-            if count < 2 {
+            let Some(cl_layout) = cluster_layouts.get(&cluster.id) else {
                 continue;
-            }
-            let center = self.universe_to_screen(rect, cluster.map_position);
-            let count_scale = if count == 2 { 0.85 } else { 1.0 };
-            let r_pixels = ((sector_layout_r + hex_r) / 0.866 + 4.0) * 0.8 * count_scale;
+            };
+            let base_pos = layout
+                .cluster_positions
+                .get(&cluster.id)
+                .copied()
+                .unwrap_or(cluster.map_position);
+            let center = self.universe_to_screen(rect, base_pos);
+            let r_pixels = cl_layout.cluster_radius_px;
             if !rect.expand(r_pixels + 40.0).contains(center) {
                 continue;
             }
@@ -1178,9 +1763,10 @@ impl MapView {
                 Color32::from_rgba_unmultiplied(30, 44, 74, 34),
                 Stroke::new(1.0, Color32::from_rgba_unmultiplied(78, 102, 148, 76)),
             ));
-            if settings.show_cluster_labels && hex_r >= 14.0 {
+            if settings.show_cluster_labels && hex_r >= 13.0 {
+                let top_apothem = r_pixels * 0.866_025_4;
                 painter.text(
-                    Pos2::new(center.x, center.y - r_pixels - 4.0),
+                    Pos2::new(center.x, center.y - top_apothem - 4.0),
                     egui::Align2::CENTER_BOTTOM,
                     &cluster.name,
                     FontId::proportional(10.0),
@@ -1210,6 +1796,8 @@ impl MapView {
             ) else {
                 continue;
             };
+            let from_r = sector_rad_map.get(&route.from).copied().unwrap_or(hex_r);
+            let to_r = sector_rad_map.get(&route.to).copied().unwrap_or(hex_r);
             let ctrl_screen = route.ctrl_u.map(|cu| self.universe_to_screen(rect, cu));
 
             // Viewport bounding-box cull (includes bezier control point)
@@ -1234,7 +1822,8 @@ impl MapView {
                 fp,
                 tp,
                 ctrl_screen,
-                hex_r,
+                from_r,
+                to_r,
                 is_highlighted,
             ));
         }
@@ -1282,8 +1871,9 @@ impl MapView {
             .map(|c| (c.id, c.name.as_str()))
             .collect();
 
-        for (sector, &(_, screen_pos)) in universe.sectors.iter().zip(sector_screens.iter()) {
-            if !rect.expand(hex_r + 60.0).contains(screen_pos) {
+        for (sector, &(_, screen_pos, sec_r)) in universe.sectors.iter().zip(sector_screens.iter())
+        {
+            if !rect.expand(sec_r + 60.0).contains(screen_pos) {
                 continue;
             }
             let is_selected = selected == Some(sector.id);
@@ -1319,14 +1909,14 @@ impl MapView {
             } else if filtered_out {
                 (theme::with_alpha(theme::BORDER_SUBTLE, 140), 1.0)
             } else if let Some(fid) = sector.faction {
-                (faction_border(universe, fid), 1.3)
+                (faction_border(universe, fid), (sec_r * 0.08).clamp(0.8, 1.3))
             } else {
-                (theme::BORDER, 1.1)
+                (theme::BORDER, (sec_r * 0.07).clamp(0.75, 1.1))
             };
 
             // Outer glow ring for selected, filter-matched, or player sector
             if is_selected {
-                let outer_r = hex_r + 4.5;
+                let outer_r = sec_r + (sec_r * 0.22).clamp(2.0, 4.5);
                 let outer_pts: Vec<Pos2> = (0..6)
                     .map(|i| {
                         let a = std::f32::consts::FRAC_PI_3 * i as f32;
@@ -1342,7 +1932,7 @@ impl MapView {
                     Stroke::new(1.2, theme::with_alpha(theme::SELECTION, 145)),
                 ));
             } else if is_player_here {
-                let outer_r = hex_r + 4.0;
+                let outer_r = sec_r + (sec_r * 0.20).clamp(1.8, 4.0);
                 let outer_pts: Vec<Pos2> = (0..6)
                     .map(|i| {
                         let a = std::f32::consts::FRAC_PI_3 * i as f32;
@@ -1364,8 +1954,8 @@ impl MapView {
                 .map(|i| {
                     let a = std::f32::consts::FRAC_PI_3 * i as f32;
                     Pos2::new(
-                        screen_pos.x + hex_r * a.cos(),
-                        screen_pos.y + hex_r * a.sin(),
+                        screen_pos.x + sec_r * a.cos(),
+                        screen_pos.y + sec_r * a.sin(),
                     )
                 })
                 .collect();
@@ -1376,8 +1966,8 @@ impl MapView {
             ));
 
             // Subtle inner hex bevel & upper-rim highlight for tactile depth
-            if hex_r >= 14.0 && (is_selected || is_hovered || !filtered_out) {
-                let inner_r = (hex_r - 2.4).max(6.0);
+            if sec_r >= 13.0 && (is_selected || is_hovered || !filtered_out) {
+                let inner_r = (sec_r - 2.4).max(6.0);
                 let inner_pts: Vec<Pos2> = (0..6)
                     .map(|i| {
                         let a = std::f32::consts::FRAC_PI_3 * i as f32;
@@ -1411,7 +2001,7 @@ impl MapView {
                             ),
                         ),
                     ));
-                } else if hex_r >= 20.0 {
+                } else if sec_r >= 19.0 {
                     // Subtle resting bevel on larger zoomed-in tiles
                     let rim = vec![inner_pts[3], inner_pts[4], inner_pts[5], inner_pts[0]];
                     painter.add(egui::Shape::line(
@@ -1464,9 +2054,10 @@ impl MapView {
             }
         }
 
-        // ── 4c. Player Beacons, Sector Labels & Count Badges ──────────────
-        for (sector, &(_, screen_pos)) in universe.sectors.iter().zip(sector_screens.iter()) {
-            if !rect.expand(hex_r + 60.0).contains(screen_pos) {
+        // ── 4c. Player Beacons, Sector Labels & Cached Count Badges ───────
+        for (sector, &(_, screen_pos, sec_r)) in universe.sectors.iter().zip(sector_screens.iter())
+        {
+            if !rect.expand(sec_r + 60.0).contains(screen_pos) {
                 continue;
             }
             let is_selected = selected == Some(sector.id);
@@ -1477,7 +2068,7 @@ impl MapView {
 
             // Player indicator dot at top vertex of player's current sector
             if is_player_here {
-                let beacon_pos = Pos2::new(screen_pos.x, screen_pos.y - hex_r - 1.0);
+                let beacon_pos = Pos2::new(screen_pos.x, screen_pos.y - sec_r - 1.0);
                 painter.circle_filled(beacon_pos, 4.0, theme::BG_VOID);
                 painter.circle_filled(beacon_pos, 2.8, theme::PLAYER_CYAN);
             }
@@ -1486,7 +2077,7 @@ impl MapView {
             // Multi-sector clusters strip the redundant cluster prefix (already drawn above
             // the cluster hex) and clamp width so adjacent sibling labels never collide.
             let show_label =
-                hex_r >= 13.5 || is_selected || is_hovered || is_filter_match || is_player_here;
+                sec_r >= 12.5 || is_selected || is_hovered || is_filter_match || is_player_here;
             if show_label {
                 let label_col = if is_selected {
                     theme::SELECTION
@@ -1497,7 +2088,7 @@ impl MapView {
                 } else {
                     theme::TEXT_PRIMARY
                 };
-                let font_size = (hex_r * 0.42).clamp(9.0, 12.0);
+                let font_size = (sec_r * 0.42).clamp(8.5, 12.0);
                 let cluster_name = sector
                     .cluster_id
                     .and_then(|cid| cluster_names.get(&cid).copied());
@@ -1508,20 +2099,20 @@ impl MapView {
                         &sector.name,
                         cluster_name,
                         sector.cluster_sector_count,
-                        hex_r,
+                        sec_r,
                         settings.show_cluster_labels,
                     )
                 };
                 let max_label_w = if is_selected || is_hovered {
-                    f32::INFINITY
+                    240.0
                 } else if sector.cluster_sector_count > 1 {
-                    (hex_r * 1.95).max(46.0)
+                    (sec_r * 1.85).max(38.0)
                 } else {
-                    (hex_r * 3.8).max(145.0)
+                    (sec_r * 3.6).max(120.0)
                 };
-                let label_text = fit_label_width(
+                let label_text = theme::truncate_text_to_width(
                     &painter,
-                    raw_label,
+                    &raw_label,
                     FontId::proportional(font_size),
                     max_label_w,
                 );
@@ -1529,7 +2120,7 @@ impl MapView {
                     painter.layout_no_wrap(label_text, FontId::proportional(font_size), label_col);
                 let pill_sz = galley.size() + Vec2::new(6.0, 2.0);
                 let pill_pos =
-                    Pos2::new(screen_pos.x - pill_sz.x * 0.5, screen_pos.y + hex_r + 2.0);
+                    Pos2::new(screen_pos.x - pill_sz.x * 0.5, screen_pos.y + sec_r + 2.0);
                 let pill_rect = Rect::from_min_size(pill_pos, pill_sz);
                 painter.rect_filled(
                     pill_rect,
@@ -1539,35 +2130,14 @@ impl MapView {
                 painter.galley(pill_rect.min + Vec2::new(3.0, 1.0), galley, label_col);
             }
 
-            // Count badges (collision-free spacing, LOD at low zoom, hidden on filtered-out hexes)
+            // Cached count badges (collision-free spacing, LOD at low zoom, hidden on filtered-out hexes)
             if settings.show_map_badges
                 && (!filtered_out || is_selected || is_hovered)
-                && (hex_r >= 14.5 || is_selected || is_hovered)
+                && (sec_r >= 13.5 || is_selected || is_hovered)
+                && let Some(&(total_count, player_count)) = self.cached_badges.get(&sector.id)
             {
-                let total_count = world
-                    .map(|w| {
-                        w.entities_in_sector(sector.id)
-                            .iter()
-                            .filter(|eid| !w.wreck_entities.contains(*eid))
-                            .count()
-                    })
-                    .unwrap_or(0);
-                let player_count = world
-                    .zip(player_faction_id)
-                    .map(|(w, pid)| {
-                        w.entities_in_sector(sector.id)
-                            .iter()
-                            .filter(|eid| w.factions.get(*eid).copied() == Some(pid))
-                            .filter(|eid| !w.wreck_entities.contains(*eid))
-                            .filter(|eid| {
-                                !matches!(w.kinds.get(*eid), Some(LiveObjectKind::Station) | None)
-                            })
-                            .count()
-                    })
-                    .unwrap_or(0);
-
-                let bx = (hex_r * 0.68).max(12.0);
-                let by = -(hex_r * 0.60).max(9.0);
+                let bx = (sec_r * 0.68).max(11.0);
+                let by = -(sec_r * 0.60).max(8.5);
                 if total_count > 0 {
                     draw_count_badge(
                         &painter,
@@ -1646,7 +2216,7 @@ impl MapView {
             if scroll_delta != 0.0 {
                 let zoom_factor = (scroll_delta * 0.0012).exp();
                 let old_zoom = self.zoom;
-                self.zoom = (self.zoom * zoom_factor).clamp(self.min_zoom, 400.0);
+                self.zoom = (self.zoom * zoom_factor).clamp(self.min_zoom, self.max_zoom());
                 let center = rect.center();
                 let mouse_offset = hover_pos - center;
                 let scale_change = self.zoom / old_zoom;
@@ -1739,7 +2309,7 @@ impl MapView {
                     self.zoom_by(1.0 / 1.25);
                     hud_button_clicked = true;
                 }
-                let zoom_pct = ((self.zoom / self.fit_zoom.max(0.1)) * 100.0).round() as i32;
+                let zoom_pct = ((self.zoom / self.fit_zoom.max(0.002)) * 100.0).round() as i32;
                 ui.label(
                     egui::RichText::new(format!("{zoom_pct}%"))
                         .size(11.0)
@@ -1889,37 +2459,6 @@ fn sector_display_label(
         }
     }
     sector_name.to_string()
-}
-
-/// Truncate `text` with `"…"` so its rendered width fits within `max_width`.
-fn fit_label_width(painter: &egui::Painter, text: String, font: FontId, max_width: f32) -> String {
-    if !max_width.is_finite() {
-        return text;
-    }
-    let full = painter.layout_no_wrap(text.clone(), font.clone(), Color32::WHITE);
-    if full.size().x <= max_width {
-        return text;
-    }
-    let chars: Vec<char> = text.chars().collect();
-    let mut lo = 1usize;
-    let mut hi = chars.len();
-    let mut best = String::from("…");
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        let mut cand: String = chars[..mid].iter().collect();
-        cand.push('…');
-        let w = painter
-            .layout_no_wrap(cand.clone(), font.clone(), Color32::WHITE)
-            .size()
-            .x;
-        if w <= max_width {
-            best = cand;
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    best
 }
 
 /// Build a smooth 16-vertex radial-style edge vignette mesh around `rect`.
@@ -2349,5 +2888,179 @@ mod tests {
         mv.ensure_route_cache(&u);
         assert_eq!(mv.cached_routes.len(), 1);
         assert!(!mv.cached_routes[0].active);
+    }
+
+    #[test]
+    fn cluster_packing_4plus_sectors_stays_inside_hex_and_guards_total_zero() {
+        // Guard `total == 0`: never produces NaN or panics.
+        let z = hex_offset_pixels(0, 0, 24.0);
+        assert!(z.x.is_finite() && z.y.is_finite());
+        assert_eq!(z, Vec2::ZERO);
+
+        let empty_pack = pack_cluster_sectors(&[], &HashMap::new(), 24.0);
+        assert!(empty_pack.offsets.is_empty());
+        assert!(empty_pack.cluster_radius_px.is_finite());
+        assert!(empty_pack.sub_hex_r.is_finite());
+
+        // 4, 5, 6, 7, 10 sector clusters: every sub-hex stays strictly inside
+        // the enclosing cluster hex apothem and siblings never overlap.
+        let base_hex_r = 28.0_f32;
+        for count in [4usize, 5, 6, 7, 10] {
+            let sids: Vec<SectorId> = (0..count).map(|i| SectorId(100 + i as u32)).collect();
+            let packed = pack_cluster_sectors(&sids, &HashMap::new(), base_hex_r);
+            assert_eq!(packed.offsets.len(), count);
+            let apothem = packed.cluster_radius_px * 0.866_025_4;
+            for &sid in &sids {
+                let off = packed.offsets[&sid];
+                assert!(off.x.is_finite() && off.y.is_finite());
+                assert!(
+                    off.length() + packed.sub_hex_r <= apothem + 1e-3,
+                    "count={count}: sector {sid:?} offset {} + sub_r {} exceeded apothem {}",
+                    off.length(),
+                    packed.sub_hex_r,
+                    apothem
+                );
+            }
+            for i in 0..sids.len() {
+                for j in (i + 1)..sids.len() {
+                    let d = (packed.offsets[&sids[i]] - packed.offsets[&sids[j]]).length();
+                    assert!(
+                        d >= packed.sub_hex_r * 1.98,
+                        "count={count}: siblings {i} & {j} overlapped (dist={d:.2}, 2*r={:.2})",
+                        packed.sub_hex_r * 2.0
+                    );
+                }
+            }
+        }
+
+        // Preserves authored `sector_relative_positions` orientation when provided.
+        let sids = [SectorId(1), SectorId(2), SectorId(3), SectorId(4)];
+        let mut rel = HashMap::new();
+        rel.insert(SectorId(1), GVec2::new(-100.0, 100.0)); // NW in universe (+Y up -> -Y screen)
+        rel.insert(SectorId(2), GVec2::new(100.0, 100.0)); // NE
+        rel.insert(SectorId(3), GVec2::new(-100.0, -100.0)); // SW
+        rel.insert(SectorId(4), GVec2::new(100.0, -100.0)); // SE
+        let authored = pack_cluster_sectors(&sids, &rel, 30.0);
+        assert!(authored.offsets[&SectorId(1)].x < 0.0 && authored.offsets[&SectorId(1)].y < 0.0);
+        assert!(authored.offsets[&SectorId(2)].x > 0.0 && authored.offsets[&SectorId(2)].y < 0.0);
+        assert!(authored.offsets[&SectorId(3)].x < 0.0 && authored.offsets[&SectorId(3)].y > 0.0);
+        assert!(authored.offsets[&SectorId(4)].x > 0.0 && authored.offsets[&SectorId(4)].y > 0.0);
+    }
+
+    #[test]
+    fn fit_to_300_sector_mod_galaxy_avoids_overlap_and_handles_outliers_and_stacked_origins() {
+        use map_domain::universe::{Cluster, Sector};
+
+        let mut u = Universe::default();
+        let cols = 20;
+        let rows = 15;
+        let spacing = 12.0_f32;
+        let mut id = 1u32;
+        for r in 0..rows {
+            for c in 0..cols {
+                let pos = GVec2::new(c as f32 * spacing, r as f32 * spacing);
+                u.clusters.push(Cluster {
+                    id: ClusterId(id),
+                    name: format!("Cluster {id}"),
+                    map_position: pos,
+                    radius: 1.0,
+                });
+                u.sectors.push(Sector {
+                    id: SectorId(id),
+                    name: format!("Sector {id}"),
+                    faction: None,
+                    map_position: pos,
+                    static_objects: vec![],
+                    cluster_id: Some(ClusterId(id)),
+                    index_in_cluster: 0,
+                    cluster_sector_count: 1,
+                });
+                id += 1;
+            }
+        }
+        assert_eq!(u.sectors.len(), 300);
+
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let mut mv = MapView::default();
+        mv.fit_to(&u, rect);
+        let layout = mv.cached_layout.as_ref().unwrap();
+        let hex_r = compute_hex_r(mv.zoom, layout.nn_spacing_u);
+        let nn_px = layout.nn_spacing_u * mv.zoom;
+        assert!(
+            2.0 * hex_r < nn_px,
+            "300-sector galaxy hexes must not overlap: 2*hex_r={:.2} >= nn_px={:.2}",
+            2.0 * hex_r,
+            nn_px
+        );
+        // Very wide galaxy scales down below old 1.0/0.5 hard floors when needed.
+        let small_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 140.0));
+        let mut mv_small = MapView::default();
+        mv_small.fit_to(&u, small_rect);
+        assert!(
+            mv_small.zoom < 1.0 && mv_small.min_zoom < 0.5,
+            "expected dynamic zoom/min_zoom below legacy 1.0/0.5 floors, got zoom={} min_zoom={}",
+            mv_small.zoom,
+            mv_small.min_zoom
+        );
+
+        // Outlier-aware framing: adding a faraway mission island keeps core zoom high
+        // while lowering `min_zoom` so the user can zoom out to inspect the outlier.
+        let core_zoom = mv.zoom;
+        u.clusters.push(Cluster {
+            id: ClusterId(999),
+            name: "Mission Island".into(),
+            map_position: GVec2::new(5000.0, 5000.0),
+            radius: 1.0,
+        });
+        u.sectors.push(Sector {
+            id: SectorId(999),
+            name: "Mission Island".into(),
+            faction: None,
+            map_position: GVec2::new(5000.0, 5000.0),
+            static_objects: vec![],
+            cluster_id: Some(ClusterId(999)),
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+        });
+        let mut mv_out = MapView::default();
+        mv_out.fit_to(&u, rect);
+        assert!(
+            (mv_out.zoom - core_zoom).abs() < core_zoom * 0.15,
+            "single distant mission island should not shrink core framing: core={} got={}",
+            core_zoom,
+            mv_out.zoom
+        );
+        assert!(
+            mv_out.min_zoom < mv_out.zoom * 0.25,
+            "min_zoom should still allow zooming out to view the distant island"
+        );
+
+        // Deterministically nudges clusters stacked at identical (0, 0) coordinates.
+        let mut stacked = Universe::default();
+        for i in 1..=3u32 {
+            stacked.clusters.push(Cluster {
+                id: ClusterId(i),
+                name: format!("Origin {i}"),
+                map_position: GVec2::ZERO,
+                radius: 1.0,
+            });
+            stacked.sectors.push(Sector {
+                id: SectorId(i),
+                name: format!("Origin {i}"),
+                faction: None,
+                map_position: GVec2::ZERO,
+                static_objects: vec![],
+                cluster_id: Some(ClusterId(i)),
+                index_in_cluster: 0,
+                cluster_sector_count: 1,
+            });
+        }
+        let metrics = compute_galaxy_layout(&stacked);
+        let p1 = metrics.cluster_positions[&ClusterId(1)];
+        let p2 = metrics.cluster_positions[&ClusterId(2)];
+        let p3 = metrics.cluster_positions[&ClusterId(3)];
+        assert!((p1 - p2).length() > 1.0);
+        assert!((p1 - p3).length() > 1.0);
+        assert!((p2 - p3).length() > 1.0);
     }
 }

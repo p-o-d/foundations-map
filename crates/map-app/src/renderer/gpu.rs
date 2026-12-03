@@ -28,11 +28,11 @@ use eframe::egui_wgpu::wgpu;
 use glam::{Mat4, Vec3};
 
 const MSAA_SAMPLES: u32 = 4;
-const MAX_STEM_INSTANCES: usize = 16_384;
-const MAX_FOOT_INSTANCES: usize = 8_192;
-const MAX_HALO_INSTANCES: usize = 1_024;
-const MAX_GATE_MESH_INSTANCES: usize = 512;
-const MAX_PORTAL_INSTANCES: usize = 512;
+const INITIAL_STEM_CAPACITY: usize = 2_048;
+const INITIAL_FOOT_CAPACITY: usize = 2_048;
+const INITIAL_HALO_CAPACITY: usize = 256;
+const INITIAL_GATE_MESH_CAPACITY: usize = 128;
+const INITIAL_PORTAL_CAPACITY: usize = 256;
 
 /// Compute three clean, human-readable concentric radar ring radii (in world km)
 /// tailored to `sector_radius` so both the GPU range rings and projected 2D
@@ -195,6 +195,8 @@ pub struct SceneParams {
     pub chevron_instances: Vec<GateMeshInstance>,
     pub portals: Vec<PortalInstance>,
     pub viewport_px: [u32; 2],
+    /// Logical viewport height in points, used for scale-adaptive world-per-px sizing.
+    pub view_height_px: f32,
 }
 
 pub struct SceneCallback {
@@ -374,7 +376,16 @@ fn vs(@builtin(vertex_index) idx: u32) -> VOut {
         vec2<f32>( 1.0,  1.0),
         vec2<f32>(-1.0,  1.0),
     );
-    let extent = max(u.sector_center.w * 4.5, u.eye.w * 4.0);
+    // Large quad on the Y=0 ecliptic plane encompassing sector, camera eye, and
+    // selected target so the grid & selection ecliptic ring never vanish when
+    // focusing an object far outside `sector_center`.
+    let eye_reach = length(u.eye.xz - u.sector_center.xz) + u.eye.w * 4.0;
+    let sel_reach = select(
+        0.0,
+        length(u.selected_pos.xz - u.sector_center.xz) + max(u.selected_pos.w, 10.0) * 4.0,
+        u.flags.z > 0.5,
+    );
+    let extent = max(u.sector_center.w * 4.5, max(eye_reach, sel_reach));
     let xz = u.sector_center.xz + corners[idx] * extent;
     let world = vec4<f32>(xz.x, 0.0, xz.y, 1.0);
     return VOut(u.vp * world, xz);
@@ -731,8 +742,16 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
     let filament = exp(-u_t * u_t * 30.0);
     let edge_fade = 1.0 - smoothstep(0.80, 1.0, abs(u_raw));
 
-    // Precision world-space altitude tick-marks on above-ecliptic stations, gates & selected targets
-    let tick_step = select(select(10.0, 20.0, elev_abs > 90.0), 50.0, elev_abs > 220.0);
+    // Precision world-space altitude tick-marks on above-ecliptic stations, gates & selected targets.
+    // Scales dynamically by powers of 10 above 50 km so tall stems in huge modded sectors stay crisp.
+    let base_step = select(select(10.0, 20.0, elev_abs > 90.0), 50.0, elev_abs > 220.0);
+    let pow10 = pow(10.0, floor(log2(max(elev_abs, 10.0)) / 3.321928));
+    let scaled_step = select(
+        pow10 * 0.2,
+        select(pow10 * 0.5, pow10, elev_abs > pow10 * 5.0),
+        elev_abs > pow10 * 2.0,
+    );
+    let tick_step = select(base_step, max(50.0, scaled_step), elev_abs > 500.0);
     let tick_phase = abs(fract(world_h / tick_step + 0.5) - 0.5) * tick_step;
     let tick_v = 1.0 - smoothstep(fw_h * 0.55, fw_h * 1.65 + 0.22, tick_phase);
     let tick_u = 1.0 - smoothstep(0.66, 0.94, abs(u_raw));
@@ -1439,6 +1458,57 @@ impl GpuLitMesh {
     }
 }
 
+/// Growable GPU vertex/instance buffer that doubles to the next power of two
+/// whenever `write()` receives more instances than its current capacity, so
+/// dense modded battles never truncate stations, gates, or selected targets.
+struct DynamicInstanceBuffer {
+    label: &'static str,
+    stride: usize,
+    capacity: usize,
+    buffer: wgpu::Buffer,
+}
+
+impl DynamicInstanceBuffer {
+    fn new<T: Pod>(device: &wgpu::Device, label: &'static str, initial_capacity: usize) -> Self {
+        let cap = initial_capacity.max(16).next_power_of_two();
+        let stride = std::mem::size_of::<T>();
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: (cap * stride) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            label,
+            stride,
+            capacity: cap,
+            buffer,
+        }
+    }
+
+    fn write<T: Pod>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &[T]) -> usize {
+        if data.is_empty() {
+            return 0;
+        }
+        if data.len() > self.capacity {
+            let new_cap = data.len().next_power_of_two().max(64);
+            self.buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(self.label),
+                size: (new_cap * self.stride) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.capacity = new_cap;
+        }
+        queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(data));
+        data.len()
+    }
+
+    fn slice(&self) -> wgpu::BufferSlice<'_> {
+        self.buffer.slice(..)
+    }
+}
+
 // ── Main GPU Scene Resource ────────────────────────────────────────────────
 
 pub struct GpuScene {
@@ -1458,13 +1528,13 @@ pub struct GpuScene {
     superhighway_mesh: GpuLitMesh,
     chevron_mesh: GpuLitMesh,
 
-    stem_ib: wgpu::Buffer,
-    foot_ib: wgpu::Buffer,
-    halo_ib: wgpu::Buffer,
-    jumpgate_ib: wgpu::Buffer,
-    superhighway_ib: wgpu::Buffer,
-    chevron_ib: wgpu::Buffer,
-    portal_ib: wgpu::Buffer,
+    stem_ib: DynamicInstanceBuffer,
+    foot_ib: DynamicInstanceBuffer,
+    halo_ib: DynamicInstanceBuffer,
+    jumpgate_ib: DynamicInstanceBuffer,
+    superhighway_ib: DynamicInstanceBuffer,
+    chevron_ib: DynamicInstanceBuffer,
+    portal_ib: DynamicInstanceBuffer,
 
     blit_bgl: wgpu::BindGroupLayout,
     blit_sampler: wgpu::Sampler,
@@ -1862,53 +1932,32 @@ impl GpuScene {
             GpuLitMesh::upload(device, "3d_superhighway_mesh", &superhighway_mesh());
         let chevron_mesh = GpuLitMesh::upload(device, "3d_chevron_mesh", &transit_chevron_mesh());
 
-        let stem_ib = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("3d_stem_ib"),
-            size: (MAX_STEM_INSTANCES * std::mem::size_of::<StemInstance>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let foot_ib = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("3d_foot_ib"),
-            size: (MAX_FOOT_INSTANCES * std::mem::size_of::<FootInstance>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let halo_ib = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("3d_halo_ib"),
-            size: (MAX_HALO_INSTANCES * std::mem::size_of::<HaloInstance>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let gate_ib_size =
-            (MAX_GATE_MESH_INSTANCES * std::mem::size_of::<GateMeshInstance>()) as u64;
-        let jumpgate_ib = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("3d_jumpgate_ib"),
-            size: gate_ib_size,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let superhighway_ib = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("3d_superhighway_ib"),
-            size: gate_ib_size,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let chevron_ib = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("3d_chevron_ib"),
-            size: gate_ib_size,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let portal_ib = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("3d_portal_ib"),
-            size: (MAX_PORTAL_INSTANCES * std::mem::size_of::<PortalInstance>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let stem_ib =
+            DynamicInstanceBuffer::new::<StemInstance>(device, "3d_stem_ib", INITIAL_STEM_CAPACITY);
+        let foot_ib =
+            DynamicInstanceBuffer::new::<FootInstance>(device, "3d_foot_ib", INITIAL_FOOT_CAPACITY);
+        let halo_ib =
+            DynamicInstanceBuffer::new::<HaloInstance>(device, "3d_halo_ib", INITIAL_HALO_CAPACITY);
+        let jumpgate_ib = DynamicInstanceBuffer::new::<GateMeshInstance>(
+            device,
+            "3d_jumpgate_ib",
+            INITIAL_GATE_MESH_CAPACITY,
+        );
+        let superhighway_ib = DynamicInstanceBuffer::new::<GateMeshInstance>(
+            device,
+            "3d_superhighway_ib",
+            INITIAL_GATE_MESH_CAPACITY,
+        );
+        let chevron_ib = DynamicInstanceBuffer::new::<GateMeshInstance>(
+            device,
+            "3d_chevron_ib",
+            INITIAL_GATE_MESH_CAPACITY,
+        );
+        let portal_ib = DynamicInstanceBuffer::new::<PortalInstance>(
+            device,
+            "3d_portal_ib",
+            INITIAL_PORTAL_CAPACITY,
+        );
 
         // 5. Fullscreen blit pipeline (runs inside egui's 1× main pass)
         let blit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2049,7 +2098,12 @@ impl egui_wgpu::CallbackTrait for SceneCallback {
             Some(p) => (1.0, p),
             None => (0.0, Vec3::ZERO),
         };
-        let sel_ring_r = (self.params.distance * 0.028).clamp(2.2, 24.0);
+        // Scale-adaptive selection ecliptic ring derived from world-per-pixel
+        // so it remains crisp and visible at 2,000+ km overview distances.
+        let fov_factor = 2.0 * 30.0_f32.to_radians().tan();
+        let safe_vh = self.params.view_height_px.max(300.0);
+        let world_per_px = self.params.distance * fov_factor / safe_vh;
+        let sel_ring_r = (20.0 * world_per_px).max(2.2);
         let [rr1, rr2, rr3] = radar_ring_radii(self.params.sector_radius);
 
         let uniforms = FrameUniforms {
@@ -2101,80 +2155,22 @@ impl egui_wgpu::CallbackTrait for SceneCallback {
         };
         queue.write_buffer(&scene.frame_buf, 0, bytemuck::bytes_of(&uniforms));
 
-        let halo_count = self.params.halos.len().min(MAX_HALO_INSTANCES);
-        if halo_count > 0 {
-            queue.write_buffer(
-                &scene.halo_ib,
-                0,
-                bytemuck::cast_slice(&self.params.halos[..halo_count]),
-            );
-        }
-
-        let stem_count = self.params.stems.len().min(MAX_STEM_INSTANCES);
-        if stem_count > 0 {
-            queue.write_buffer(
-                &scene.stem_ib,
-                0,
-                bytemuck::cast_slice(&self.params.stems[..stem_count]),
-            );
-        }
-
-        let foot_count = self.params.feet.len().min(MAX_FOOT_INSTANCES);
-        if foot_count > 0 {
-            queue.write_buffer(
-                &scene.foot_ib,
-                0,
-                bytemuck::cast_slice(&self.params.feet[..foot_count]),
-            );
-        }
-
-        let jumpgate_count = self
-            .params
-            .jumpgate_instances
-            .len()
-            .min(MAX_GATE_MESH_INSTANCES);
-        if jumpgate_count > 0 {
-            queue.write_buffer(
-                &scene.jumpgate_ib,
-                0,
-                bytemuck::cast_slice(&self.params.jumpgate_instances[..jumpgate_count]),
-            );
-        }
-
-        let superhighway_count = self
-            .params
-            .superhighway_instances
-            .len()
-            .min(MAX_GATE_MESH_INSTANCES);
-        if superhighway_count > 0 {
-            queue.write_buffer(
-                &scene.superhighway_ib,
-                0,
-                bytemuck::cast_slice(&self.params.superhighway_instances[..superhighway_count]),
-            );
-        }
-
-        let chevron_count = self
-            .params
-            .chevron_instances
-            .len()
-            .min(MAX_GATE_MESH_INSTANCES);
-        if chevron_count > 0 {
-            queue.write_buffer(
-                &scene.chevron_ib,
-                0,
-                bytemuck::cast_slice(&self.params.chevron_instances[..chevron_count]),
-            );
-        }
-
-        let portal_count = self.params.portals.len().min(MAX_PORTAL_INSTANCES);
-        if portal_count > 0 {
-            queue.write_buffer(
-                &scene.portal_ib,
-                0,
-                bytemuck::cast_slice(&self.params.portals[..portal_count]),
-            );
-        }
+        let halo_count = scene.halo_ib.write(device, queue, &self.params.halos);
+        let stem_count = scene.stem_ib.write(device, queue, &self.params.stems);
+        let foot_count = scene.foot_ib.write(device, queue, &self.params.feet);
+        let jumpgate_count =
+            scene
+                .jumpgate_ib
+                .write(device, queue, &self.params.jumpgate_instances);
+        let superhighway_count =
+            scene
+                .superhighway_ib
+                .write(device, queue, &self.params.superhighway_instances);
+        let chevron_count =
+            scene
+                .chevron_ib
+                .write(device, queue, &self.params.chevron_instances);
+        let portal_count = scene.portal_ib.write(device, queue, &self.params.portals);
 
         let Some(targets) = scene.targets.as_ref() else {
             return vec![];
@@ -2225,7 +2221,7 @@ impl egui_wgpu::CallbackTrait for SceneCallback {
         if halo_count > 0 {
             pass.set_pipeline(&scene.halo_pipeline);
             pass.set_bind_group(0, Some(&scene.frame_bg), &[]);
-            pass.set_vertex_buffer(0, scene.halo_ib.slice(..));
+            pass.set_vertex_buffer(0, scene.halo_ib.slice());
             pass.draw(0..6, 0..halo_count as u32);
         }
 
@@ -2233,7 +2229,7 @@ impl egui_wgpu::CallbackTrait for SceneCallback {
         if foot_count > 0 {
             pass.set_pipeline(&scene.foot_pipeline);
             pass.set_bind_group(0, Some(&scene.frame_bg), &[]);
-            pass.set_vertex_buffer(0, scene.foot_ib.slice(..));
+            pass.set_vertex_buffer(0, scene.foot_ib.slice());
             pass.draw(0..6, 0..foot_count as u32);
         }
 
@@ -2241,7 +2237,7 @@ impl egui_wgpu::CallbackTrait for SceneCallback {
         if stem_count > 0 {
             pass.set_pipeline(&scene.stem_pipeline);
             pass.set_bind_group(0, Some(&scene.frame_bg), &[]);
-            pass.set_vertex_buffer(0, scene.stem_ib.slice(..));
+            pass.set_vertex_buffer(0, scene.stem_ib.slice());
             pass.draw(0..6, 0..stem_count as u32);
         }
 
@@ -2252,7 +2248,7 @@ impl egui_wgpu::CallbackTrait for SceneCallback {
 
             if jumpgate_count > 0 {
                 pass.set_vertex_buffer(0, scene.jumpgate_mesh.vb.slice(..));
-                pass.set_vertex_buffer(1, scene.jumpgate_ib.slice(..));
+                pass.set_vertex_buffer(1, scene.jumpgate_ib.slice());
                 pass.set_index_buffer(scene.jumpgate_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
                 pass.draw_indexed(
                     0..scene.jumpgate_mesh.index_count,
@@ -2262,7 +2258,7 @@ impl egui_wgpu::CallbackTrait for SceneCallback {
             }
             if superhighway_count > 0 {
                 pass.set_vertex_buffer(0, scene.superhighway_mesh.vb.slice(..));
-                pass.set_vertex_buffer(1, scene.superhighway_ib.slice(..));
+                pass.set_vertex_buffer(1, scene.superhighway_ib.slice());
                 pass.set_index_buffer(
                     scene.superhighway_mesh.ib.slice(..),
                     wgpu::IndexFormat::Uint16,
@@ -2275,7 +2271,7 @@ impl egui_wgpu::CallbackTrait for SceneCallback {
             }
             if chevron_count > 0 {
                 pass.set_vertex_buffer(0, scene.chevron_mesh.vb.slice(..));
-                pass.set_vertex_buffer(1, scene.chevron_ib.slice(..));
+                pass.set_vertex_buffer(1, scene.chevron_ib.slice());
                 pass.set_index_buffer(scene.chevron_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
                 pass.draw_indexed(
                     0..scene.chevron_mesh.index_count,
@@ -2289,7 +2285,7 @@ impl egui_wgpu::CallbackTrait for SceneCallback {
         if portal_count > 0 {
             pass.set_pipeline(&scene.portal_vortex_pipeline);
             pass.set_bind_group(0, Some(&scene.frame_bg), &[]);
-            pass.set_vertex_buffer(0, scene.portal_ib.slice(..));
+            pass.set_vertex_buffer(0, scene.portal_ib.slice());
             pass.draw(0..6, 0..portal_count as u32);
         }
 
@@ -2600,21 +2596,22 @@ mod tests {
                 _pad: [0.0; 3],
             },
         ];
-        queue.write_buffer(&scene.stem_ib, 0, bytemuck::cast_slice(&sample_stems));
-        queue.write_buffer(&scene.foot_ib, 0, bytemuck::cast_slice(&sample_feet));
-        queue.write_buffer(&scene.halo_ib, 0, bytemuck::cast_slice(&sample_halos));
-        queue.write_buffer(
-            &scene.jumpgate_ib,
-            0,
-            bytemuck::cast_slice(&sample_jumpgates),
-        );
-        queue.write_buffer(
-            &scene.superhighway_ib,
-            0,
-            bytemuck::cast_slice(&sample_superhighways),
-        );
-        queue.write_buffer(&scene.chevron_ib, 0, bytemuck::cast_slice(&sample_chevrons));
-        queue.write_buffer(&scene.portal_ib, 0, bytemuck::cast_slice(&sample_portals));
+        scene.stem_ib.write(&device, &queue, &sample_stems);
+        scene.foot_ib.write(&device, &queue, &sample_feet);
+        // Verify DynamicInstanceBuffer grows beyond its initial capacity without truncation.
+        let initial_halo_cap = scene.halo_ib.capacity;
+        let many_halos = vec![sample_halos[0]; initial_halo_cap + 17];
+        let written = scene.halo_ib.write(&device, &queue, &many_halos);
+        assert_eq!(written, initial_halo_cap + 17);
+        assert!(scene.halo_ib.capacity >= written);
+        assert!(scene.halo_ib.capacity.is_power_of_two());
+        scene.halo_ib.write(&device, &queue, &sample_halos);
+        scene.jumpgate_ib.write(&device, &queue, &sample_jumpgates);
+        scene
+            .superhighway_ib
+            .write(&device, &queue, &sample_superhighways);
+        scene.chevron_ib.write(&device, &queue, &sample_chevrons);
+        scene.portal_ib.write(&device, &queue, &sample_portals);
 
         // Verify offscreen render pass + blit pipeline compile & submit cleanly
         let blit_target = device.create_texture(&wgpu::TextureDescriptor {
@@ -2665,17 +2662,17 @@ mod tests {
             pass.set_pipeline(&scene.grid_pipeline);
             pass.draw(0..6, 0..1);
             pass.set_pipeline(&scene.halo_pipeline);
-            pass.set_vertex_buffer(0, scene.halo_ib.slice(..));
+            pass.set_vertex_buffer(0, scene.halo_ib.slice());
             pass.draw(0..6, 0..2);
             pass.set_pipeline(&scene.foot_pipeline);
-            pass.set_vertex_buffer(0, scene.foot_ib.slice(..));
+            pass.set_vertex_buffer(0, scene.foot_ib.slice());
             pass.draw(0..6, 0..sample_feet.len() as u32);
             pass.set_pipeline(&scene.stem_pipeline);
-            pass.set_vertex_buffer(0, scene.stem_ib.slice(..));
+            pass.set_vertex_buffer(0, scene.stem_ib.slice());
             pass.draw(0..6, 0..sample_stems.len() as u32);
             pass.set_pipeline(&scene.gate_mesh_pipeline);
             pass.set_vertex_buffer(0, scene.jumpgate_mesh.vb.slice(..));
-            pass.set_vertex_buffer(1, scene.jumpgate_ib.slice(..));
+            pass.set_vertex_buffer(1, scene.jumpgate_ib.slice());
             pass.set_index_buffer(scene.jumpgate_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
             pass.draw_indexed(
                 0..scene.jumpgate_mesh.index_count,
@@ -2683,7 +2680,7 @@ mod tests {
                 0..sample_jumpgates.len() as u32,
             );
             pass.set_vertex_buffer(0, scene.superhighway_mesh.vb.slice(..));
-            pass.set_vertex_buffer(1, scene.superhighway_ib.slice(..));
+            pass.set_vertex_buffer(1, scene.superhighway_ib.slice());
             pass.set_index_buffer(
                 scene.superhighway_mesh.ib.slice(..),
                 wgpu::IndexFormat::Uint16,
@@ -2694,7 +2691,7 @@ mod tests {
                 0..sample_superhighways.len() as u32,
             );
             pass.set_vertex_buffer(0, scene.chevron_mesh.vb.slice(..));
-            pass.set_vertex_buffer(1, scene.chevron_ib.slice(..));
+            pass.set_vertex_buffer(1, scene.chevron_ib.slice());
             pass.set_index_buffer(scene.chevron_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
             pass.draw_indexed(
                 0..scene.chevron_mesh.index_count,
@@ -2702,7 +2699,7 @@ mod tests {
                 0..sample_chevrons.len() as u32,
             );
             pass.set_pipeline(&scene.portal_vortex_pipeline);
-            pass.set_vertex_buffer(0, scene.portal_ib.slice(..));
+            pass.set_vertex_buffer(0, scene.portal_ib.slice());
             pass.draw(0..6, 0..sample_portals.len() as u32);
         }
         {
@@ -2737,13 +2734,9 @@ mod tests {
     }
 
     fn pollster_block_on<F: std::future::Future>(fut: F) -> F::Output {
-        use std::task::{Context, Poll, Wake, Waker};
-        struct NoopWake;
-        impl Wake for NoopWake {
-            fn wake(self: std::sync::Arc<Self>) {}
-        }
-        let waker = Waker::from(std::sync::Arc::new(NoopWake));
-        let mut cx = Context::from_waker(&waker);
+        use std::task::{Context, Poll, Waker};
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
         let mut fut = std::pin::pin!(fut);
         loop {
             match fut.as_mut().poll(&mut cx) {

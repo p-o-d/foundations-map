@@ -23,9 +23,47 @@ pub fn content_center(positions: &[Vec3]) -> Vec3 {
 
 /// Compute `(content_center, bounding_radius)` for a slice of 3D points.
 /// Empty slice returns `(Vec3::ZERO, 100.0)`.
+///
+/// Outlier-resistant: when `positions.len() >= 4` and a single outlier sits
+/// beyond `3×` the median radius from the componentwise median, uses the
+/// 95th-percentile core points so one distant mission object never shrinks the
+/// main sector to a dot.
 pub fn content_bounds(positions: &[Vec3]) -> (Vec3, f32) {
     if positions.is_empty() {
         return (Vec3::ZERO, 100.0);
+    }
+    if positions.len() >= 4 {
+        let n = positions.len();
+        let mut xs: Vec<f32> = positions.iter().map(|p| p.x).collect();
+        let mut ys: Vec<f32> = positions.iter().map(|p| p.y).collect();
+        let mut zs: Vec<f32> = positions.iter().map(|p| p.z).collect();
+        let cmp = |a: &f32, b: &f32| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
+        xs.sort_by(cmp);
+        ys.sort_by(cmp);
+        zs.sort_by(cmp);
+        let med = Vec3::new(xs[n / 2], ys[n / 2], zs[n / 2]);
+
+        let mut dists: Vec<f32> = positions.iter().map(|p| (*p - med).length()).collect();
+        dists.sort_by(cmp);
+        let median_r = dists[n / 2].max(1.0);
+        let max_r = dists[n - 1];
+        if max_r > median_r * 3.0 {
+            let p95_idx = (((n - 1) as f32) * 0.95).floor() as usize;
+            let cutoff = dists[p95_idx];
+            let core: Vec<Vec3> = positions
+                .iter()
+                .copied()
+                .filter(|p| (*p - med).length() <= cutoff + 1e-4)
+                .collect();
+            if !core.is_empty() {
+                let center = content_center(&core);
+                let radius = core
+                    .iter()
+                    .map(|p| (*p - center).length())
+                    .fold(0.0f32, f32::max);
+                return (center, radius.max(25.0));
+            }
+        }
     }
     let center = content_center(positions);
     let radius = positions
@@ -52,6 +90,9 @@ pub struct OrbitCamera {
     pub distance: f32,
     pub yaw: f32,
     pub pitch: f32,
+    /// Active sector radius (in km), used to scale focus-on target distances
+    /// proportionally on huge modded sectors.
+    sector_radius: f32,
 
     // Smooth animation goals — `tick(dt)` eases live values toward these.
     goal_target: Vec3,
@@ -70,6 +111,7 @@ impl Default for OrbitCamera {
             // north(+Z)→up — matching the 2D map + in-game orientation.
             yaw: DEFAULT_YAW,
             pitch: DEFAULT_PITCH,
+            sector_radius: 100.0,
             goal_target: Vec3::ZERO,
             goal_distance: 100.0,
             goal_yaw: DEFAULT_YAW,
@@ -180,6 +222,7 @@ impl OrbitCamera {
         if positions.is_empty() {
             self.target = Vec3::ZERO;
             self.distance = 100.0;
+            self.sector_radius = 100.0;
             self.yaw = DEFAULT_YAW;
             self.pitch = DEFAULT_PITCH;
             self.sync_goals();
@@ -187,6 +230,7 @@ impl OrbitCamera {
         }
         let (center, radius) = content_bounds(positions);
         self.target = center;
+        self.sector_radius = radius;
         self.distance =
             ((radius + 1.0) / 30f32.to_radians().tan() * 1.08).clamp(15.0, MAX_DISTANCE * 0.5);
         self.yaw = DEFAULT_YAW;
@@ -200,9 +244,11 @@ impl OrbitCamera {
         if positions.is_empty() {
             self.goal_target = Vec3::ZERO;
             self.goal_distance = 100.0;
+            self.sector_radius = 100.0;
         } else {
             let (center, radius) = content_bounds(positions);
             self.goal_target = center;
+            self.sector_radius = radius;
             self.goal_distance =
                 ((radius + 1.0) / 30f32.to_radians().tan() * 1.08).clamp(15.0, MAX_DISTANCE * 0.5);
         }
@@ -215,15 +261,23 @@ impl OrbitCamera {
     /// Immediate focus around a single point.
     pub fn focus_on(&mut self, point: Vec3) {
         self.target = point;
-        self.distance = 35.0;
+        self.distance = (self.sector_radius * 0.22).max(35.0);
         self.sync_goals();
     }
 
-    /// Smoothly glide to focus on `point`, choosing a comfortable inspection
-    /// distance without jolting violently if already zoomed in close.
+    /// Smoothly glide to focus on `point`, scaling target inspection distance
+    /// proportionally to the active `sector_radius` (so 2,000+ km modded sectors
+    /// never snap harshly into a `[22, 65]` km window).
     pub fn animate_focus_on(&mut self, point: Vec3) {
         self.goal_target = point;
-        self.goal_distance = self.distance.clamp(22.0, 65.0);
+        let min_d = (self.sector_radius * 0.08).max(20.0);
+        let max_d = (self.sector_radius * 0.32).max(65.0);
+        self.goal_distance = self.distance.clamp(min_d, max_d);
+    }
+
+    /// Update the reference sector radius used to scale focus-on distances.
+    pub fn set_sector_radius(&mut self, radius: f32) {
+        self.sector_radius = radius.max(25.0);
     }
 
     /// Smoothly animate to a cardinal or tactical preset angle.
@@ -469,6 +523,43 @@ mod tests {
         assert!(
             (cam.target.y - before.y).abs() < 1e-4,
             "keyboard pan stays on horizontal ecliptic plane"
+        );
+    }
+
+    #[test]
+    fn content_bounds_ignores_single_distant_outlier_and_focus_scales_with_sector_radius() {
+        let mut pts: Vec<Vec3> = (0..12)
+            .map(|i| {
+                let a = (i as f32 / 12.0) * std::f32::consts::TAU;
+                Vec3::new(80.0 * a.cos(), 5.0, 80.0 * a.sin())
+            })
+            .collect();
+        // Distant mission outlier 50× farther out than the core cluster.
+        pts.push(Vec3::new(4000.0, 0.0, 4000.0));
+
+        let (center, radius) = content_bounds(&pts);
+        assert!(
+            center.length() < 25.0,
+            "outlier must not drag content_center far from core: {center:?}"
+        );
+        assert!(
+            radius < 150.0,
+            "outlier must not inflate bounding radius: got {radius}"
+        );
+
+        // In a 2,000 km modded sector, animate_focus_on must scale proportionally (not snap to 65 km).
+        let mut cam = OrbitCamera::default();
+        let huge_pts = [
+            Vec3::new(-2000.0, 0.0, 0.0),
+            Vec3::new(2000.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 2000.0),
+        ];
+        cam.fit_all(&huge_pts);
+        cam.animate_focus_on(Vec3::new(500.0, 0.0, 200.0));
+        assert!(
+            cam.goal_distance > 150.0,
+            "huge sector focus distance should scale proportionally, got {}",
+            cam.goal_distance
         );
     }
 }
