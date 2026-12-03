@@ -101,10 +101,7 @@ pub(crate) fn pack_cluster_sectors(
         }
         let center = Vec2::new((lo_x + hi_x) * 0.5, (lo_y + hi_y) * 0.5);
         let centered: Vec<Vec2> = raw.into_iter().map(|p| p - center).collect();
-        let max_rad = centered
-            .iter()
-            .map(|p| p.length())
-            .fold(0.0_f32, f32::max);
+        let max_rad = centered.iter().map(|p| p.length()).fold(0.0_f32, f32::max);
         let mut min_pair = f32::INFINITY;
         for i in 0..centered.len() {
             for j in (i + 1)..centered.len() {
@@ -194,8 +191,7 @@ pub(crate) fn pack_cluster_sectors(
             let max_ring_n = rings.iter().skip(1).map(Vec::len).max().unwrap_or(6);
             let radial_limit = avail_r / (1.0 + num_outer * 2.12);
             let angular_sin = (std::f32::consts::PI / max_ring_n as f32).sin();
-            let angular_limit =
-                avail_r * angular_sin / (1.08 + angular_sin);
+            let angular_limit = avail_r * angular_sin / (1.08 + angular_sin);
             let sr = radial_limit.min(angular_limit).min(hex_r * 0.50).max(1.0);
             let max_ring_r = (avail_r - sr).max(0.0);
             offsets.insert(rings[0][0], Vec2::ZERO);
@@ -1388,8 +1384,7 @@ impl MapView {
         let full_span_x = (full_max_x - full_min_x + pad_u * 2.0).max(1.0);
         let full_span_z = (full_max_z - full_min_z + pad_u * 2.0).max(1.0);
         let margin = 0.14;
-        let full_fit_zoom = ((rect.width() / full_span_x)
-            .min(rect.height() / full_span_z)
+        let full_fit_zoom = ((rect.width() / full_span_x).min(rect.height() / full_span_z)
             * (1.0 - margin))
             .clamp(0.005, 400.0);
 
@@ -1609,7 +1604,10 @@ impl MapView {
                 layout.nn_spacing_u
             };
             let desired_zoom = (96.0 / spacing_u.max(1.0)).clamp(self.min_zoom, self.max_zoom());
-            let target_zoom = self.zoom.max(desired_zoom).clamp(self.min_zoom, self.max_zoom());
+            let target_zoom = self
+                .zoom
+                .max(desired_zoom)
+                .clamp(self.min_zoom, self.max_zoom());
             let target_hex_r = compute_hex_r(target_zoom, layout.nn_spacing_u);
             let off = sec
                 .cluster_id
@@ -1909,7 +1907,10 @@ impl MapView {
             } else if filtered_out {
                 (theme::with_alpha(theme::BORDER_SUBTLE, 140), 1.0)
             } else if let Some(fid) = sector.faction {
-                (faction_border(universe, fid), (sec_r * 0.08).clamp(0.8, 1.3))
+                (
+                    faction_border(universe, fid),
+                    (sec_r * 0.08).clamp(0.8, 1.3),
+                )
             } else {
                 (theme::BORDER, (sec_r * 0.07).clamp(0.75, 1.1))
             };

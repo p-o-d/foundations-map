@@ -2166,10 +2166,9 @@ impl egui_wgpu::CallbackTrait for SceneCallback {
             scene
                 .superhighway_ib
                 .write(device, queue, &self.params.superhighway_instances);
-        let chevron_count =
-            scene
-                .chevron_ib
-                .write(device, queue, &self.params.chevron_instances);
+        let chevron_count = scene
+            .chevron_ib
+            .write(device, queue, &self.params.chevron_instances);
         let portal_count = scene.portal_ib.write(device, queue, &self.params.portals);
 
         let Some(targets) = scene.targets.as_ref() else {

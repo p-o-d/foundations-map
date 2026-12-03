@@ -422,13 +422,12 @@ impl UniverseGraph {
             let s_conn = &segs[segs.len() - 3];
             let z_conn = &segs[segs.len() - 2];
 
-            if let Some(cluster_macro) = self.cluster_conn_to_macro.get(c_conn) {
-                if let Some(sector_macro) = self
+            if let Some(cluster_macro) = self.cluster_conn_to_macro.get(c_conn)
+                && let Some(sector_macro) = self
                     .sector_conn_to_macro
                     .get(&(cluster_macro.clone(), s_conn.clone()))
-                {
-                    return Some((sector_macro.clone(), gate_conn));
-                }
+            {
+                return Some((sector_macro.clone(), gate_conn));
             }
             // Zone-connection fallback when cluster/sector connection wasn't matched.
             if let Some(sec) = self.lookup_sector_by_zone_conn(z_conn) {
@@ -486,7 +485,7 @@ impl UniverseGraph {
 
     fn lookup_sector_by_zone_conn(&self, z_conn: &str) -> Option<String> {
         let mut found: Option<&String> = None;
-        for ((sec, zc), _) in &self.zone_conn_to_macro {
+        for (sec, zc) in self.zone_conn_to_macro.keys() {
             if zc == z_conn {
                 if found.is_some() && found != Some(sec) {
                     return None;
@@ -1091,10 +1090,7 @@ pub fn parse_galaxy_from_game_with_options(
     // 16. Level 4: Parse gates & non-gate objects from active zones.
     let mut gate_positions: HashMap<String, Vec<ParsedGate>> = HashMap::new();
     let mut seen_gates: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut non_gate_objects: HashMap<
-        String,
-        Vec<(f32, f32, f32, StaticObjectKind, String, String)>,
-    > = HashMap::new();
+    let mut non_gate_objects: NonGateObjectMap = HashMap::new();
 
     for doc in &map_docs {
         if !(doc.has_zone || doc.is_raw_diff) {
@@ -1426,7 +1422,7 @@ pub fn parse_galaxy_from_game_with_options(
 
     // Place 3D superhighway entry/exit objects for any zone referenced by `sh_zone_info`
     // (or legacy `shcon` name fallback), in deterministic order.
-    let mut sh_zones_sorted: Vec<((String, String), (f32, f32, f32))> = sector_zone_placements
+    let mut sh_zones_sorted: Vec<SectorZonePlacement> = sector_zone_placements
         .into_iter()
         .filter(|((_, zone_lc), _)| sh_zone_info.contains_key(zone_lc) || zone_lc.contains("shcon"))
         .collect();
@@ -1518,13 +1514,11 @@ pub fn parse_galaxy_from_game_with_options(
 
     // 22. Build faction table using upgraded `FactionDef` (`name_raw`, `shortname_raw`,
     //     `color_mapping`) + `x4_display_name` + `resolve_faction_color`.
-    let mut next_id: u32 = 1;
     let mut sorted_keys: Vec<&String> = faction_defs.keys().collect();
     sorted_keys.sort();
-    for faction_id_str in sorted_keys {
+    for (next_id, faction_id_str) in (1u32..).zip(sorted_keys) {
         let def = &faction_defs[faction_id_str];
         let fid = FactionId(next_id);
-        next_id += 1;
 
         let display_name =
             resolve_raw_or_fallback(&def.name_raw, &universe.translations, faction_id_str);
@@ -2173,10 +2167,15 @@ fn parse_clusters_xml_filtered(xml: &str, active_clusters: &HashSet<String>) -> 
 // Level 3: sectors.xml parser (zone positions, zone->sector, zone_conn->zone, regions)
 // ============================================================================
 
+type NonGateObjectRecord = (f32, f32, f32, StaticObjectKind, String, String);
+type NonGateObjectMap = HashMap<String, Vec<NonGateObjectRecord>>;
+type SectorZonePlacement = ((String, String), (f32, f32, f32));
+type ParsedZoneEntry = (String, String, String, (f32, f32, f32));
+
 #[derive(Debug, Default)]
 struct ParsedSectorsData {
     /// `(sector_macro_lc, zone_macro_lc, zone_conn_lc, (x_m, y_m, z_m))`
-    zones: Vec<(String, String, String, (f32, f32, f32))>,
+    zones: Vec<ParsedZoneEntry>,
     /// `sector_macro_lc` -> region refs
     sector_region_refs: HashMap<String, Vec<String>>,
     /// `region_macro_lc` -> `region_definition_ref_lc`
@@ -3374,10 +3373,8 @@ fn parse_god_xml_with_graph(
                     let z = parse_finite_f32(attr_value(e, "z"), 0.0);
                     obj_pos = Some((x, y, z));
                 }
-                "object" => {
-                    if obj_mac.is_none() {
-                        obj_mac = attr_value(e, "macro");
-                    }
+                "object" if obj_mac.is_none() => {
+                    obj_mac = attr_value(e, "macro");
                 }
                 _ => {}
             },
@@ -3446,13 +3443,12 @@ fn parse_non_gate_objects_xml_with_graph(
     zone_positions: &HashMap<String, (f32, f32, f32)>,
     graph: &UniverseGraph,
     gate_dest_map: &HashMap<(String, String), (String, String)>,
-) -> HashMap<String, Vec<(f32, f32, f32, StaticObjectKind, String, String)>> {
+) -> NonGateObjectMap {
     let input = strip_bom_str(xml);
     let mut reader = Reader::from_str(input);
     reader.config_mut().trim_text(true);
 
-    let mut result: HashMap<String, Vec<(f32, f32, f32, StaticObjectKind, String, String)>> =
-        HashMap::new();
+    let mut result: NonGateObjectMap = HashMap::new();
     let mut current_sector: Option<String> = None;
     let mut current_zone_off: (f32, f32, f32) = (0.0, 0.0, 0.0);
 
@@ -4328,7 +4324,7 @@ mod tests {
   </page>
 </language>"#;
         let map = super::parse_translations_xml(xml).unwrap();
-        assert!(map.get(&(20201, 9999)).is_none());
+        assert!(!map.contains_key(&(20201, 9999)));
     }
 
     #[test]
@@ -4359,7 +4355,7 @@ mod tests {
             names.get("unknownware").map(String::as_str),
             Some("unknownware")
         );
-        assert!(names.get("missingid").is_none());
+        assert!(!names.contains_key("missingid"));
     }
 
     #[test]
@@ -4381,7 +4377,7 @@ mod tests {
             m.get("hullparts").map(String::as_str),
             Some("Hull Parts Factory")
         );
-        assert!(m.get("nofactory").is_none());
+        assert!(!m.contains_key("nofactory"));
     }
 
     #[test]
@@ -4412,7 +4408,7 @@ mod tests {
                 .map(String::as_str),
             Some("Builder Ship")
         );
-        assert!(m.get("noname").is_none());
+        assert!(!m.contains_key("noname"));
     }
 
     #[test]

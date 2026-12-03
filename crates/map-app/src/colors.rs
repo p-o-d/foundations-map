@@ -1338,6 +1338,9 @@ mod tests {
         u.ware_names
             .insert("energycells".into(), "Energy Cells".into());
         assert_eq!(resolve_ware_name(&u, "ENERGYCELLS"), "Energy Cells");
-        assert_eq!(resolve_ware_name(&u, "mod_beskar_ingot"), "Mod Beskar Ingot");
+        assert_eq!(
+            resolve_ware_name(&u, "mod_beskar_ingot"),
+            "Mod Beskar Ingot"
+        );
     }
 }

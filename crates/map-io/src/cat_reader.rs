@@ -13,10 +13,7 @@ use crate::vfs::{enumerate_cat_pairs, normalize_vfs_path, parse_cat_entries};
 /// in the same root replace earlier copies of the same internal path, while
 /// copies across different roots (base + each DLC extension) are all kept in
 /// load order so DLC diffs and extensions merge properly.
-pub fn read_all_files(
-    game_dir: &Path,
-    wanted: &HashSet<String>,
-) -> HashMap<String, Vec<Vec<u8>>> {
+pub fn read_all_files(game_dir: &Path, wanted: &HashSet<String>) -> HashMap<String, Vec<Vec<u8>>> {
     if wanted.is_empty() {
         return HashMap::new();
     }
@@ -103,22 +100,20 @@ fn extension_dirs(game_dir: &Path) -> Vec<PathBuf> {
         if direct.is_dir() {
             Some(direct)
         } else {
-            std::fs::read_dir(game_dir)
-                .ok()
-                .and_then(|rd| {
-                    let mut dirs: Vec<PathBuf> = rd
-                        .flatten()
-                        .map(|e| e.path())
-                        .filter(|p| {
-                            p.is_dir()
-                                && p.file_name()
-                                    .and_then(|n| n.to_str())
-                                    .is_some_and(|n| n.eq_ignore_ascii_case("extensions"))
-                        })
-                        .collect();
-                    dirs.sort();
-                    dirs.into_iter().next()
-                })
+            std::fs::read_dir(game_dir).ok().and_then(|rd| {
+                let mut dirs: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_dir()
+                            && p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.eq_ignore_ascii_case("extensions"))
+                    })
+                    .collect();
+                dirs.sort();
+                dirs.into_iter().next()
+            })
         }
     };
     let Some(ext_root) = ext_root else {
@@ -330,8 +325,11 @@ mod tests {
         // UTF-8 BOM + trailing spaces + CRLF + backslashes + mixed case
         cat.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
         cat.extend_from_slice(
-            format!("Maps\\My Folder\\Test.XML {} 1700000000 deadbeef   \r\n", ok_bytes.len())
-                .as_bytes(),
+            format!(
+                "Maps\\My Folder\\Test.XML {} 1700000000 deadbeef   \r\n",
+                ok_bytes.len()
+            )
+            .as_bytes(),
         );
         // Out-of-bounds entry (claims 9999 bytes when dat ends right after ok_bytes)
         cat.extend_from_slice(b"maps/truncated.xml 9999 0 0000\n");

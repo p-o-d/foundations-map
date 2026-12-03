@@ -520,7 +520,15 @@ impl SectorView3D {
             (Vec::new(), Vec::new())
         };
         let halos = sector
-            .map(|sec| build_halos(sec, universe, sector_radius, camera.distance, view_rect.height()))
+            .map(|sec| {
+                build_halos(
+                    sec,
+                    universe,
+                    sector_radius,
+                    camera.distance,
+                    view_rect.height(),
+                )
+            })
             .unwrap_or_default();
         let (jumpgate_instances, superhighway_instances, chevron_instances, portals) = if settings
             .show_3d_gates
@@ -3335,7 +3343,10 @@ mod tests {
             details: vec![("Ware".into(), "ice".into())],
         };
         let ice_col = classify_resource_halo_color(&german_ice, None);
-        assert!(ice_col[2] > 0.9 && ice_col[0] < 0.5, "expected glacial cyan for ice ware ID, got {ice_col:?}");
+        assert!(
+            ice_col[2] > 0.9 && ice_col[0] < 0.5,
+            "expected glacial cyan for ice ware ID, got {ice_col:?}"
+        );
 
         let localized_res = StaticObject {
             id: ObjectId(2),
@@ -3353,6 +3364,9 @@ mod tests {
             amount: 500_000,
         }];
         let gas_col = classify_resource_halo_color(&localized_res, Some(&sec_res));
-        assert!(gas_col[1] > gas_col[0], "expected emerald-teal for dominant helium ware ID, got {gas_col:?}");
+        assert!(
+            gas_col[1] > gas_col[0],
+            "expected emerald-teal for dominant helium ware ID, got {gas_col:?}"
+        );
     }
 }

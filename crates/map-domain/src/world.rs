@@ -148,6 +148,7 @@ impl World {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_entity(
         &mut self,
         id: EntityId,
@@ -230,10 +231,10 @@ impl World {
             let old_sector = self.sectors.get(&upd.entity).copied();
 
             // Remove from old sector index
-            if let Some(old) = old_sector {
-                if let Some(list) = self.sector_idx.get_mut(&old) {
-                    list.retain(|&e| e != upd.entity);
-                }
+            if let Some(old) = old_sector
+                && let Some(list) = self.sector_idx.get_mut(&old)
+            {
+                list.retain(|&e| e != upd.entity);
             }
 
             self.positions.insert(upd.entity, upd.position);
@@ -394,7 +395,7 @@ mod tests {
             w.display_name_refs.get(&0x11).map(String::as_str),
             Some("My Best Ship")
         );
-        assert!(w.display_name_refs.get(&0x99).is_none());
+        assert!(!w.display_name_refs.contains_key(&0x99));
     }
 
     #[test]

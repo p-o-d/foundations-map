@@ -10,7 +10,6 @@ use map_domain::view::ViewMode;
 use map_domain::world::{SnapshotMeta, World};
 use map_io::game_path::{self, ResolvedPath};
 
-use crate::{SnapshotMessage, WatcherParseState};
 use crate::folder_picker::{self, FolderTarget};
 use crate::renderer::camera::OrbitCamera;
 use crate::settings::AppSettings;
@@ -21,6 +20,7 @@ use crate::ui::{
     sector_view::{ClickedTarget, SectorView3D, sector_frame_positions},
     top_bar::{SearchTarget, TopBar},
 };
+use crate::{SnapshotMessage, WatcherParseState};
 
 pub struct App {
     pub universe: Universe,
@@ -909,7 +909,11 @@ impl eframe::App for App {
                     if factions_changed {
                         self.sync_watcher_state();
                     }
-                    self.universe.apply_gate_overrides(&world.gate_states);
+                    if world.live_gates.is_empty() {
+                        self.universe.apply_gate_overrides(&world.gate_states);
+                    } else {
+                        self.universe.apply_live_gates(&world.live_gates);
+                    }
                     // Auto-clear selected_entity if it no longer exists in the new snapshot.
                     if let Some(eid) = self.view_mode.selected_entity()
                         && !world.names.contains_key(&eid)
@@ -1618,9 +1622,7 @@ pub(crate) fn save_mod_profile_reload_key(
     let extensions_differ = !patch_set.is_empty() && active_set != patch_set;
 
     let loaded_galaxy = universe.galaxy_macro.trim().to_ascii_lowercase();
-    let galaxy_differs = save_galaxy
-        .as_deref()
-        .is_some_and(|sg| loaded_galaxy != sg);
+    let galaxy_differs = save_galaxy.as_deref().is_some_and(|sg| loaded_galaxy != sg);
 
     if extensions_differ || galaxy_differs {
         Some(key)

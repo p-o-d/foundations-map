@@ -403,10 +403,7 @@ fn parse_xml_bool(val: &str, default: bool) -> bool {
 }
 
 /// Parse an extension's `content.xml` into an [`ExtensionInfo`].
-fn parse_extension_content_xml(
-    ext_dir: &Path,
-    content_xml_path: &Path,
-) -> Option<ExtensionInfo> {
+fn parse_extension_content_xml(ext_dir: &Path, content_xml_path: &Path) -> Option<ExtensionInfo> {
     let raw = std::fs::read(content_xml_path).ok()?;
     let body = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
     let xml_str = String::from_utf8_lossy(body);
@@ -708,10 +705,7 @@ fn sort_extensions_topologically(mut exts: Vec<ExtensionInfo>) -> Vec<ExtensionI
 
     // Reorder `exts` according to `order`.
     let mut slots: Vec<Option<ExtensionInfo>> = exts.drain(..).map(Some).collect();
-    order
-        .into_iter()
-        .filter_map(|i| slots[i].take())
-        .collect()
+    order.into_iter().filter_map(|i| slots[i].take()).collect()
 }
 
 /// Recursively walk `root_dir`, yielding `(normalized_relative_vfs_path, absolute_path)`
@@ -742,7 +736,8 @@ fn walk_loose_files_rec(
     visited_dirs: &mut HashSet<PathBuf>,
     out: &mut Vec<(String, PathBuf)>,
 ) {
-    let canonical = std::fs::canonicalize(current_dir).unwrap_or_else(|_| current_dir.to_path_buf());
+    let canonical =
+        std::fs::canonicalize(current_dir).unwrap_or_else(|_| current_dir.to_path_buf());
     if !visited_dirs.insert(canonical) {
         return;
     }
@@ -1071,7 +1066,11 @@ impl VfsIndex {
 
     /// Parallel batch read of every path matching `prefix` and `suffix`, returning
     /// `(normalized_path, ordered_layers)` sorted ascending by path.
-    pub fn read_all_matching(&self, prefix: &str, suffix: &str) -> Vec<(String, Vec<VfsLayerFile>)> {
+    pub fn read_all_matching(
+        &self,
+        prefix: &str,
+        suffix: &str,
+    ) -> Vec<(String, Vec<VfsLayerFile>)> {
         let paths = self.list_paths_matching(prefix, suffix);
         if paths.is_empty() {
             return Vec::new();
@@ -1375,7 +1374,10 @@ mod tests {
         let mut cat = String::new();
         let mut dat = Vec::new();
         for (path, data) in files {
-            cat.push_str(&format!("{path} {} 1700000000 0123456789abcdef\n", data.len()));
+            cat.push_str(&format!(
+                "{path} {} 1700000000 0123456789abcdef\n",
+                data.len()
+            ));
             dat.extend_from_slice(data);
         }
         std::fs::write(dir.join(cat_name), cat.as_bytes()).unwrap();
@@ -1394,7 +1396,10 @@ mod tests {
             normalize_vfs_path(r".\Maps\\XU_EP2_Universe\Galaxy.XML"),
             "maps/xu_ep2_universe/galaxy.xml"
         );
-        assert_eq!(normalize_vfs_path("///./t/0001-L044.xml"), "t/0001-l044.xml");
+        assert_eq!(
+            normalize_vfs_path("///./t/0001-L044.xml"),
+            "t/0001-l044.xml"
+        );
         assert_eq!(
             normalize_vfs_path("maps/my folder/sector 1.xml"),
             "maps/my folder/sector 1.xml"
@@ -1458,8 +1463,14 @@ mod tests {
         std::fs::write(lib_dir.join("C.XML"), b"c-from-loose-base").unwrap();
 
         let vfs = VfsIndex::build(game, None, None);
-        assert_eq!(vfs.read_base_file("MAPS/A.XML").as_deref(), Some(b"a-from-100".as_slice()));
-        assert_eq!(vfs.read_base_file("maps/b.xml").as_deref(), Some(b"b-from-3".as_slice()));
+        assert_eq!(
+            vfs.read_base_file("MAPS/A.XML").as_deref(),
+            Some(b"a-from-100".as_slice())
+        );
+        assert_eq!(
+            vfs.read_base_file("maps/b.xml").as_deref(),
+            Some(b"b-from-3".as_slice())
+        );
         assert_eq!(
             vfs.read_base_file("libraries/c.xml").as_deref(),
             Some(b"c-from-loose-base".as_slice())
@@ -1566,7 +1577,10 @@ mod tests {
         // content.xml, .cat, .dat in extension dir must NOT leak into VFS paths.
         let all = vfs.list_paths_matching("", "");
         assert!(!all.contains(&"content.xml".to_string()));
-        assert!(!all.iter().any(|p| p.ends_with(".cat") || p.ends_with(".dat")));
+        assert!(
+            !all.iter()
+                .any(|p| p.ends_with(".cat") || p.ends_with(".dat"))
+        );
     }
 
     #[test]
@@ -1690,7 +1704,10 @@ mod tests {
         // zeta must load before alpha (despite "alpha" < "zeta" alphabetically).
         let pos_zeta = order.iter().position(|&id| id == "zeta").unwrap();
         let pos_alpha = order.iter().position(|&id| id == "alpha").unwrap();
-        assert!(pos_zeta < pos_alpha, "dependency zeta must precede alpha: {order:?}");
+        assert!(
+            pos_zeta < pos_alpha,
+            "dependency zeta must precede alpha: {order:?}"
+        );
         // Cycle nodes are both preserved deterministically.
         assert!(order.contains(&"cycle_a"));
         assert!(order.contains(&"cycle_b"));
@@ -1792,7 +1809,10 @@ mod tests {
             batch["extensions/other_ships/assets/units/custom_ship.xml"][0].data,
             b"ship-from-other-ships"
         );
-        assert_eq!(batch["assets/units/vanilla_ship.xml"][0].data, b"vanilla-ship");
+        assert_eq!(
+            batch["assets/units/vanilla_ship.xml"][0].data,
+            b"vanilla-ship"
+        );
     }
 
     #[test]

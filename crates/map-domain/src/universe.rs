@@ -646,7 +646,7 @@ mod tests {
             u.ware_names.get("energycells").map(String::as_str),
             Some("Energy Cells")
         );
-        assert!(u.ware_names.get("missing").is_none());
+        assert!(!u.ware_names.contains_key("missing"));
     }
 
     #[test]
@@ -677,7 +677,7 @@ mod tests {
                 .map(String::as_str),
             Some("{20101,30804}")
         );
-        assert!(u.macro_identifications.get("missing").is_none());
+        assert!(!u.macro_identifications.contains_key("missing"));
     }
 
     #[test]

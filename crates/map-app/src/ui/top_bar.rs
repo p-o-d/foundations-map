@@ -269,7 +269,8 @@ pub fn search_universe(
             });
 
             if entity_hits.len() >= prune_at {
-                entity_hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
+                entity_hits
+                    .sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
                 entity_hits.truncate(keep_k);
                 min_kept_score = entity_hits.last().map(|h| h.score).unwrap_or(0);
             }

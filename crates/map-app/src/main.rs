@@ -24,15 +24,22 @@ pub enum SnapshotMessage {
     /// Sent by `spawn_save_parse` as soon as the parse thread starts, so the UI
     /// can flip into a loading state even when the parse was triggered from a
     /// non-UI thread (file watcher).
-    Loading { generation: u64 },
+    Loading {
+        generation: u64,
+    },
     Loaded {
         generation: u64,
         meta: SnapshotMeta,
         world: World,
         faction_overrides: FactionOverrides,
     },
-    None { generation: u64 },
-    Error { generation: u64, message: String },
+    None {
+        generation: u64,
+    },
+    Error {
+        generation: u64,
+        message: String,
+    },
 }
 
 impl SnapshotMessage {
@@ -251,10 +258,7 @@ pub fn next_faction_id(universe: &Universe) -> u32 {
 /// for any faction absent from `universe.faction_table`.
 ///
 /// Returns `true` if `universe.faction_strings` or `universe.faction_table` was modified.
-pub fn sync_world_factions(
-    universe: &mut Universe,
-    new_factions: &[(FactionId, String)],
-) -> bool {
+pub fn sync_world_factions(universe: &mut Universe, new_factions: &[(FactionId, String)]) -> bool {
     let mut changed = false;
     for (fid, raw_name) in new_factions {
         let key = raw_name.trim().to_ascii_lowercase();
@@ -431,12 +435,15 @@ pub fn apply_faction_overrides(universe: &mut Universe, overrides: &FactionOverr
         if key.is_empty() {
             continue;
         }
-        let fid = *universe.faction_strings.entry(key.clone()).or_insert_with(|| {
-            factions_changed = true;
-            let id = FactionId(next_id);
-            next_id = next_id.saturating_add(1);
-            id
-        });
+        let fid = *universe
+            .faction_strings
+            .entry(key.clone())
+            .or_insert_with(|| {
+                factions_changed = true;
+                let id = FactionId(next_id);
+                next_id = next_id.saturating_add(1);
+                id
+            });
         if let std::collections::hash_map::Entry::Vacant(e) = universe.faction_table.entry(fid) {
             e.insert(crate::colors::synthesize_faction_meta(&key));
             factions_changed = true;

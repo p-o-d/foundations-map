@@ -519,8 +519,8 @@ impl SectorPanel {
                     .id_salt(format!("group-{title}"))
                     .default_open(default_open || !q.is_empty())
                     .show(ui, |ui| {
-                        let list_h = ((items.len() as f32) * (VIRTUAL_ROW_H + 3.0))
-                            .min(VIRTUAL_MAX_H);
+                        let list_h =
+                            ((items.len() as f32) * (VIRTUAL_ROW_H + 3.0)).min(VIRTUAL_MAX_H);
                         egui::ScrollArea::vertical()
                             .id_salt(("vlist", sector.id, title))
                             .max_height(list_h)
@@ -1315,9 +1315,8 @@ fn render_trade_section(ui: &mut egui::Ui, offers: &[TradeOffer], universe: &Uni
         .iter()
         .filter(|o| o.direction == TradeDirection::Sell)
         .collect();
-    let name_for = |o: &TradeOffer| -> String {
-        crate::colors::resolve_ware_name(universe, &o.ware_id)
-    };
+    let name_for =
+        |o: &TradeOffer| -> String { crate::colors::resolve_ware_name(universe, &o.ware_id) };
     buys.sort_by_cached_key(|o| name_for(o));
     sells.sort_by_cached_key(|o| name_for(o));
 
