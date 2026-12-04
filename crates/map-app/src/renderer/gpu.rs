@@ -27,12 +27,104 @@ use eframe::egui_wgpu;
 use eframe::egui_wgpu::wgpu;
 use glam::{Mat4, Vec3};
 
-const MSAA_SAMPLES: u32 = 4;
+const DEFAULT_MSAA_SAMPLES: u32 = 4;
+const MAX_OFFSCREEN_DIM: u32 = 8192;
+const OFFSCREEN_BUCKET_PX: u32 = 128;
+const SKYBOX_CUBE_SIZE: u32 = 256;
 const INITIAL_STEM_CAPACITY: usize = 2_048;
 const INITIAL_FOOT_CAPACITY: usize = 2_048;
 const INITIAL_HALO_CAPACITY: usize = 256;
 const INITIAL_GATE_MESH_CAPACITY: usize = 128;
 const INITIAL_PORTAL_CAPACITY: usize = 256;
+
+fn normalize_msaa_samples(sample_count: u32) -> u32 {
+    if sample_count >= 4 { 4 } else { 1 }
+}
+
+fn bucket_offscreen_dim(dim: u32, max_dim: u32) -> u32 {
+    let cap = max_dim.max(1);
+    let clamped = dim.clamp(1, cap);
+    (clamped.saturating_add(OFFSCREEN_BUCKET_PX - 1) & !(OFFSCREEN_BUCKET_PX - 1)).clamp(1, cap)
+}
+
+fn should_reallocate_targets(
+    current_tex: Option<(u32, u32)>,
+    req_w: u32,
+    req_h: u32,
+    max_dim: u32,
+) -> bool {
+    let Some((tex_w, tex_h)) = current_tex else {
+        return true;
+    };
+    if req_w > tex_w || req_h > tex_h {
+        return true;
+    }
+    let req_area = u64::from(req_w) * u64::from(req_h);
+    let tex_area = u64::from(tex_w) * u64::from(tex_h);
+    if req_area * 2 < tex_area {
+        let new_w = bucket_offscreen_dim(req_w, max_dim);
+        let new_h = bucket_offscreen_dim(req_h, max_dim);
+        return new_w != tex_w || new_h != tex_h;
+    }
+    false
+}
+
+#[inline]
+fn f32_key_bits(v: f32) -> u32 {
+    if v == 0.0 { 0 } else { v.to_bits() }
+}
+
+/// Orthonormal basis for one WebGPU/wgpu cubemap face (`+X, -X, +Y, -Y, +Z, -Z`).
+///
+/// For render-target UV `(u, v) in [0, 1]^2` (`v = 0` top, `v = 1` bottom),
+/// `s = 2u - 1` and `t = 2v - 1`, the baked ray direction is
+/// `normalize(forward + s * right + t * down)`, which inverts WebGPU's cubemap
+/// sampling equations `u = 0.5 * (sc / |ma| + 1)`, `v = 0.5 * (tc / |ma| + 1)`.
+#[derive(Clone, Copy, Debug)]
+struct CubemapFaceBasis {
+    forward: [f32; 3],
+    right: [f32; 3],
+    down: [f32; 3],
+}
+
+const CUBEMAP_FACE_BASES: [CubemapFaceBasis; 6] = [
+    // 0: +X (sc = -z, tc = -y)
+    CubemapFaceBasis {
+        forward: [1.0, 0.0, 0.0],
+        right: [0.0, 0.0, -1.0],
+        down: [0.0, -1.0, 0.0],
+    },
+    // 1: -X (sc = +z, tc = -y)
+    CubemapFaceBasis {
+        forward: [-1.0, 0.0, 0.0],
+        right: [0.0, 0.0, 1.0],
+        down: [0.0, -1.0, 0.0],
+    },
+    // 2: +Y (sc = +x, tc = +z)
+    CubemapFaceBasis {
+        forward: [0.0, 1.0, 0.0],
+        right: [1.0, 0.0, 0.0],
+        down: [0.0, 0.0, 1.0],
+    },
+    // 3: -Y (sc = +x, tc = -z)
+    CubemapFaceBasis {
+        forward: [0.0, -1.0, 0.0],
+        right: [1.0, 0.0, 0.0],
+        down: [0.0, 0.0, -1.0],
+    },
+    // 4: +Z (sc = +x, tc = -y)
+    CubemapFaceBasis {
+        forward: [0.0, 0.0, 1.0],
+        right: [1.0, 0.0, 0.0],
+        down: [0.0, -1.0, 0.0],
+    },
+    // 5: -Z (sc = -x, tc = -y)
+    CubemapFaceBasis {
+        forward: [0.0, 0.0, -1.0],
+        right: [-1.0, 0.0, 0.0],
+        down: [0.0, -1.0, 0.0],
+    },
+];
 
 /// Compute three clean, human-readable concentric radar ring radii (in world km)
 /// tailored to `sector_radius` so both the GPU range rings and projected 2D
@@ -75,6 +167,180 @@ struct FrameUniforms {
     flags: [f32; 4],         // x = show_starfield, y = show_grid, z = has_selection, w = unused
     selected_pos: [f32; 4],  // xyz = selected world pos, w = ring radius
     ring_radii: [f32; 4],    // xyz = 3 concentric radar ring radii (km), w = unused
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+struct BlitUniforms {
+    uv_scale: [f32; 2], // [active_w / tex_w, active_h / tex_h]
+    uv_max: [f32; 2],   // [(active_w - 0.5) / tex_w, (active_h - 0.5) / tex_h]
+}
+
+impl BlitUniforms {
+    fn from_dims(active_w: u32, active_h: u32, tex_w: u32, tex_h: u32) -> Self {
+        let aw = active_w.max(1) as f32;
+        let ah = active_h.max(1) as f32;
+        let tw = tex_w.max(1) as f32;
+        let th = tex_h.max(1) as f32;
+        Self {
+            uv_scale: [aw / tw, ah / th],
+            uv_max: [((aw - 0.5).max(0.5)) / tw, ((ah - 0.5).max(0.5)) / th],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SkyboxBakeUniforms {
+    faction_tint: [f32; 4], // rgb = faction_tint, w = show_starfield (0.0 or 1.0)
+    face_forward: [f32; 4], // xyz = face forward axis
+    face_right: [f32; 4],   // xyz = face +u right axis
+    face_down: [f32; 4],    // xyz = face +v down axis
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SkyboxBakeKey {
+    faction_tint_bits: [u32; 3],
+    show_starfield: bool,
+}
+
+impl SkyboxBakeKey {
+    fn new(faction_tint: [f32; 3], show_starfield: bool) -> Self {
+        Self {
+            faction_tint_bits: [
+                f32_key_bits(faction_tint[0]),
+                f32_key_bits(faction_tint[1]),
+                f32_key_bits(faction_tint[2]),
+            ],
+            show_starfield,
+        }
+    }
+}
+
+/// Returns `true` if any active GPU render pass reads `FrameUniforms::cam_forward.w` (`time`).
+///
+/// Shader audit:
+/// - `SKYBOX_SHADER`, `GRID_SHADER`, `STEM_SHADER`, `FOOT_SHADER`, `GATE_MESH_SHADER`: static (no `time`).
+/// - `HALO_SHADER`: reads `time` for both resource-field wisps and pulsing anomaly rings.
+/// - `PORTAL_VORTEX_SHADER`: reads `time` for portal discs (`kind < 1.5`) and animated
+///   superhighway approach-lane flow ticks (`kind >= 1.5 && phase.abs() > 0.5`).
+fn scene_uses_time(params: &SceneParams) -> bool {
+    !params.halos.is_empty()
+        || params
+            .portals
+            .iter()
+            .any(|p| p.kind < 1.5 || p.phase.abs() > 0.5)
+}
+
+struct SceneKeyHasher {
+    state: u64,
+}
+
+impl SceneKeyHasher {
+    const fn new() -> Self {
+        Self {
+            state: 0x9e37_79b9_7f4a_7c15,
+        }
+    }
+
+    #[inline]
+    fn mix_u64(&mut self, v: u64) {
+        let mut x = v.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 30;
+        self.state = self
+            .state
+            .rotate_left(27)
+            .wrapping_add(x)
+            .wrapping_mul(0x94d0_49bb_1331_11eb);
+    }
+
+    #[inline]
+    fn write_f32(&mut self, v: f32) {
+        self.mix_u64(u64::from(f32_key_bits(v)));
+    }
+
+    #[inline]
+    fn write_vec3(&mut self, v: Vec3) {
+        self.write_f32(v.x);
+        self.write_f32(v.y);
+        self.write_f32(v.z);
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        self.mix_u64(bytes.len() as u64);
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.mix_u64(u64::from_le_bytes(*chunk));
+        }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.mix_u64(u64::from_le_bytes(tail));
+        }
+    }
+
+    #[inline]
+    fn finish(mut self) -> u64 {
+        self.state ^= self.state >> 33;
+        self.state = self.state.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        self.state ^= self.state >> 33;
+        self.state = self.state.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        self.state ^= self.state >> 33;
+        self.state
+    }
+}
+
+fn compute_scene_render_key(
+    params: &SceneParams,
+    active_viewport: [u32; 2],
+    target_is_srgb: bool,
+) -> u64 {
+    let mut h = SceneKeyHasher::new();
+    h.mix_u64(u64::from(active_viewport[0]));
+    h.mix_u64(u64::from(active_viewport[1]));
+    h.mix_u64(u64::from(target_is_srgb));
+
+    for v in params.vp_rev_z.to_cols_array() {
+        h.write_f32(v);
+    }
+    h.write_vec3(params.eye);
+    h.write_f32(params.distance);
+    h.write_vec3(params.cam_right);
+    h.write_f32(params.aspect);
+    h.write_vec3(params.cam_up);
+    h.write_vec3(params.cam_forward);
+
+    let uses_time = scene_uses_time(params);
+    h.mix_u64(u64::from(uses_time));
+    if uses_time {
+        h.write_f32(params.time);
+    }
+
+    h.write_vec3(params.sector_center);
+    h.write_f32(params.sector_radius);
+    for c in params.faction_tint {
+        h.write_f32(c);
+    }
+    h.mix_u64(u64::from(params.show_starfield));
+    h.mix_u64(u64::from(params.show_grid));
+    match params.selected_pos {
+        Some(p) => {
+            h.mix_u64(1);
+            h.write_vec3(p);
+        }
+        None => h.mix_u64(0),
+    }
+    h.write_f32(params.view_height_px);
+
+    h.write_bytes(bytemuck::cast_slice(&params.stems));
+    h.write_bytes(bytemuck::cast_slice(&params.feet));
+    h.write_bytes(bytemuck::cast_slice(&params.halos));
+    h.write_bytes(bytemuck::cast_slice(&params.jumpgate_instances));
+    h.write_bytes(bytemuck::cast_slice(&params.superhighway_instances));
+    h.write_bytes(bytemuck::cast_slice(&params.chevron_instances));
+    h.write_bytes(bytemuck::cast_slice(&params.portals));
+    h.finish()
 }
 
 /// One instanced camera-facing volumetric elevation ribbon beam connecting an
@@ -205,24 +471,18 @@ pub struct SceneCallback {
 
 // ── WGSL Shaders ───────────────────────────────────────────────────────────
 
-const SKYBOX_SHADER: &str = r#"
-struct FrameUniforms {
-    vp: mat4x4<f32>,
-    eye: vec4<f32>,
-    cam_right: vec4<f32>,
-    cam_up: vec4<f32>,
-    cam_forward: vec4<f32>,
-    sector_center: vec4<f32>,
+const SKYBOX_BAKE_SHADER: &str = r#"
+struct SkyboxBakeUniforms {
     faction_tint: vec4<f32>,
-    flags: vec4<f32>,
-    selected_pos: vec4<f32>,
-    ring_radii: vec4<f32>,
+    face_forward: vec4<f32>,
+    face_right: vec4<f32>,
+    face_down: vec4<f32>,
 }
-@group(0) @binding(0) var<uniform> u: FrameUniforms;
+@group(0) @binding(0) var<uniform> u: SkyboxBakeUniforms;
 
 struct VOut {
     @builtin(position) clip: vec4<f32>,
-    @location(0) uv: vec2<f32>,
+    @location(0) st: vec2<f32>,
 }
 
 @vertex
@@ -233,19 +493,15 @@ fn vs(@builtin(vertex_index) idx: u32) -> VOut {
         vec2<f32>(-1.0,  3.0),
     );
     let p = pos[idx];
-    return VOut(vec4<f32>(p, 0.0, 1.0), p * 0.5 + vec2<f32>(0.5, 0.5));
+    // Clip space: p.x in [-1, 1] -> u in [0, 1] -> s = p.x
+    // Clip space: p.y in [1, -1] (top to bottom) -> v in [0, 1] -> t = -p.y
+    return VOut(vec4<f32>(p, 0.0, 1.0), vec2<f32>(p.x, -p.y));
 }
 
 fn hash31(p3: vec3<f32>) -> f32 {
     var p = fract(p3 * 0.1031);
     p += dot(p, p.yzx + 33.33);
     return fract((p.x + p.y) * p.z);
-}
-
-fn hash33(p3: vec3<f32>) -> vec3<f32> {
-    var p = fract(p3 * vec3<f32>(0.1031, 0.1030, 0.0973));
-    p += dot(p, p.yxz + 33.33);
-    return fract((p.xxy + p.yxx) * p.zyx);
 }
 
 fn value_noise(p: vec3<f32>) -> f32 {
@@ -279,6 +535,72 @@ fn fbm(p: vec3<f32>) -> f32 {
         amp *= 0.48;
     }
     return acc;
+}
+
+@fragment
+fn fs(v: VOut) -> @location(0) vec4<f32> {
+    let ray = normalize(
+        u.face_forward.xyz
+        + u.face_right.xyz * v.st.x
+        + u.face_down.xyz * v.st.y
+    );
+
+    // Base deep obsidian-space gradient
+    let elev = abs(ray.y);
+    var col = mix(vec3<f32>(0.036, 0.052, 0.095), vec3<f32>(0.018, 0.026, 0.048), smoothstep(0.0, 0.85, elev));
+
+    if (u.faction_tint.w > 0.5) {
+        // Atmospheric galactic band + faction-tinted nebula clouds
+        let band = exp(-abs(ray.y + 0.14 * sin(ray.x * 2.2)) * 3.1);
+        let n1 = fbm(ray * 3.0 + vec3<f32>(1.7, 0.3, -2.1));
+        let n2 = fbm(ray * 6.2 - vec3<f32>(0.9, 2.4, 1.1));
+        let nebula = smoothstep(0.36, 0.84, n1 * 0.70 + n2 * 0.30);
+        let faction_col = mix(vec3<f32>(0.20, 0.52, 0.84), u.faction_tint.rgb, 0.58);
+        col += faction_col * nebula * (0.095 + 0.115 * band);
+        col += vec3<f32>(0.11, 0.19, 0.34) * band * n2 * 0.11;
+    }
+
+    return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+"#;
+
+const SKYBOX_SHADER: &str = r#"
+struct FrameUniforms {
+    vp: mat4x4<f32>,
+    eye: vec4<f32>,
+    cam_right: vec4<f32>,
+    cam_up: vec4<f32>,
+    cam_forward: vec4<f32>,
+    sector_center: vec4<f32>,
+    faction_tint: vec4<f32>,
+    flags: vec4<f32>,
+    selected_pos: vec4<f32>,
+    ring_radii: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> u: FrameUniforms;
+@group(1) @binding(0) var skybox_cube: texture_cube<f32>;
+@group(1) @binding(1) var skybox_samp: sampler;
+
+struct VOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs(@builtin(vertex_index) idx: u32) -> VOut {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 3.0, -1.0),
+        vec2<f32>(-1.0,  3.0),
+    );
+    let p = pos[idx];
+    return VOut(vec4<f32>(p, 0.0, 1.0), p * 0.5 + vec2<f32>(0.5, 0.5));
+}
+
+fn hash33(p3: vec3<f32>) -> vec3<f32> {
+    var p = fract(p3 * vec3<f32>(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yxz + 33.33);
+    return fract((p.xxy + p.yxx) * p.zyx);
 }
 
 fn star_layer(dir: vec3<f32>, scale: f32, threshold: f32) -> vec3<f32> {
@@ -317,21 +639,11 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
         + u.cam_up.xyz * (ndc.y * tan_half)
     );
 
-    // Base deep obsidian-space gradient
-    let elev = abs(ray.y);
-    var col = mix(vec3<f32>(0.036, 0.052, 0.095), vec3<f32>(0.018, 0.026, 0.048), smoothstep(0.0, 0.85, elev));
+    // Sample pre-baked static obsidian gradient + galactic band + FBM nebula cubemap
+    var col = textureSample(skybox_cube, skybox_samp, ray).rgb;
 
     if (u.flags.x > 0.5) {
-        // Atmospheric galactic band + faction-tinted nebula clouds
-        let band = exp(-abs(ray.y + 0.14 * sin(ray.x * 2.2)) * 3.1);
-        let n1 = fbm(ray * 3.0 + vec3<f32>(1.7, 0.3, -2.1));
-        let n2 = fbm(ray * 6.2 - vec3<f32>(0.9, 2.4, 1.1));
-        let nebula = smoothstep(0.36, 0.84, n1 * 0.70 + n2 * 0.30);
-        let faction_col = mix(vec3<f32>(0.20, 0.52, 0.84), u.faction_tint.rgb, 0.58);
-        col += faction_col * nebula * (0.095 + 0.115 * band);
-        col += vec3<f32>(0.11, 0.19, 0.34) * band * n2 * 0.11;
-
-        // Multi-layer procedural starfield
+        // Multi-layer procedural starfield evaluated at native HiDPI resolution
         col += star_layer(ray, 92.0, 0.952) * 0.88;
         col += star_layer(ray, 185.0, 0.968) * 0.58;
     }
@@ -1297,8 +1609,13 @@ fn fs(v: VOut) -> @location(0) vec4<f32> {
 "#;
 
 const BLIT_SHADER: &str = r#"
+struct BlitUniforms {
+    uv_scale: vec2<f32>,
+    uv_max: vec2<f32>,
+}
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
 @group(0) @binding(1) var src_samp: sampler;
+@group(0) @binding(2) var<uniform> blit: BlitUniforms;
 
 struct VOut {
     @builtin(position) clip: vec4<f32>,
@@ -1319,46 +1636,59 @@ fn vs(@builtin(vertex_index) idx: u32) -> VOut {
 
 @fragment
 fn fs(v: VOut) -> @location(0) vec4<f32> {
-    return textureSample(src_tex, src_samp, v.uv);
+    let scaled_uv = clamp(v.uv * blit.uv_scale, vec2<f32>(0.0), blit.uv_max);
+    return textureSample(src_tex, src_samp, scaled_uv);
 }
 "#;
 
-// ── Offscreen MSAA + Reversed-Z Render Target ──────────────────────────────
+// ── Offscreen MSAA/1× + Reversed-Z Render Target ───────────────────────────
 
 struct OffscreenTargets {
-    width: u32,
-    height: u32,
-    msaa_color_view: wgpu::TextureView,
+    tex_width: u32,
+    tex_height: u32,
+    active_width: u32,
+    active_height: u32,
+    msaa_color_view: Option<wgpu::TextureView>,
     resolve_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
     blit_bind_group: wgpu::BindGroup,
 }
 
 impl OffscreenTargets {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
+        sample_count: u32,
         blit_bgl: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
-        width: u32,
-        height: u32,
+        blit_buf: &wgpu::Buffer,
+        tex_width: u32,
+        tex_height: u32,
+        active_width: u32,
+        active_height: u32,
     ) -> Self {
         let size = wgpu::Extent3d {
-            width: width.max(1),
-            height: height.max(1),
+            width: tex_width.max(1),
+            height: tex_height.max(1),
             depth_or_array_layers: 1,
         };
 
-        let msaa_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("3d_msaa_color"),
-            size,
-            mip_level_count: 1,
-            sample_count: MSAA_SAMPLES,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
+        let msaa_color_view = if sample_count > 1 {
+            let msaa_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("3d_msaa_color"),
+                size,
+                mip_level_count: 1,
+                sample_count,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            Some(msaa_tex.create_view(&Default::default()))
+        } else {
+            None
+        };
 
         let resolve_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("3d_resolve_color"),
@@ -1372,17 +1702,16 @@ impl OffscreenTargets {
         });
 
         let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("3d_msaa_depth"),
+            label: Some("3d_depth"),
             size,
             mip_level_count: 1,
-            sample_count: MSAA_SAMPLES,
+            sample_count,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
 
-        let msaa_color_view = msaa_tex.create_view(&Default::default());
         let resolve_view = resolve_tex.create_view(&Default::default());
         let depth_view = depth_tex.create_view(&Default::default());
 
@@ -1398,12 +1727,18 @@ impl OffscreenTargets {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: blit_buf.as_entire_binding(),
+                },
             ],
         });
 
         Self {
-            width: size.width,
-            height: size.height,
+            tex_width: size.width,
+            tex_height: size.height,
+            active_width: active_width.clamp(1, size.width),
+            active_height: active_height.clamp(1, size.height),
             msaa_color_view,
             resolve_view,
             depth_view,
@@ -1470,8 +1805,14 @@ struct DynamicInstanceBuffer {
 
 impl DynamicInstanceBuffer {
     fn new<T: Pod>(device: &wgpu::Device, label: &'static str, initial_capacity: usize) -> Self {
-        let cap = initial_capacity.max(16).next_power_of_two();
-        let stride = std::mem::size_of::<T>();
+        let stride = std::mem::size_of::<T>().max(1);
+        let max_instances = ((device.limits().max_buffer_size / stride as u64)
+            .min(usize::MAX as u64) as usize)
+            .max(1);
+        let cap = initial_capacity
+            .max(16)
+            .next_power_of_two()
+            .min(max_instances);
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size: (cap * stride) as u64,
@@ -1490,8 +1831,24 @@ impl DynamicInstanceBuffer {
         if data.is_empty() {
             return 0;
         }
-        if data.len() > self.capacity {
-            let new_cap = data.len().next_power_of_two().max(64);
+        let max_buf = device.limits().max_buffer_size;
+        let max_instances = (max_buf / self.stride as u64).min(usize::MAX as u64) as usize;
+        if max_instances == 0 {
+            return 0;
+        }
+        let slice = if data.len() > max_instances {
+            eprintln!(
+                "[gpu] clamping instance buffer '{}' from {} to {} (max_buffer_size={max_buf})",
+                self.label,
+                data.len(),
+                max_instances,
+            );
+            &data[..max_instances]
+        } else {
+            data
+        };
+        if slice.len() > self.capacity {
+            let new_cap = slice.len().next_power_of_two().max(64).min(max_instances);
             self.buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(self.label),
                 size: (new_cap * self.stride) as u64,
@@ -1500,8 +1857,8 @@ impl DynamicInstanceBuffer {
             });
             self.capacity = new_cap;
         }
-        queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(data));
-        data.len()
+        queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(slice));
+        slice.len()
     }
 
     fn slice(&self) -> wgpu::BufferSlice<'_> {
@@ -1513,8 +1870,17 @@ impl DynamicInstanceBuffer {
 
 pub struct GpuScene {
     target_format: wgpu::TextureFormat,
+    sample_count: u32,
     frame_buf: wgpu::Buffer,
     frame_bg: wgpu::BindGroup,
+
+    skybox_bake_pipeline: wgpu::RenderPipeline,
+    skybox_bake_buf: wgpu::Buffer,
+    skybox_bake_stride: u64,
+    skybox_bake_bgs: [wgpu::BindGroup; 6],
+    skybox_face_views: [wgpu::TextureView; 6],
+    skybox_cube_bg: wgpu::BindGroup,
+    skybox_bake_key: Option<SkyboxBakeKey>,
 
     skybox_pipeline: wgpu::RenderPipeline,
     grid_pipeline: wgpu::RenderPipeline,
@@ -1538,13 +1904,42 @@ pub struct GpuScene {
 
     blit_bgl: wgpu::BindGroupLayout,
     blit_sampler: wgpu::Sampler,
+    blit_buf: wgpu::Buffer,
     blit_pipeline: wgpu::RenderPipeline,
 
     targets: Option<OffscreenTargets>,
+    last_render_key: Option<u64>,
+    last_blit_dims: Option<(u32, u32, u32, u32)>,
 }
 
 impl GpuScene {
+    /// Query the adapter for 4× MSAA support on `target_format`, falling back
+    /// to 1× single-sample rendering on hardware/drivers without 4× MSAA.
+    #[allow(dead_code)]
+    pub fn choose_msaa_samples(adapter: &wgpu::Adapter, target_format: wgpu::TextureFormat) -> u32 {
+        let flags = adapter.get_texture_format_features(target_format).flags;
+        if flags.contains(
+            wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4
+                | wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE,
+        ) {
+            4
+        } else {
+            1
+        }
+    }
+
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        Self::new_with_samples(device, target_format, DEFAULT_MSAA_SAMPLES)
+    }
+
+    #[allow(dead_code)]
+    pub fn new_with_samples(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        sample_count: u32,
+    ) -> Self {
+        let sample_count = normalize_msaa_samples(sample_count);
+
         let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("3d_frame_bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -1584,7 +1979,7 @@ impl GpuScene {
         });
 
         let msaa_state = wgpu::MultisampleState {
-            count: MSAA_SAMPLES,
+            count: sample_count,
             mask: !0,
             alpha_to_coverage_enabled: false,
         };
@@ -1605,14 +2000,165 @@ impl GpuScene {
             bias: Default::default(),
         };
 
-        // 1. Skybox pipeline
+        // 0. Static Skybox Cubemap (256x256x6 Rgba8Unorm) + Bake Pipeline
+        let skybox_cube_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("3d_skybox_cubemap"),
+            size: wgpu::Extent3d {
+                width: SKYBOX_CUBE_SIZE,
+                height: SKYBOX_CUBE_SIZE,
+                depth_or_array_layers: 6,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let skybox_cube_view = skybox_cube_tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("3d_skybox_cube_view"),
+            dimension: Some(wgpu::TextureViewDimension::Cube),
+            base_array_layer: 0,
+            array_layer_count: Some(6),
+            ..Default::default()
+        });
+        let skybox_face_views: [wgpu::TextureView; 6] = std::array::from_fn(|face| {
+            skybox_cube_tex.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("3d_skybox_face_view"),
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_array_layer: face as u32,
+                array_layer_count: Some(1),
+                ..Default::default()
+            })
+        });
+        let skybox_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("3d_skybox_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let skybox_cube_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("3d_skybox_cube_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let skybox_cube_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("3d_skybox_cube_bg"),
+            layout: &skybox_cube_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&skybox_cube_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&skybox_sampler),
+                },
+            ],
+        });
+        let bake_uniform_size = std::mem::size_of::<SkyboxBakeUniforms>() as u64;
+        let uniform_align = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(1);
+        let skybox_bake_stride = bake_uniform_size.div_ceil(uniform_align) * uniform_align;
+        let skybox_bake_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("3d_skybox_bake_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: std::num::NonZeroU64::new(bake_uniform_size),
+                },
+                count: None,
+            }],
+        });
+        let skybox_bake_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("3d_skybox_bake_uniforms"),
+            size: skybox_bake_stride * 6,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let skybox_bake_bgs: [wgpu::BindGroup; 6] = std::array::from_fn(|face| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("3d_skybox_bake_bg"),
+                layout: &skybox_bake_bgl,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &skybox_bake_buf,
+                        offset: (face as u64) * skybox_bake_stride,
+                        size: std::num::NonZeroU64::new(bake_uniform_size),
+                    }),
+                }],
+            })
+        });
+        let skybox_bake_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("3d_skybox_bake_layout"),
+            bind_group_layouts: &[Some(&skybox_bake_bgl)],
+            immediate_size: 0,
+        });
+        let skybox_bake_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("3d_skybox_bake_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(SKYBOX_BAKE_SHADER.into()),
+        });
+        let skybox_bake_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("3d_skybox_bake_pipeline"),
+            layout: Some(&skybox_bake_layout),
+            vertex: wgpu::VertexState {
+                module: &skybox_bake_mod,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &skybox_bake_mod,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // 1. Skybox pipeline (samples baked cubemap + native-res procedural starfield)
+        let skybox_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("3d_skybox_layout"),
+            bind_group_layouts: &[Some(&frame_bgl), Some(&skybox_cube_bgl)],
+            immediate_size: 0,
+        });
         let skybox_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("3d_skybox_wgsl"),
             source: wgpu::ShaderSource::Wgsl(SKYBOX_SHADER.into()),
         });
         let skybox_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("3d_skybox_pipeline"),
-            layout: Some(&scene_layout),
+            layout: Some(&skybox_layout),
             vertex: wgpu::VertexState {
                 module: &skybox_mod,
                 entry_point: Some("vs"),
@@ -1979,6 +2525,18 @@ impl GpuScene {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(
+                            std::mem::size_of::<BlitUniforms>() as u64,
+                        ),
+                    },
+                    count: None,
+                },
             ],
         });
         let blit_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2017,15 +2575,32 @@ impl GpuScene {
         });
         let blit_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("3d_blit_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let blit_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("3d_blit_uniforms"),
+            size: std::mem::size_of::<BlitUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         Self {
             target_format,
+            sample_count,
             frame_buf,
             frame_bg,
+            skybox_bake_pipeline,
+            skybox_bake_buf,
+            skybox_bake_stride,
+            skybox_bake_bgs,
+            skybox_face_views,
+            skybox_cube_bg,
+            skybox_bake_key: None,
             skybox_pipeline,
             grid_pipeline,
             halo_pipeline,
@@ -2045,28 +2620,357 @@ impl GpuScene {
             portal_ib,
             blit_bgl,
             blit_sampler,
+            blit_buf,
             blit_pipeline,
             targets: None,
+            last_render_key: None,
+            last_blit_dims: None,
         }
     }
 
-    fn ensure_targets(&mut self, device: &wgpu::Device, width: u32, height: u32) {
-        let w = width.clamp(1, 8192);
-        let h = height.clamp(1, 8192);
-        let needs_recreate = match &self.targets {
-            Some(t) => t.width != w || t.height != h,
-            None => true,
-        };
-        if needs_recreate {
+    /// Drop offscreen render target textures and clear cached render state to
+    /// free VRAM when the 3D tactical sector view is inactive.
+    #[allow(dead_code)]
+    pub fn release_targets(&mut self) {
+        self.targets = None;
+        self.last_render_key = None;
+        self.last_blit_dims = None;
+    }
+
+    /// Bake the 6 faces of the static `256×256×6` `Rgba8Unorm` skybox cubemap
+    /// only when `(faction_tint, show_starfield)` changes.
+    fn ensure_skybox_baked(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        faction_tint: [f32; 3],
+        show_starfield: bool,
+    ) -> bool {
+        let key = SkyboxBakeKey::new(faction_tint, show_starfield);
+        if self.skybox_bake_key == Some(key) {
+            return false;
+        }
+
+        let stride = self.skybox_bake_stride as usize;
+        let mut staging = vec![0u8; stride * 6];
+        let show_flag = if show_starfield { 1.0 } else { 0.0 };
+        for (face, basis) in CUBEMAP_FACE_BASES.iter().enumerate() {
+            let uniform = SkyboxBakeUniforms {
+                faction_tint: [faction_tint[0], faction_tint[1], faction_tint[2], show_flag],
+                face_forward: [basis.forward[0], basis.forward[1], basis.forward[2], 0.0],
+                face_right: [basis.right[0], basis.right[1], basis.right[2], 0.0],
+                face_down: [basis.down[0], basis.down[1], basis.down[2], 0.0],
+            };
+            let bytes = bytemuck::bytes_of(&uniform);
+            let offset = face * stride;
+            staging[offset..offset + bytes.len()].copy_from_slice(bytes);
+        }
+        queue.write_buffer(&self.skybox_bake_buf, 0, &staging);
+
+        for face in 0..6 {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("3d_skybox_bake_face"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.skybox_face_views[face],
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.skybox_bake_pipeline);
+            pass.set_bind_group(0, Some(&self.skybox_bake_bgs[face]), &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        self.skybox_bake_key = Some(key);
+        true
+    }
+
+    fn ensure_targets(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+    ) -> (u32, u32) {
+        let max_dim = MAX_OFFSCREEN_DIM
+            .min(device.limits().max_texture_dimension_2d)
+            .max(1);
+        let active_w = width.clamp(1, max_dim);
+        let active_h = height.clamp(1, max_dim);
+        let current_tex = self.targets.as_ref().map(|t| (t.tex_width, t.tex_height));
+
+        if should_reallocate_targets(current_tex, active_w, active_h, max_dim) {
+            let tex_w = bucket_offscreen_dim(active_w, max_dim);
+            let tex_h = bucket_offscreen_dim(active_h, max_dim);
             self.targets = Some(OffscreenTargets::new(
                 device,
                 self.target_format,
+                self.sample_count,
                 &self.blit_bgl,
                 &self.blit_sampler,
-                w,
-                h,
+                &self.blit_buf,
+                tex_w,
+                tex_h,
+                active_w,
+                active_h,
             ));
+            self.last_render_key = None;
+        } else if let Some(targets) = self.targets.as_mut() {
+            targets.active_width = active_w;
+            targets.active_height = active_h;
         }
+
+        if let Some(targets) = self.targets.as_ref() {
+            let blit_dims = (active_w, active_h, targets.tex_width, targets.tex_height);
+            if self.last_blit_dims != Some(blit_dims) {
+                let blit_uniforms = BlitUniforms::from_dims(
+                    active_w,
+                    active_h,
+                    targets.tex_width,
+                    targets.tex_height,
+                );
+                queue.write_buffer(&self.blit_buf, 0, bytemuck::bytes_of(&blit_uniforms));
+                self.last_blit_dims = Some(blit_dims);
+            }
+        }
+        (active_w, active_h)
+    }
+
+    /// Execute the offscreen 3D holotable pass if any scene input changed since
+    /// the last render. Returns `true` when rendered, or `false` if skipped.
+    fn prepare_scene(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        params: &SceneParams,
+    ) -> bool {
+        let [raw_w, raw_h] = params.viewport_px;
+        if raw_w == 0 || raw_h == 0 {
+            return false;
+        }
+        let max_dim = MAX_OFFSCREEN_DIM
+            .min(device.limits().max_texture_dimension_2d)
+            .max(1);
+        let active_w = raw_w.clamp(1, max_dim);
+        let active_h = raw_h.clamp(1, max_dim);
+
+        let target_is_srgb = self.target_format.is_srgb();
+        let render_key = compute_scene_render_key(params, [active_w, active_h], target_is_srgb);
+        if self.targets.is_some() && self.last_render_key == Some(render_key) {
+            return false;
+        }
+
+        let (w, h) = self.ensure_targets(device, queue, active_w, active_h);
+        self.ensure_skybox_baked(queue, encoder, params.faction_tint, params.show_starfield);
+
+        let is_srgb = if target_is_srgb { 1.0 } else { 0.0 };
+        let (has_sel, sel_pos) = match params.selected_pos {
+            Some(p) => (1.0, p),
+            None => (0.0, Vec3::ZERO),
+        };
+        // Scale-adaptive selection ecliptic ring derived from world-per-pixel
+        // so it remains crisp and visible at 2,000+ km overview distances.
+        let fov_factor = 2.0 * 30.0_f32.to_radians().tan();
+        let safe_vh = params.view_height_px.max(300.0);
+        let world_per_px = params.distance * fov_factor / safe_vh;
+        let sel_ring_r = (20.0 * world_per_px).max(2.2);
+        let [rr1, rr2, rr3] = radar_ring_radii(params.sector_radius);
+
+        let uniforms = FrameUniforms {
+            vp: params.vp_rev_z.to_cols_array_2d(),
+            eye: [params.eye.x, params.eye.y, params.eye.z, params.distance],
+            cam_right: [
+                params.cam_right.x,
+                params.cam_right.y,
+                params.cam_right.z,
+                params.aspect,
+            ],
+            cam_up: [
+                params.cam_up.x,
+                params.cam_up.y,
+                params.cam_up.z,
+                30f32.to_radians().tan(),
+            ],
+            cam_forward: [
+                params.cam_forward.x,
+                params.cam_forward.y,
+                params.cam_forward.z,
+                params.time,
+            ],
+            sector_center: [
+                params.sector_center.x,
+                params.sector_center.y,
+                params.sector_center.z,
+                params.sector_radius,
+            ],
+            faction_tint: [
+                params.faction_tint[0],
+                params.faction_tint[1],
+                params.faction_tint[2],
+                is_srgb,
+            ],
+            flags: [
+                if params.show_starfield { 1.0 } else { 0.0 },
+                if params.show_grid { 1.0 } else { 0.0 },
+                has_sel,
+                0.0,
+            ],
+            selected_pos: [sel_pos.x, sel_pos.y, sel_pos.z, sel_ring_r],
+            ring_radii: [rr1, rr2, rr3, 0.0],
+        };
+        queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        let halo_count = self.halo_ib.write(device, queue, &params.halos);
+        let stem_count = self.stem_ib.write(device, queue, &params.stems);
+        let foot_count = self.foot_ib.write(device, queue, &params.feet);
+        let jumpgate_count = self
+            .jumpgate_ib
+            .write(device, queue, &params.jumpgate_instances);
+        let superhighway_count =
+            self.superhighway_ib
+                .write(device, queue, &params.superhighway_instances);
+        let chevron_count = self
+            .chevron_ib
+            .write(device, queue, &params.chevron_instances);
+        let portal_count = self.portal_ib.write(device, queue, &params.portals);
+
+        let Some(targets) = self.targets.as_ref() else {
+            return false;
+        };
+
+        let (color_view, resolve_target, color_store) = match targets.msaa_color_view.as_ref() {
+            Some(msaa_view) => (
+                msaa_view,
+                Some(&targets.resolve_view),
+                wgpu::StoreOp::Discard,
+            ),
+            None => (&targets.resolve_view, None, wgpu::StoreOp::Store),
+        };
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("3d_offscreen_holotable"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color_view,
+                depth_slice: None,
+                resolve_target,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.01,
+                        g: 0.015,
+                        b: 0.03,
+                        a: 1.0,
+                    }),
+                    store: color_store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &targets.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.0), // Reversed-Z far = 0.0
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_viewport(0.0, 0.0, w as f32, h as f32, 0.0, 1.0);
+        pass.set_scissor_rect(0, 0, w, h);
+
+        // 1. Baked cubemap skybox + native-resolution procedural starfield
+        pass.set_pipeline(&self.skybox_pipeline);
+        pass.set_bind_group(0, Some(&self.frame_bg), &[]);
+        pass.set_bind_group(1, Some(&self.skybox_cube_bg), &[]);
+        pass.draw(0..3, 0..1);
+
+        // 2. Analytic ecliptic grid, range rings, sector boundary hex, & selection holo-ring
+        if params.show_grid || params.selected_pos.is_some() {
+            pass.set_pipeline(&self.grid_pipeline);
+            pass.set_bind_group(0, Some(&self.frame_bg), &[]);
+            pass.draw(0..6, 0..1);
+        }
+
+        // 3. Instanced volumetric resource field halos & pulsing anomaly rings
+        if halo_count > 0 {
+            pass.set_pipeline(&self.halo_pipeline);
+            pass.set_bind_group(0, Some(&self.frame_bg), &[]);
+            pass.set_vertex_buffer(0, self.halo_ib.slice());
+            pass.draw(0..6, 0..halo_count as u32);
+        }
+
+        // 4. Instanced ecliptic foot markers
+        if foot_count > 0 {
+            pass.set_pipeline(&self.foot_pipeline);
+            pass.set_bind_group(0, Some(&self.frame_bg), &[]);
+            pass.set_vertex_buffer(0, self.foot_ib.slice());
+            pass.draw(0..6, 0..foot_count as u32);
+        }
+
+        // 5. Instanced volumetric elevation beams (stems)
+        if stem_count > 0 {
+            pass.set_pipeline(&self.stem_pipeline);
+            pass.set_bind_group(0, Some(&self.frame_bg), &[]);
+            pass.set_vertex_buffer(0, self.stem_ib.slice());
+            pass.draw(0..6, 0..stem_count as u32);
+        }
+
+        // 6. Sculpted lit 3D Jumpgate, Superhighway & Transit Chevron meshes (Reversed-Z depth write)
+        if jumpgate_count > 0 || superhighway_count > 0 || chevron_count > 0 {
+            pass.set_pipeline(&self.gate_mesh_pipeline);
+            pass.set_bind_group(0, Some(&self.frame_bg), &[]);
+
+            if jumpgate_count > 0 {
+                pass.set_vertex_buffer(0, self.jumpgate_mesh.vb.slice(..));
+                pass.set_vertex_buffer(1, self.jumpgate_ib.slice());
+                pass.set_index_buffer(self.jumpgate_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                pass.draw_indexed(
+                    0..self.jumpgate_mesh.index_count,
+                    0,
+                    0..jumpgate_count as u32,
+                );
+            }
+            if superhighway_count > 0 {
+                pass.set_vertex_buffer(0, self.superhighway_mesh.vb.slice(..));
+                pass.set_vertex_buffer(1, self.superhighway_ib.slice());
+                pass.set_index_buffer(
+                    self.superhighway_mesh.ib.slice(..),
+                    wgpu::IndexFormat::Uint16,
+                );
+                pass.draw_indexed(
+                    0..self.superhighway_mesh.index_count,
+                    0,
+                    0..superhighway_count as u32,
+                );
+            }
+            if chevron_count > 0 {
+                pass.set_vertex_buffer(0, self.chevron_mesh.vb.slice(..));
+                pass.set_vertex_buffer(1, self.chevron_ib.slice());
+                pass.set_index_buffer(self.chevron_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                pass.draw_indexed(0..self.chevron_mesh.index_count, 0, 0..chevron_count as u32);
+            }
+        }
+
+        // 7. 3D Event-Horizon Portal Vortex discs & Approach-Lane ribbons (depth-tested against 3D rings)
+        if portal_count > 0 {
+            pass.set_pipeline(&self.portal_vortex_pipeline);
+            pass.set_bind_group(0, Some(&self.frame_bg), &[]);
+            pass.set_vertex_buffer(0, self.portal_ib.slice());
+            pass.draw(0..6, 0..portal_count as u32);
+        }
+
+        drop(pass);
+        self.last_render_key = Some(render_key);
+        true
     }
 }
 
@@ -2082,212 +2986,7 @@ impl egui_wgpu::CallbackTrait for SceneCallback {
         let Some(scene) = callback_resources.get_mut::<GpuScene>() else {
             return vec![];
         };
-
-        let [w, h] = self.params.viewport_px;
-        if w == 0 || h == 0 {
-            return vec![];
-        }
-        scene.ensure_targets(device, w, h);
-
-        let is_srgb = if scene.target_format.is_srgb() {
-            1.0
-        } else {
-            0.0
-        };
-        let (has_sel, sel_pos) = match self.params.selected_pos {
-            Some(p) => (1.0, p),
-            None => (0.0, Vec3::ZERO),
-        };
-        // Scale-adaptive selection ecliptic ring derived from world-per-pixel
-        // so it remains crisp and visible at 2,000+ km overview distances.
-        let fov_factor = 2.0 * 30.0_f32.to_radians().tan();
-        let safe_vh = self.params.view_height_px.max(300.0);
-        let world_per_px = self.params.distance * fov_factor / safe_vh;
-        let sel_ring_r = (20.0 * world_per_px).max(2.2);
-        let [rr1, rr2, rr3] = radar_ring_radii(self.params.sector_radius);
-
-        let uniforms = FrameUniforms {
-            vp: self.params.vp_rev_z.to_cols_array_2d(),
-            eye: [
-                self.params.eye.x,
-                self.params.eye.y,
-                self.params.eye.z,
-                self.params.distance,
-            ],
-            cam_right: [
-                self.params.cam_right.x,
-                self.params.cam_right.y,
-                self.params.cam_right.z,
-                self.params.aspect,
-            ],
-            cam_up: [
-                self.params.cam_up.x,
-                self.params.cam_up.y,
-                self.params.cam_up.z,
-                30f32.to_radians().tan(),
-            ],
-            cam_forward: [
-                self.params.cam_forward.x,
-                self.params.cam_forward.y,
-                self.params.cam_forward.z,
-                self.params.time,
-            ],
-            sector_center: [
-                self.params.sector_center.x,
-                self.params.sector_center.y,
-                self.params.sector_center.z,
-                self.params.sector_radius,
-            ],
-            faction_tint: [
-                self.params.faction_tint[0],
-                self.params.faction_tint[1],
-                self.params.faction_tint[2],
-                is_srgb,
-            ],
-            flags: [
-                if self.params.show_starfield { 1.0 } else { 0.0 },
-                if self.params.show_grid { 1.0 } else { 0.0 },
-                has_sel,
-                0.0,
-            ],
-            selected_pos: [sel_pos.x, sel_pos.y, sel_pos.z, sel_ring_r],
-            ring_radii: [rr1, rr2, rr3, 0.0],
-        };
-        queue.write_buffer(&scene.frame_buf, 0, bytemuck::bytes_of(&uniforms));
-
-        let halo_count = scene.halo_ib.write(device, queue, &self.params.halos);
-        let stem_count = scene.stem_ib.write(device, queue, &self.params.stems);
-        let foot_count = scene.foot_ib.write(device, queue, &self.params.feet);
-        let jumpgate_count =
-            scene
-                .jumpgate_ib
-                .write(device, queue, &self.params.jumpgate_instances);
-        let superhighway_count =
-            scene
-                .superhighway_ib
-                .write(device, queue, &self.params.superhighway_instances);
-        let chevron_count = scene
-            .chevron_ib
-            .write(device, queue, &self.params.chevron_instances);
-        let portal_count = scene.portal_ib.write(device, queue, &self.params.portals);
-
-        let Some(targets) = scene.targets.as_ref() else {
-            return vec![];
-        };
-
-        let mut pass = egui_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("3d_offscreen_holotable"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &targets.msaa_color_view,
-                depth_slice: None,
-                resolve_target: Some(&targets.resolve_view),
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.01,
-                        g: 0.015,
-                        b: 0.03,
-                        a: 1.0,
-                    }),
-                    store: wgpu::StoreOp::Discard,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &targets.depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(0.0), // Reversed-Z far = 0.0
-                    store: wgpu::StoreOp::Discard,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-
-        // 1. Procedural space skybox + nebula + starfield
-        pass.set_pipeline(&scene.skybox_pipeline);
-        pass.set_bind_group(0, Some(&scene.frame_bg), &[]);
-        pass.draw(0..3, 0..1);
-
-        // 2. Analytic ecliptic grid, range rings, sector boundary hex, & selection holo-ring
-        if self.params.show_grid || self.params.selected_pos.is_some() {
-            pass.set_pipeline(&scene.grid_pipeline);
-            pass.set_bind_group(0, Some(&scene.frame_bg), &[]);
-            pass.draw(0..6, 0..1);
-        }
-
-        // 3. Instanced volumetric resource field halos & pulsing anomaly rings
-        if halo_count > 0 {
-            pass.set_pipeline(&scene.halo_pipeline);
-            pass.set_bind_group(0, Some(&scene.frame_bg), &[]);
-            pass.set_vertex_buffer(0, scene.halo_ib.slice());
-            pass.draw(0..6, 0..halo_count as u32);
-        }
-
-        // 4. Instanced ecliptic foot markers
-        if foot_count > 0 {
-            pass.set_pipeline(&scene.foot_pipeline);
-            pass.set_bind_group(0, Some(&scene.frame_bg), &[]);
-            pass.set_vertex_buffer(0, scene.foot_ib.slice());
-            pass.draw(0..6, 0..foot_count as u32);
-        }
-
-        // 5. Instanced volumetric elevation beams (stems)
-        if stem_count > 0 {
-            pass.set_pipeline(&scene.stem_pipeline);
-            pass.set_bind_group(0, Some(&scene.frame_bg), &[]);
-            pass.set_vertex_buffer(0, scene.stem_ib.slice());
-            pass.draw(0..6, 0..stem_count as u32);
-        }
-
-        // 6. Sculpted lit 3D Jumpgate, Superhighway & Transit Chevron meshes (Reversed-Z depth write)
-        if jumpgate_count > 0 || superhighway_count > 0 || chevron_count > 0 {
-            pass.set_pipeline(&scene.gate_mesh_pipeline);
-            pass.set_bind_group(0, Some(&scene.frame_bg), &[]);
-
-            if jumpgate_count > 0 {
-                pass.set_vertex_buffer(0, scene.jumpgate_mesh.vb.slice(..));
-                pass.set_vertex_buffer(1, scene.jumpgate_ib.slice());
-                pass.set_index_buffer(scene.jumpgate_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
-                pass.draw_indexed(
-                    0..scene.jumpgate_mesh.index_count,
-                    0,
-                    0..jumpgate_count as u32,
-                );
-            }
-            if superhighway_count > 0 {
-                pass.set_vertex_buffer(0, scene.superhighway_mesh.vb.slice(..));
-                pass.set_vertex_buffer(1, scene.superhighway_ib.slice());
-                pass.set_index_buffer(
-                    scene.superhighway_mesh.ib.slice(..),
-                    wgpu::IndexFormat::Uint16,
-                );
-                pass.draw_indexed(
-                    0..scene.superhighway_mesh.index_count,
-                    0,
-                    0..superhighway_count as u32,
-                );
-            }
-            if chevron_count > 0 {
-                pass.set_vertex_buffer(0, scene.chevron_mesh.vb.slice(..));
-                pass.set_vertex_buffer(1, scene.chevron_ib.slice());
-                pass.set_index_buffer(scene.chevron_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
-                pass.draw_indexed(
-                    0..scene.chevron_mesh.index_count,
-                    0,
-                    0..chevron_count as u32,
-                );
-            }
-        }
-
-        // 7. 3D Event-Horizon Portal Vortex discs & Approach-Lane ribbons (depth-tested against 3D rings)
-        if portal_count > 0 {
-            pass.set_pipeline(&scene.portal_vortex_pipeline);
-            pass.set_bind_group(0, Some(&scene.frame_bg), &[]);
-            pass.set_vertex_buffer(0, scene.portal_ib.slice());
-            pass.draw(0..6, 0..portal_count as u32);
-        }
-
+        scene.prepare_scene(device, queue, egui_encoder, &self.params);
         vec![]
     }
 
@@ -2316,6 +3015,10 @@ mod tests {
     #[test]
     fn frame_uniforms_alignment_is_16_byte_multiple() {
         assert_eq!(std::mem::size_of::<FrameUniforms>() % 16, 0);
+        assert_eq!(std::mem::size_of::<BlitUniforms>(), 16);
+        assert_eq!(std::mem::size_of::<BlitUniforms>() % 16, 0);
+        assert_eq!(std::mem::size_of::<SkyboxBakeUniforms>(), 64);
+        assert_eq!(std::mem::size_of::<SkyboxBakeUniforms>() % 16, 0);
         assert_eq!(std::mem::size_of::<StemInstance>(), 64);
         assert_eq!(std::mem::size_of::<StemInstance>() % 16, 0);
         assert_eq!(std::mem::size_of::<FootInstance>(), 48);
@@ -2326,6 +3029,231 @@ mod tests {
         assert_eq!(std::mem::size_of::<GateMeshInstance>() % 16, 0);
         assert_eq!(std::mem::size_of::<PortalInstance>(), 80);
         assert_eq!(std::mem::size_of::<PortalInstance>() % 16, 0);
+    }
+
+    #[test]
+    fn msaa_sample_normalization_maps_to_1_or_4() {
+        assert_eq!(normalize_msaa_samples(0), 1);
+        assert_eq!(normalize_msaa_samples(1), 1);
+        assert_eq!(normalize_msaa_samples(2), 1);
+        assert_eq!(normalize_msaa_samples(3), 1);
+        assert_eq!(normalize_msaa_samples(4), 4);
+        assert_eq!(normalize_msaa_samples(8), 4);
+    }
+
+    #[test]
+    fn bucket_dim_and_shrink_hysteresis_prevent_thrashing() {
+        assert_eq!(bucket_offscreen_dim(1, 8192), 128);
+        assert_eq!(bucket_offscreen_dim(128, 8192), 128);
+        assert_eq!(bucket_offscreen_dim(129, 8192), 256);
+        assert_eq!(bucket_offscreen_dim(640, 8192), 640);
+        assert_eq!(bucket_offscreen_dim(480, 8192), 512);
+        assert_eq!(bucket_offscreen_dim(10_000, 8192), 8192);
+        assert_eq!(bucket_offscreen_dim(5000, 4096), 4096);
+
+        assert!(should_reallocate_targets(None, 640, 480, 8192));
+        assert!(!should_reallocate_targets(Some((640, 512)), 640, 480, 8192));
+        // >50% area retained -> keep existing texture
+        assert!(!should_reallocate_targets(Some((640, 512)), 500, 380, 8192));
+        // Growing past backing bounds -> realloc
+        assert!(should_reallocate_targets(Some((640, 512)), 641, 480, 8192));
+        assert!(should_reallocate_targets(Some((640, 512)), 640, 513, 8192));
+        // Dropping below 50% area into a smaller bucket -> realloc
+        assert!(should_reallocate_targets(Some((640, 512)), 300, 250, 8192));
+        // Small viewport whose bucket is unchanged must never thrash
+        assert!(!should_reallocate_targets(Some((128, 128)), 40, 40, 8192));
+        assert!(!should_reallocate_targets(Some((256, 256)), 130, 130, 8192));
+    }
+
+    /// Reference WebGPU / Vulkan / D3D12 cubemap sampling projection:
+    /// maps a 3D ray to `(face_index, u, v)` with `u, v in [0, 1]`.
+    fn webgpu_cubemap_lookup(dir: Vec3) -> (usize, f32, f32) {
+        let ax = dir.x.abs();
+        let ay = dir.y.abs();
+        let az = dir.z.abs();
+        let (face, sc, tc, ma) = if ax >= ay && ax >= az {
+            if dir.x >= 0.0 {
+                (0, -dir.z, -dir.y, ax) // +X
+            } else {
+                (1, dir.z, -dir.y, ax) // -X
+            }
+        } else if ay >= ax && ay >= az {
+            if dir.y >= 0.0 {
+                (2, dir.x, dir.z, ay) // +Y
+            } else {
+                (3, dir.x, -dir.z, ay) // -Y
+            }
+        } else if dir.z >= 0.0 {
+            (4, dir.x, -dir.y, az) // +Z
+        } else {
+            (5, -dir.x, -dir.y, az) // -Z
+        };
+        (face, 0.5 * (sc / ma + 1.0), 0.5 * (tc / ma + 1.0))
+    }
+
+    #[test]
+    fn cubemap_face_bases_are_orthonormal_and_match_webgpu_convention() {
+        for (face_idx, basis) in CUBEMAP_FACE_BASES.iter().enumerate() {
+            let f = Vec3::from_array(basis.forward);
+            let r = Vec3::from_array(basis.right);
+            let d = Vec3::from_array(basis.down);
+
+            assert!((f.length() - 1.0).abs() < 1e-6, "face {face_idx} forward");
+            assert!((r.length() - 1.0).abs() < 1e-6, "face {face_idx} right");
+            assert!((d.length() - 1.0).abs() < 1e-6, "face {face_idx} down");
+            assert!(f.dot(r).abs() < 1e-6, "face {face_idx} f·r != 0");
+            assert!(f.dot(d).abs() < 1e-6, "face {face_idx} f·d != 0");
+            assert!(r.dot(d).abs() < 1e-6, "face {face_idx} r·d != 0");
+            // Right-handed basis: right × up = right × (-down) = forward
+            assert!(
+                (r.cross(-d) - f).length() < 1e-6,
+                "face {face_idx} handedness mismatch"
+            );
+
+            // Round-trip UV points across each face through WebGPU cubemap sampling
+            for &u in &[0.1_f32, 0.25, 0.5, 0.75, 0.9] {
+                for &v in &[0.1_f32, 0.25, 0.5, 0.75, 0.9] {
+                    let s = 2.0 * u - 1.0;
+                    let t = 2.0 * v - 1.0;
+                    let ray = (f + r * s + d * t).normalize();
+                    let (got_face, got_u, got_v) = webgpu_cubemap_lookup(ray);
+                    assert_eq!(
+                        got_face, face_idx,
+                        "face {face_idx} uv=({u},{v}) sampled wrong face {got_face}"
+                    );
+                    assert!(
+                        (got_u - u).abs() < 1e-5 && (got_v - v).abs() < 1e-5,
+                        "face {face_idx} uv=({u},{v}) round-tripped to ({got_u},{got_v})"
+                    );
+                }
+            }
+        }
+
+        // Verify shared seam edges between adjacent faces evaluate to identical rays
+        let ray_on = |face: usize, s: f32, t: f32| {
+            let b = CUBEMAP_FACE_BASES[face];
+            (Vec3::from_array(b.forward)
+                + Vec3::from_array(b.right) * s
+                + Vec3::from_array(b.down) * t)
+                .normalize()
+        };
+        for &p in &[-0.8_f32, -0.3, 0.0, 0.4, 0.9] {
+            // +Z top edge (t=-1) meets +Y bottom edge (t=+1)
+            assert!((ray_on(4, p, -1.0) - ray_on(2, p, 1.0)).length() < 1e-6);
+            // +Z right edge (s=+1) meets +X left edge (s=-1)
+            assert!((ray_on(4, 1.0, p) - ray_on(0, -1.0, p)).length() < 1e-6);
+            // +X top edge (t=-1) meets +Y right edge (s=+1, t'=-p)
+            assert!((ray_on(0, p, -1.0) - ray_on(2, 1.0, -p)).length() < 1e-6);
+            // -Z bottom edge (t=+1) meets -Y bottom edge (s'=-p, t=+1)
+            assert!((ray_on(5, p, 1.0) - ray_on(3, -p, 1.0)).length() < 1e-6);
+        }
+    }
+
+    fn sample_scene_params(time: f32) -> SceneParams {
+        let eye = Vec3::new(0.0, 90.0, -140.0);
+        let view = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        let proj = glam::camera::rh::proj::directx::perspective_infinite_reverse(
+            60f32.to_radians(),
+            640.0 / 480.0,
+            0.5,
+        );
+        SceneParams {
+            vp_rev_z: proj * view,
+            eye,
+            distance: eye.length(),
+            cam_right: Vec3::X,
+            cam_up: Vec3::new(0.0, 0.84, 0.54),
+            cam_forward: Vec3::new(0.0, -0.54, 0.84),
+            aspect: 640.0 / 480.0,
+            time,
+            sector_center: Vec3::ZERO,
+            sector_radius: 120.0,
+            faction_tint: [0.22, 0.74, 0.97],
+            show_starfield: true,
+            show_grid: true,
+            selected_pos: Some(Vec3::new(0.0, 32.0, 0.0)),
+            stems: Vec::new(),
+            feet: Vec::new(),
+            halos: Vec::new(),
+            jumpgate_instances: Vec::new(),
+            superhighway_instances: Vec::new(),
+            chevron_instances: Vec::new(),
+            portals: Vec::new(),
+            viewport_px: [640, 480],
+            view_height_px: 480.0,
+        }
+    }
+
+    #[test]
+    fn scene_render_key_excludes_time_when_static_and_invalidates_on_changes() {
+        let mut p1 = sample_scene_params(1.0);
+        let mut p2 = sample_scene_params(99.5);
+        assert!(!scene_uses_time(&p1));
+        assert_eq!(
+            compute_scene_render_key(&p1, [640, 480], true),
+            compute_scene_render_key(&p2, [640, 480], true),
+            "static scene with no halos/portals must ignore time changes"
+        );
+
+        // Static jumpgate approach lane (kind=2.0, |phase|<=0.5) also does not depend on time
+        let static_lane = PortalInstance {
+            pos: [10.0, 0.0, 0.0],
+            radius: 5.0,
+            basis_x: [1.0, 0.0, 0.0],
+            kind: 2.0,
+            basis_y: [0.0, 0.0, 1.0],
+            phase: 0.0,
+            tint: [0.3, 0.6, 0.9, 0.8],
+            highlight: 0.0,
+            _pad: [0.0; 3],
+        };
+        p1.portals.push(static_lane);
+        p2.portals.push(static_lane);
+        assert!(!scene_uses_time(&p1));
+        assert_eq!(
+            compute_scene_render_key(&p1, [640, 480], true),
+            compute_scene_render_key(&p2, [640, 480], true),
+        );
+
+        // Adding an animated halo makes the key depend on time
+        let halo = HaloInstance {
+            pos: [25.0, 0.0, 15.0],
+            radius: 22.0,
+            color: [0.92, 0.68, 0.28, 0.30],
+            kind: 0.0,
+            phase: 0.2,
+            _pad: [0.0; 2],
+        };
+        p1.halos.push(halo);
+        p2.halos.push(halo);
+        assert!(scene_uses_time(&p1));
+        assert_ne!(
+            compute_scene_render_key(&p1, [640, 480], true),
+            compute_scene_render_key(&p2, [640, 480], true),
+            "scene with halos must invalidate key when time advances"
+        );
+
+        // Clearing halos and adding an animated portal disc also depends on time
+        p1.halos.clear();
+        p2.halos.clear();
+        let portal_disc = PortalInstance {
+            kind: 0.0,
+            ..static_lane
+        };
+        p1.portals.push(portal_disc);
+        p2.portals.push(portal_disc);
+        assert!(scene_uses_time(&p1));
+        assert_ne!(
+            compute_scene_render_key(&p1, [640, 480], true),
+            compute_scene_render_key(&p2, [640, 480], true),
+        );
+
+        // Viewport / grid / selection / instance changes invalidate the key
+        let base_k = compute_scene_render_key(&p1, [640, 480], true);
+        assert_ne!(base_k, compute_scene_render_key(&p1, [641, 480], true));
+        assert_ne!(base_k, compute_scene_render_key(&p1, [640, 480], false));
+        p1.show_grid = false;
+        assert_ne!(base_k, compute_scene_render_key(&p1, [640, 480], true));
     }
 
     #[test]
@@ -2374,8 +3302,29 @@ mod tests {
             return;
         };
         let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let chosen_msaa =
+            GpuScene::choose_msaa_samples(&adapter, wgpu::TextureFormat::Bgra8UnormSrgb);
+        assert!(chosen_msaa == 1 || chosen_msaa == 4);
+
         let mut scene = GpuScene::new(&device, wgpu::TextureFormat::Bgra8UnormSrgb);
-        scene.ensure_targets(&device, 640, 480);
+        let (aw, ah) = scene.ensure_targets(&device, &queue, 640, 480);
+        assert_eq!((aw, ah), (640, 480));
+        assert_eq!(
+            scene.targets.as_ref().map(|t| (
+                t.tex_width,
+                t.tex_height,
+                t.active_width,
+                t.active_height
+            )),
+            Some((640, 512, 640, 480))
+        );
+        assert!(
+            scene
+                .targets
+                .as_ref()
+                .and_then(|t| t.msaa_color_view.as_ref())
+                .is_some()
+        );
         // Upload valid frame uniforms + sample instanced stems, feet & halos
         let eye = Vec3::new(0.0, 90.0, -140.0);
         let view = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
@@ -2630,12 +3579,18 @@ mod tests {
         let blit_view = blit_target.create_view(&Default::default());
 
         let mut encoder = device.create_command_encoder(&Default::default());
+        // Bake skybox cubemap once and verify cache hit on repeated call
+        assert!(scene.ensure_skybox_baked(&queue, &mut encoder, [0.22, 0.74, 0.97], true));
+        assert!(!scene.ensure_skybox_baked(&queue, &mut encoder, [0.22, 0.74, 0.97], true));
+        assert!(scene.ensure_skybox_baked(&queue, &mut encoder, [0.22, 0.74, 0.97], false));
+        assert!(scene.ensure_skybox_baked(&queue, &mut encoder, [0.22, 0.74, 0.97], true));
+
         {
             let targets = scene.targets.as_ref().unwrap();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("test_3d_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &targets.msaa_color_view,
+                    view: targets.msaa_color_view.as_ref().unwrap(),
                     depth_slice: None,
                     resolve_target: Some(&targets.resolve_view),
                     ops: wgpu::Operations {
@@ -2655,8 +3610,11 @@ mod tests {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            pass.set_viewport(0.0, 0.0, 640.0, 480.0, 0.0, 1.0);
+            pass.set_scissor_rect(0, 0, 640, 480);
             pass.set_pipeline(&scene.skybox_pipeline);
             pass.set_bind_group(0, Some(&scene.frame_bg), &[]);
+            pass.set_bind_group(1, Some(&scene.skybox_cube_bg), &[]);
             pass.draw(0..3, 0..1);
             pass.set_pipeline(&scene.grid_pipeline);
             pass.draw(0..6, 0..1);
@@ -2701,6 +3659,19 @@ mod tests {
             pass.set_vertex_buffer(0, scene.portal_ib.slice());
             pass.draw(0..6, 0..sample_portals.len() as u32);
         }
+
+        // Verify prepare_scene dirty-key skipping + release_targets invalidation
+        let mut static_params = sample_scene_params(1.0);
+        static_params.stems = sample_stems.to_vec();
+        static_params.feet = sample_feet.to_vec();
+        assert!(scene.prepare_scene(&device, &queue, &mut encoder, &static_params));
+        static_params.time = 42.0; // static scene: time advance must still skip!
+        assert!(!scene.prepare_scene(&device, &queue, &mut encoder, &static_params));
+        scene.release_targets();
+        assert!(scene.targets.is_none());
+        assert!(scene.last_render_key.is_none());
+        assert!(scene.prepare_scene(&device, &queue, &mut encoder, &static_params));
+
         {
             let targets = scene.targets.as_ref().unwrap();
             let mut blit_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2723,6 +3694,51 @@ mod tests {
             blit_pass.set_bind_group(0, Some(&targets.blit_bind_group), &[]);
             blit_pass.draw(0..3, 0..1);
         }
+
+        // Verify 1× non-MSAA fallback path renders directly without MSAA texture allocation
+        let mut scene_1x =
+            GpuScene::new_with_samples(&device, wgpu::TextureFormat::Bgra8UnormSrgb, 1);
+        assert_eq!(scene_1x.sample_count, 1);
+        let mut full_params = sample_scene_params(2.5);
+        full_params.stems = sample_stems.to_vec();
+        full_params.feet = sample_feet.to_vec();
+        full_params.halos = sample_halos.to_vec();
+        full_params.jumpgate_instances = sample_jumpgates.to_vec();
+        full_params.superhighway_instances = sample_superhighways.to_vec();
+        full_params.chevron_instances = sample_chevrons.to_vec();
+        full_params.portals = sample_portals.to_vec();
+        assert!(scene_1x.prepare_scene(&device, &queue, &mut encoder, &full_params));
+        assert!(
+            scene_1x
+                .targets
+                .as_ref()
+                .and_then(|t| t.msaa_color_view.as_ref())
+                .is_none(),
+            "1x non-MSAA path must not allocate a separate MSAA color texture"
+        );
+        {
+            let targets = scene_1x.targets.as_ref().unwrap();
+            let mut blit_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("test_blit_pass_1x"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &blit_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            blit_pass.set_pipeline(&scene_1x.blit_pipeline);
+            blit_pass.set_bind_group(0, Some(&targets.blit_bind_group), &[]);
+            blit_pass.draw(0..3, 0..1);
+        }
+
         queue.submit([encoder.finish()]);
         let err = pollster_block_on(guard.pop());
         assert!(err.is_none(), "wgpu validation error in GpuScene: {err:?}");

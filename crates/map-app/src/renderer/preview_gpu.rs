@@ -26,8 +26,84 @@ use eframe::egui_wgpu;
 use eframe::egui_wgpu::wgpu;
 use glam::{Mat4, Vec3};
 
-const MSAA_SAMPLES: u32 = 4;
+const DEFAULT_MSAA_SAMPLES: u32 = 4;
 const MAX_OFFSCREEN_DIM: u32 = 4096;
+const OFFSCREEN_BUCKET_PX: u32 = 128;
+
+fn normalize_msaa_samples(sample_count: u32) -> u32 {
+    if sample_count >= 4 { 4 } else { 1 }
+}
+
+fn bucket_offscreen_dim(dim: u32, max_dim: u32) -> u32 {
+    let cap = max_dim.max(1);
+    let clamped = dim.clamp(1, cap);
+    (clamped.saturating_add(OFFSCREEN_BUCKET_PX - 1) & !(OFFSCREEN_BUCKET_PX - 1)).clamp(1, cap)
+}
+
+fn should_reallocate_targets(
+    current_tex: Option<(u32, u32)>,
+    req_w: u32,
+    req_h: u32,
+    max_dim: u32,
+) -> bool {
+    let Some((tex_w, tex_h)) = current_tex else {
+        return true;
+    };
+    if req_w > tex_w || req_h > tex_h {
+        return true;
+    }
+    let req_area = u64::from(req_w) * u64::from(req_h);
+    let tex_area = u64::from(tex_w) * u64::from(tex_h);
+    if req_area * 2 < tex_area {
+        let new_w = bucket_offscreen_dim(req_w, max_dim);
+        let new_h = bucket_offscreen_dim(req_h, max_dim);
+        return new_w != tex_w || new_h != tex_h;
+    }
+    false
+}
+
+#[inline]
+fn f32_key_bits(v: f32) -> u32 {
+    if v == 0.0 { 0 } else { v.to_bits() }
+}
+
+fn check_mesh_buffer_limits(
+    vertex_count: usize,
+    index_count: usize,
+    max_buffer_size: u64,
+) -> Result<(u64, u64), &'static str> {
+    let usable_indices = (index_count / 3) * 3;
+    if vertex_count == 0 || usable_indices == 0 {
+        return Err("mesh has no drawable triangles");
+    }
+    if usable_indices > u32::MAX as usize {
+        return Err("index count exceeds u32::MAX");
+    }
+    let vert_bytes = (vertex_count as u64)
+        .checked_mul(std::mem::size_of::<PreviewVertex>() as u64)
+        .ok_or("vertex buffer byte size overflow")?;
+    let idx_bytes = (usable_indices as u64)
+        .checked_mul(std::mem::size_of::<u32>() as u64)
+        .ok_or("index buffer byte size overflow")?;
+    let vb_size = vert_bytes
+        .checked_add(3)
+        .map(|n| n & !3)
+        .ok_or("vertex buffer aligned size overflow")?;
+    let ib_size = idx_bytes
+        .checked_add(3)
+        .map(|n| n & !3)
+        .ok_or("index buffer aligned size overflow")?;
+    if vb_size == 0 || ib_size == 0 {
+        return Err("buffer size is zero");
+    }
+    if vb_size > max_buffer_size {
+        return Err("vertex buffer exceeds device max_buffer_size");
+    }
+    if ib_size > max_buffer_size {
+        return Err("index buffer exceeds device max_buffer_size");
+    }
+    Ok((vb_size, ib_size))
+}
 
 /// Default hero 3/4 orbit yaw (radians).
 pub const DEFAULT_PREVIEW_YAW: f32 = 2.45;
@@ -235,6 +311,55 @@ struct PreviewUniforms {
     eye: [f32; 4],          // xyz = camera eye in unit-sphere space, w = distance
     faction_tint: [f32; 4], // rgb = faction tint (sRGB 0..1), w = is_srgb (0.0 or 1.0)
     flags: [f32; 4],        // x = is_wreck (0.0 or 1.0), y = stage_y, z = aspect, w = unused
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+struct BlitUniforms {
+    uv_scale: [f32; 2], // [active_w / tex_w, active_h / tex_h]
+    uv_max: [f32; 2],   // [(active_w - 0.5) / tex_w, (active_h - 0.5) / tex_h]
+}
+
+impl BlitUniforms {
+    fn from_dims(active_w: u32, active_h: u32, tex_w: u32, tex_h: u32) -> Self {
+        let aw = active_w.max(1) as f32;
+        let ah = active_h.max(1) as f32;
+        let tw = tex_w.max(1) as f32;
+        let th = tex_h.max(1) as f32;
+        Self {
+            uv_scale: [aw / tw, ah / th],
+            uv_max: [((aw - 0.5).max(0.5)) / tw, ((ah - 0.5).max(0.5)) / th],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreviewRenderKey {
+    mesh_id: u64,
+    yaw_bits: u32,
+    pitch_bits: u32,
+    zoom_bits: u32,
+    faction_tint_bits: [u32; 3],
+    is_wreck: bool,
+    viewport_px: [u32; 2],
+}
+
+impl PreviewRenderKey {
+    fn from_params(params: &PreviewRenderParams, active_viewport_px: [u32; 2]) -> Self {
+        Self {
+            mesh_id: params.mesh_id,
+            yaw_bits: f32_key_bits(params.camera.yaw),
+            pitch_bits: f32_key_bits(params.camera.pitch),
+            zoom_bits: f32_key_bits(params.camera.zoom),
+            faction_tint_bits: [
+                f32_key_bits(params.faction_tint[0]),
+                f32_key_bits(params.faction_tint[1]),
+                f32_key_bits(params.faction_tint[2]),
+            ],
+            is_wreck: params.is_wreck,
+            viewport_px: active_viewport_px,
+        }
+    }
 }
 
 // ── WGSL Shaders ───────────────────────────────────────────────────────────
@@ -523,8 +648,13 @@ fn fs(v: VOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f
 "#;
 
 const PREVIEW_BLIT_SHADER: &str = r#"
+struct BlitUniforms {
+    uv_scale: vec2<f32>,
+    uv_max: vec2<f32>,
+}
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
 @group(0) @binding(1) var src_samp: sampler;
+@group(0) @binding(2) var<uniform> blit: BlitUniforms;
 
 struct VOut {
     @builtin(position) clip: vec4<f32>,
@@ -545,16 +675,19 @@ fn vs(@builtin(vertex_index) idx: u32) -> VOut {
 
 @fragment
 fn fs(v: VOut) -> @location(0) vec4<f32> {
-    return textureSample(src_tex, src_samp, v.uv);
+    let scaled_uv = clamp(v.uv * blit.uv_scale, vec2<f32>(0.0), blit.uv_max);
+    return textureSample(src_tex, src_samp, scaled_uv);
 }
 "#;
 
-// ── Dedicated Offscreen 4× MSAA + Reversed-Z Render Targets ────────────────
+// ── Dedicated Offscreen MSAA/1× + Reversed-Z Render Targets ────────────────
 
 struct PreviewOffscreenTargets {
-    width: u32,
-    height: u32,
-    msaa_color_view: wgpu::TextureView,
+    tex_width: u32,
+    tex_height: u32,
+    active_width: u32,
+    active_height: u32,
+    msaa_color_view: Option<wgpu::TextureView>,
     resolve_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
     #[allow(dead_code)]
@@ -562,30 +695,40 @@ struct PreviewOffscreenTargets {
 }
 
 impl PreviewOffscreenTargets {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
+        sample_count: u32,
         blit_bgl: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
-        width: u32,
-        height: u32,
+        blit_buf: &wgpu::Buffer,
+        tex_width: u32,
+        tex_height: u32,
+        active_width: u32,
+        active_height: u32,
     ) -> Self {
         let size = wgpu::Extent3d {
-            width: width.max(1),
-            height: height.max(1),
+            width: tex_width.max(1),
+            height: tex_height.max(1),
             depth_or_array_layers: 1,
         };
 
-        let msaa_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("preview_msaa_color"),
-            size,
-            mip_level_count: 1,
-            sample_count: MSAA_SAMPLES,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
+        let msaa_color_view = if sample_count > 1 {
+            let msaa_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("preview_msaa_color"),
+                size,
+                mip_level_count: 1,
+                sample_count,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            Some(msaa_tex.create_view(&Default::default()))
+        } else {
+            None
+        };
 
         let resolve_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("preview_resolve_color"),
@@ -599,17 +742,16 @@ impl PreviewOffscreenTargets {
         });
 
         let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("preview_msaa_depth"),
+            label: Some("preview_depth"),
             size,
             mip_level_count: 1,
-            sample_count: MSAA_SAMPLES,
+            sample_count,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
 
-        let msaa_color_view = msaa_tex.create_view(&Default::default());
         let resolve_view = resolve_tex.create_view(&Default::default());
         let depth_view = depth_tex.create_view(&Default::default());
 
@@ -625,12 +767,18 @@ impl PreviewOffscreenTargets {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: blit_buf.as_entire_binding(),
+                },
             ],
         });
 
         Self {
-            width: size.width,
-            height: size.height,
+            tex_width: size.width,
+            tex_height: size.height,
+            active_width: active_width.clamp(1, size.width),
+            active_height: active_height.clamp(1, size.height),
             msaa_color_view,
             resolve_view,
             depth_view,
@@ -648,30 +796,30 @@ struct GpuPreviewMesh {
 }
 
 impl GpuPreviewMesh {
-    fn upload(device: &wgpu::Device, mesh: &PreviewMeshData) -> Self {
+    fn upload(device: &wgpu::Device, mesh: &PreviewMeshData) -> Option<Self> {
         let usable_indices = (mesh.indices.len() / 3) * 3;
         if mesh.vertices.is_empty() || usable_indices == 0 {
-            let vb = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("preview_mesh_vb_empty"),
-                size: std::mem::size_of::<PreviewVertex>() as u64,
-                usage: wgpu::BufferUsages::VERTEX,
-                mapped_at_creation: false,
-            });
-            let ib = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("preview_mesh_ib_empty"),
-                size: 4,
-                usage: wgpu::BufferUsages::INDEX,
-                mapped_at_creation: false,
-            });
-            return Self {
-                vb,
-                ib,
-                index_count: 0,
-            };
+            return None;
         }
 
+        let max_buf = device.limits().max_buffer_size;
+        let (vb_size, ib_size) = match check_mesh_buffer_limits(
+            mesh.vertices.len(),
+            mesh.indices.len(),
+            max_buf,
+        ) {
+            Ok(sizes) => sizes,
+            Err(reason) => {
+                eprintln!(
+                    "[preview_gpu] skipping preview mesh upload ({reason}: verts={}, indices={}, max_buffer_size={max_buf})",
+                    mesh.vertices.len(),
+                    mesh.indices.len(),
+                );
+                return None;
+            }
+        };
+
         let vert_bytes = bytemuck::cast_slice(&mesh.vertices);
-        let vb_size = ((vert_bytes.len() + 3) & !3).max(4) as u64;
         let vb = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("preview_mesh_vb"),
             size: vb_size,
@@ -685,7 +833,6 @@ impl GpuPreviewMesh {
         vb.unmap();
 
         let idx_bytes = bytemuck::cast_slice(&mesh.indices[..usable_indices]);
-        let ib_size = ((idx_bytes.len() + 3) & !3).max(4) as u64;
         let ib = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("preview_mesh_ib"),
             size: ib_size,
@@ -698,11 +845,11 @@ impl GpuPreviewMesh {
             .copy_from_slice(idx_bytes);
         ib.unmap();
 
-        Self {
+        Some(Self {
             vb,
             ib,
             index_count: usable_indices as u32,
-        }
+        })
     }
 }
 
@@ -712,6 +859,7 @@ impl GpuPreviewMesh {
 /// alongside `GpuScene`. Completely isolated from the main 3D sector renderer.
 pub struct PreviewGpuScene {
     target_format: wgpu::TextureFormat,
+    sample_count: u32,
     uniform_buf: wgpu::Buffer,
     uniform_bg: wgpu::BindGroup,
 
@@ -721,16 +869,29 @@ pub struct PreviewGpuScene {
 
     blit_bgl: wgpu::BindGroupLayout,
     blit_sampler: wgpu::Sampler,
+    blit_buf: wgpu::Buffer,
     #[allow(dead_code)]
     blit_pipeline: wgpu::RenderPipeline,
 
-    uploaded: Option<(u64, GpuPreviewMesh)>,
+    uploaded: Option<(u64, Option<GpuPreviewMesh>)>,
     targets: Option<PreviewOffscreenTargets>,
+    last_render_key: Option<PreviewRenderKey>,
+    last_blit_dims: Option<(u32, u32, u32, u32)>,
 }
 
 #[allow(dead_code)]
 impl PreviewGpuScene {
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        Self::new_with_samples(device, target_format, DEFAULT_MSAA_SAMPLES)
+    }
+
+    pub fn new_with_samples(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        sample_count: u32,
+    ) -> Self {
+        let sample_count = normalize_msaa_samples(sample_count);
+
         let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("preview_uniform_bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -770,7 +931,7 @@ impl PreviewGpuScene {
         });
 
         let msaa_state = wgpu::MultisampleState {
-            count: MSAA_SAMPLES,
+            count: sample_count,
             mask: !0,
             alpha_to_coverage_enabled: false,
         };
@@ -929,6 +1090,18 @@ impl PreviewGpuScene {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(
+                            std::mem::size_of::<BlitUniforms>() as u64,
+                        ),
+                    },
+                    count: None,
+                },
             ],
         });
         let blit_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -967,13 +1140,23 @@ impl PreviewGpuScene {
         });
         let blit_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("preview_blit_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let blit_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("preview_blit_uniform_buf"),
+            size: std::mem::size_of::<BlitUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         Self {
             target_format,
+            sample_count,
             uniform_buf,
             uniform_bg,
             preview_bg_pipeline,
@@ -981,29 +1164,72 @@ impl PreviewGpuScene {
             preview_mesh_pipeline,
             blit_bgl,
             blit_sampler,
+            blit_buf,
             blit_pipeline,
             uploaded: None,
             targets: None,
+            last_render_key: None,
+            last_blit_dims: None,
         }
     }
 
-    fn ensure_targets(&mut self, device: &wgpu::Device, width: u32, height: u32) {
-        let w = width.clamp(1, MAX_OFFSCREEN_DIM);
-        let h = height.clamp(1, MAX_OFFSCREEN_DIM);
-        let needs_recreate = match &self.targets {
-            Some(t) => t.width != w || t.height != h,
-            None => true,
-        };
-        if needs_recreate {
+    /// Drop offscreen render target textures and clear cached render state to
+    /// free VRAM when the 3D preview card is hidden, collapsed, or unselected.
+    pub fn release_targets(&mut self) {
+        self.targets = None;
+        self.last_render_key = None;
+        self.last_blit_dims = None;
+    }
+
+    fn ensure_targets(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+    ) -> (u32, u32) {
+        let max_dim = MAX_OFFSCREEN_DIM
+            .min(device.limits().max_texture_dimension_2d)
+            .max(1);
+        let active_w = width.clamp(1, max_dim);
+        let active_h = height.clamp(1, max_dim);
+        let current_tex = self.targets.as_ref().map(|t| (t.tex_width, t.tex_height));
+
+        if should_reallocate_targets(current_tex, active_w, active_h, max_dim) {
+            let tex_w = bucket_offscreen_dim(active_w, max_dim);
+            let tex_h = bucket_offscreen_dim(active_h, max_dim);
             self.targets = Some(PreviewOffscreenTargets::new(
                 device,
                 self.target_format,
+                self.sample_count,
                 &self.blit_bgl,
                 &self.blit_sampler,
-                w,
-                h,
+                &self.blit_buf,
+                tex_w,
+                tex_h,
+                active_w,
+                active_h,
             ));
+            self.last_render_key = None;
+        } else if let Some(targets) = self.targets.as_mut() {
+            targets.active_width = active_w;
+            targets.active_height = active_h;
         }
+
+        if let Some(targets) = self.targets.as_ref() {
+            let blit_dims = (active_w, active_h, targets.tex_width, targets.tex_height);
+            if self.last_blit_dims != Some(blit_dims) {
+                let blit_uniforms = BlitUniforms::from_dims(
+                    active_w,
+                    active_h,
+                    targets.tex_width,
+                    targets.tex_height,
+                );
+                queue.write_buffer(&self.blit_buf, 0, bytemuck::bytes_of(&blit_uniforms));
+                self.last_blit_dims = Some(blit_dims);
+            }
+        }
+        (active_w, active_h)
     }
 
     fn ensure_mesh(&mut self, device: &wgpu::Device, mesh_id: u64, mesh: &PreviewMeshData) {
@@ -1014,18 +1240,32 @@ impl PreviewGpuScene {
         }
     }
 
+    /// Render the offscreen preview pass if inputs changed since the last render.
+    /// Returns `true` when the offscreen pass executed, or `false` if skipped.
     fn prepare_offscreen(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         params: &PreviewRenderParams,
-    ) {
-        let [w, h] = params.viewport_px;
-        if w == 0 || h == 0 {
-            return;
+    ) -> bool {
+        let [raw_w, raw_h] = params.viewport_px;
+        if raw_w == 0 || raw_h == 0 {
+            return false;
         }
-        self.ensure_targets(device, w, h);
+        let max_dim = MAX_OFFSCREEN_DIM
+            .min(device.limits().max_texture_dimension_2d)
+            .max(1);
+        let active_w = raw_w.clamp(1, max_dim);
+        let active_h = raw_h.clamp(1, max_dim);
+
+        let render_key = PreviewRenderKey::from_params(params, [active_w, active_h]);
+        let mesh_matches = matches!(&self.uploaded, Some((id, _)) if *id == params.mesh_id);
+        if self.targets.is_some() && mesh_matches && self.last_render_key == Some(render_key) {
+            return false;
+        }
+
+        let (w, h) = self.ensure_targets(device, queue, active_w, active_h);
         self.ensure_mesh(device, params.mesh_id, &params.mesh);
 
         let aspect = (w as f32) / (h as f32);
@@ -1057,15 +1297,24 @@ impl PreviewGpuScene {
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
         let Some(targets) = self.targets.as_ref() else {
-            return;
+            return false;
+        };
+
+        let (color_view, resolve_target, color_store) = match targets.msaa_color_view.as_ref() {
+            Some(msaa_view) => (
+                msaa_view,
+                Some(&targets.resolve_view),
+                wgpu::StoreOp::Discard,
+            ),
+            None => (&targets.resolve_view, None, wgpu::StoreOp::Store),
         };
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("preview_offscreen_studio"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &targets.msaa_color_view,
+                view: color_view,
                 depth_slice: None,
-                resolve_target: Some(&targets.resolve_view),
+                resolve_target,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color {
                         r: 0.0235,
@@ -1073,7 +1322,7 @@ impl PreviewGpuScene {
                         b: 0.0627,
                         a: 1.0,
                     }),
-                    store: wgpu::StoreOp::Discard,
+                    store: color_store,
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -1088,6 +1337,8 @@ impl PreviewGpuScene {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        pass.set_viewport(0.0, 0.0, w as f32, h as f32, 0.0, 1.0);
+        pass.set_scissor_rect(0, 0, w, h);
 
         // 1. Studio obsidian radial backdrop
         pass.set_pipeline(&self.preview_bg_pipeline);
@@ -1097,7 +1348,7 @@ impl PreviewGpuScene {
         // 2. Opaque studio-lit metallic hull (writes Reversed-Z depth so the
         //    translucent turntable pedestal below depth-tests cleanly from both
         //    above and underneath the ship)
-        if let Some((_, gpu_mesh)) = self.uploaded.as_ref()
+        if let Some((_, Some(gpu_mesh))) = self.uploaded.as_ref()
             && gpu_mesh.index_count > 0
         {
             pass.set_pipeline(&self.preview_mesh_pipeline);
@@ -1111,6 +1362,10 @@ impl PreviewGpuScene {
         pass.set_pipeline(&self.preview_stage_pipeline);
         pass.set_bind_group(0, Some(&self.uniform_bg), &[]);
         pass.draw(0..6, 0..1);
+
+        drop(pass);
+        self.last_render_key = Some(render_key);
+        true
     }
 }
 
@@ -1485,14 +1740,49 @@ mod tests {
         let blit_view = blit_target.create_view(&Default::default());
 
         let mut encoder = device.create_command_encoder(&Default::default());
-        scene.prepare_offscreen(&device, &queue, &mut encoder, &params_1);
+        assert!(scene.prepare_offscreen(&device, &queue, &mut encoder, &params_1));
         assert_eq!(scene.uploaded.as_ref().map(|(id, _)| *id), Some(1));
         assert_eq!(
-            scene.targets.as_ref().map(|t| (t.width, t.height)),
-            Some((496, 376))
+            scene.targets.as_ref().map(|t| (
+                t.tex_width,
+                t.tex_height,
+                t.active_width,
+                t.active_height
+            )),
+            Some((512, 384, 496, 376))
+        );
+        assert!(
+            scene
+                .targets
+                .as_ref()
+                .and_then(|t| t.msaa_color_view.as_ref())
+                .is_some()
         );
 
-        // Verify mesh swap (normal-less wreck) + resize path without validation errors
+        // Identical frame skips offscreen pass completely via dirty-key cache
+        assert!(!scene.prepare_offscreen(&device, &queue, &mut encoder, &params_1));
+
+        // Moderate shrink (>50% of allocated area) reuses existing 512x384 texture without realloc
+        let params_hysteresis = PreviewRenderParams {
+            mesh_id: 1,
+            mesh: Arc::clone(&mesh_normal),
+            camera: PreviewCamera::default(),
+            faction_tint: [0.22, 0.74, 0.97],
+            is_wreck: false,
+            viewport_px: [400, 300],
+        };
+        assert!(scene.prepare_offscreen(&device, &queue, &mut encoder, &params_hysteresis));
+        assert_eq!(
+            scene.targets.as_ref().map(|t| (
+                t.tex_width,
+                t.tex_height,
+                t.active_width,
+                t.active_height
+            )),
+            Some((512, 384, 400, 300))
+        );
+
+        // Verify mesh swap (normal-less wreck) + >50% area shrink path without validation errors
         let params_2 = PreviewRenderParams {
             mesh_id: 2,
             mesh: Arc::clone(&mesh_no_normals),
@@ -1504,12 +1794,24 @@ mod tests {
             is_wreck: true,
             viewport_px: [256, 200],
         };
-        scene.prepare_offscreen(&device, &queue, &mut encoder, &params_2);
+        assert!(scene.prepare_offscreen(&device, &queue, &mut encoder, &params_2));
         assert_eq!(scene.uploaded.as_ref().map(|(id, _)| *id), Some(2));
         assert_eq!(
-            scene.targets.as_ref().map(|t| (t.width, t.height)),
-            Some((256, 200))
+            scene.targets.as_ref().map(|t| (
+                t.tex_width,
+                t.tex_height,
+                t.active_width,
+                t.active_height
+            )),
+            Some((256, 256, 256, 200))
         );
+
+        // Verify release_targets drops VRAM targets and invalidates dirty render key
+        scene.release_targets();
+        assert!(scene.targets.is_none());
+        assert!(scene.last_render_key.is_none());
+        assert!(scene.prepare_offscreen(&device, &queue, &mut encoder, &params_2));
+        assert!(!scene.prepare_offscreen(&device, &queue, &mut encoder, &params_2));
 
         // Verify empty mesh & zero viewport are handled cleanly without panics or validation errors
         let params_empty = PreviewRenderParams {
@@ -1525,7 +1827,7 @@ mod tests {
             is_wreck: false,
             viewport_px: [256, 200],
         };
-        scene.prepare_offscreen(&device, &queue, &mut encoder, &params_empty);
+        assert!(scene.prepare_offscreen(&device, &queue, &mut encoder, &params_empty));
         assert_eq!(scene.uploaded.as_ref().map(|(id, _)| *id), Some(3));
 
         let params_zero_vp = PreviewRenderParams {
@@ -1536,7 +1838,7 @@ mod tests {
             is_wreck: false,
             viewport_px: [0, 0],
         };
-        scene.prepare_offscreen(&device, &queue, &mut encoder, &params_zero_vp);
+        assert!(!scene.prepare_offscreen(&device, &queue, &mut encoder, &params_zero_vp));
 
         // Verify fullscreen blit pass compiles & submits cleanly
         {
@@ -1562,6 +1864,42 @@ mod tests {
             blit_pass.draw(0..3, 0..1);
         }
 
+        // Verify 1× non-MSAA fallback path renders directly to resolve_view without MSAA allocation
+        let mut scene_1x =
+            PreviewGpuScene::new_with_samples(&device, wgpu::TextureFormat::Bgra8UnormSrgb, 1);
+        assert_eq!(scene_1x.sample_count, 1);
+        assert!(scene_1x.prepare_offscreen(&device, &queue, &mut encoder, &params_1));
+        assert!(
+            scene_1x
+                .targets
+                .as_ref()
+                .and_then(|t| t.msaa_color_view.as_ref())
+                .is_none(),
+            "1x non-MSAA path must not allocate a separate MSAA color texture"
+        );
+        {
+            let targets = scene_1x.targets.as_ref().unwrap();
+            let mut blit_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("test_preview_blit_pass_1x"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &blit_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            blit_pass.set_pipeline(&scene_1x.blit_pipeline);
+            blit_pass.set_bind_group(0, Some(&targets.blit_bind_group), &[]);
+            blit_pass.draw(0..3, 0..1);
+        }
+
         queue.submit([encoder.finish()]);
         let err = pollster_block_on(guard.pop());
         assert!(
@@ -1572,6 +1910,149 @@ mod tests {
             "[test] PreviewGpuScene validated on adapter: {:?}",
             adapter.get_info().name
         );
+    }
+
+    #[test]
+    fn blit_uniforms_alignment_and_uv_clamp_math() {
+        assert_eq!(std::mem::size_of::<BlitUniforms>(), 16);
+        assert_eq!(std::mem::size_of::<BlitUniforms>() % 16, 0);
+
+        let u = BlitUniforms::from_dims(496, 376, 512, 384);
+        assert!((u.uv_scale[0] - 496.0 / 512.0).abs() < 1e-6);
+        assert!((u.uv_scale[1] - 376.0 / 384.0).abs() < 1e-6);
+        assert!((u.uv_max[0] - 495.5 / 512.0).abs() < 1e-6);
+        assert!((u.uv_max[1] - 375.5 / 384.0).abs() < 1e-6);
+        assert!(u.uv_max[0] < u.uv_scale[0]);
+        assert!(u.uv_max[1] < u.uv_scale[1]);
+
+        let u_one = BlitUniforms::from_dims(1, 1, 128, 128);
+        assert!((u_one.uv_max[0] - 0.5 / 128.0).abs() < 1e-6);
+        assert!((u_one.uv_max[1] - 0.5 / 128.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn msaa_sample_normalization_maps_to_1_or_4() {
+        assert_eq!(normalize_msaa_samples(0), 1);
+        assert_eq!(normalize_msaa_samples(1), 1);
+        assert_eq!(normalize_msaa_samples(2), 1);
+        assert_eq!(normalize_msaa_samples(3), 1);
+        assert_eq!(normalize_msaa_samples(4), 4);
+        assert_eq!(normalize_msaa_samples(8), 4);
+    }
+
+    #[test]
+    fn bucket_dim_and_shrink_hysteresis_prevent_thrashing() {
+        assert_eq!(bucket_offscreen_dim(1, 4096), 128);
+        assert_eq!(bucket_offscreen_dim(128, 4096), 128);
+        assert_eq!(bucket_offscreen_dim(129, 4096), 256);
+        assert_eq!(bucket_offscreen_dim(496, 4096), 512);
+        assert_eq!(bucket_offscreen_dim(5000, 4096), 4096);
+        assert_eq!(bucket_offscreen_dim(3000, 2048), 2048);
+        assert_eq!(bucket_offscreen_dim(190, 200), 200);
+
+        // Initial allocation
+        assert!(should_reallocate_targets(None, 496, 376, 4096));
+        // Same or slightly smaller within 50% area -> no realloc
+        assert!(!should_reallocate_targets(Some((512, 384)), 496, 376, 4096));
+        assert!(!should_reallocate_targets(Some((512, 384)), 400, 300, 4096));
+        // Growing past backing width or height -> realloc
+        assert!(should_reallocate_targets(Some((512, 384)), 513, 376, 4096));
+        assert!(should_reallocate_targets(Some((512, 384)), 496, 385, 4096));
+        // Dropping below 50% area into a smaller bucket -> realloc
+        assert!(should_reallocate_targets(Some((512, 384)), 256, 200, 4096));
+        // Small viewport whose area is <50% of its own minimal bucket must NOT reallocate endlessly
+        assert!(!should_reallocate_targets(Some((128, 128)), 50, 50, 4096));
+        assert!(!should_reallocate_targets(Some((256, 256)), 130, 130, 4096));
+    }
+
+    #[test]
+    fn preview_render_key_stability_and_invalidation() {
+        let mesh = Arc::new(sample_unit_cube_mesh(true));
+        let base = PreviewRenderParams {
+            mesh_id: 42,
+            mesh: Arc::clone(&mesh),
+            camera: PreviewCamera::default(),
+            faction_tint: [0.22, 0.74, 0.97],
+            is_wreck: false,
+            viewport_px: [496, 376],
+        };
+        let k0 = PreviewRenderKey::from_params(&base, [496, 376]);
+        let k1 = PreviewRenderKey::from_params(&base, [496, 376]);
+        assert_eq!(k0, k1);
+
+        // -0.0 and +0.0 normalize identically
+        let mut neg_zero = PreviewRenderParams {
+            mesh_id: base.mesh_id,
+            mesh: Arc::clone(&mesh),
+            camera: PreviewCamera {
+                yaw: -0.0,
+                pitch: 0.0,
+                zoom: 1.0,
+                auto_spin: false,
+            },
+            faction_tint: [-0.0, 0.5, 1.0],
+            is_wreck: false,
+            viewport_px: [496, 376],
+        };
+        let k_neg = PreviewRenderKey::from_params(&neg_zero, [496, 376]);
+        neg_zero.camera.yaw = 0.0;
+        neg_zero.faction_tint[0] = 0.0;
+        let k_pos = PreviewRenderKey::from_params(&neg_zero, [496, 376]);
+        assert_eq!(k_neg, k_pos);
+
+        // Any visual field change invalidates the key
+        let mut diff_mesh = PreviewRenderParams {
+            mesh_id: 43,
+            mesh: Arc::clone(&mesh),
+            camera: base.camera,
+            faction_tint: base.faction_tint,
+            is_wreck: base.is_wreck,
+            viewport_px: base.viewport_px,
+        };
+        assert_ne!(k0, PreviewRenderKey::from_params(&diff_mesh, [496, 376]));
+
+        diff_mesh.mesh_id = 42;
+        diff_mesh.camera.yaw += 0.001;
+        assert_ne!(k0, PreviewRenderKey::from_params(&diff_mesh, [496, 376]));
+
+        diff_mesh.camera = base.camera;
+        diff_mesh.camera.pitch += 0.001;
+        assert_ne!(k0, PreviewRenderKey::from_params(&diff_mesh, [496, 376]));
+
+        diff_mesh.camera = base.camera;
+        diff_mesh.camera.zoom += 0.01;
+        assert_ne!(k0, PreviewRenderKey::from_params(&diff_mesh, [496, 376]));
+
+        diff_mesh.camera = base.camera;
+        diff_mesh.faction_tint[1] = 0.5;
+        assert_ne!(k0, PreviewRenderKey::from_params(&diff_mesh, [496, 376]));
+
+        diff_mesh.faction_tint = base.faction_tint;
+        diff_mesh.is_wreck = true;
+        assert_ne!(k0, PreviewRenderKey::from_params(&diff_mesh, [496, 376]));
+
+        diff_mesh.is_wreck = false;
+        assert_ne!(k0, PreviewRenderKey::from_params(&diff_mesh, [495, 376]));
+    }
+
+    #[test]
+    fn mesh_buffer_size_guard_rejects_empty_and_oversized_meshes() {
+        // Normal valid cube mesh
+        assert_eq!(
+            check_mesh_buffer_limits(24, 36, 1024 * 1024),
+            Ok((24 * 24, 36 * 4))
+        );
+        // Empty / <3 indices
+        assert!(check_mesh_buffer_limits(0, 36, 1024 * 1024).is_err());
+        assert!(check_mesh_buffer_limits(24, 2, 1024 * 1024).is_err());
+        // Zero max_buffer_size
+        assert!(check_mesh_buffer_limits(24, 36, 0).is_err());
+        // Vertex buffer exceeds limit
+        assert!(check_mesh_buffer_limits(100, 3, 100 * 24 - 1).is_err());
+        assert!(check_mesh_buffer_limits(100, 3, 100 * 24).is_ok());
+        // Index buffer exceeds limit
+        assert!(check_mesh_buffer_limits(3, 300, 300 * 4 - 1).is_err());
+        assert!(check_mesh_buffer_limits(3, 300, 300 * 4).is_ok());
     }
 
     fn pollster_block_on<F: std::future::Future>(fut: F) -> F::Output {
