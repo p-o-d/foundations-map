@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 
 use egui::{CornerRadius, Margin, Stroke, Vec2};
-use map_domain::filter::{FilterHit, MapFilterMode};
+use map_domain::filter::{FilterHit, MapFilterMode, TradeHeatmap, TradeHeatmapQuery};
 use map_domain::ids::SectorId;
 use map_domain::universe::Universe;
 use map_domain::view::ViewMode;
@@ -53,6 +53,11 @@ pub struct App {
     /// Cached `filter::matched_sectors` keyed by `(filter_mode, snapshot_revision)`.
     filter_cache_key: Option<(MapFilterMode, u64)>,
     cached_filter_matches: HashMap<SectorId, Vec<FilterHit>>,
+    /// Active ware profitability heat map overlay (mutually exclusive with non-Normal `filter_mode`).
+    active_trade_heatmap: Option<TradeHeatmapQuery>,
+    /// Cached `TradeHeatmap` keyed by `(query, snapshot_revision, galaxy_revision)`.
+    trade_heatmap_cache_key: Option<(TradeHeatmapQuery, u64, u64)>,
+    cached_trade_heatmap: Option<TradeHeatmap>,
     /// Cached `player_sector_id` keyed by `(snapshot_revision, galaxy_revision)`.
     player_sector_cache: PlayerSectorCache,
     /// Tracks whether `GpuScene` / `PreviewGpuScene` offscreen render targets
@@ -189,6 +194,9 @@ impl App {
             applied_mod_profile: None,
             filter_cache_key: None,
             cached_filter_matches: HashMap::new(),
+            active_trade_heatmap: None,
+            trade_heatmap_cache_key: None,
+            cached_trade_heatmap: None,
             player_sector_cache: PlayerSectorCache::default(),
             sector_targets_live: false,
             preview_targets_live: false,
@@ -915,6 +923,13 @@ impl App {
                     self.camera.animate_focus_on(pos);
                 }
             }
+            SearchTarget::TradeHeatmap { ware_id, direction } => {
+                self.active_trade_heatmap = Some(TradeHeatmapQuery { ware_id, direction });
+                self.filter_mode = MapFilterMode::Normal;
+                if matches!(self.view_mode, ViewMode::SectorView { .. }) {
+                    self.view_mode = self.view_mode.clone().close_sector_3d();
+                }
+            }
         }
     }
 }
@@ -1114,6 +1129,7 @@ impl eframe::App for App {
         }
         if let Some(mode) = top_resp.filter_changed_to {
             self.filter_mode = mode;
+            self.active_trade_heatmap = None;
         }
         if top_resp.refresh_clicked {
             self.trigger_refresh();
@@ -1173,6 +1189,11 @@ impl eframe::App for App {
                     }
                     ViewMode::UniverseMap { selected: Some(_) } => {
                         self.view_mode = self.view_mode.clone().deselect_sector();
+                    }
+                    ViewMode::UniverseMap { selected: None }
+                        if self.active_trade_heatmap.is_some() =>
+                    {
+                        self.active_trade_heatmap = None;
                     }
                     _ => {}
                 }
@@ -1247,6 +1268,7 @@ impl eframe::App for App {
                 for (k, &mode) in keys.iter().zip(modes.iter()) {
                     if ui.input(|i| i.key_pressed(*k)) {
                         self.filter_mode = mode;
+                        self.active_trade_heatmap = None;
                     }
                 }
             }
@@ -1447,7 +1469,28 @@ impl eframe::App for App {
                         #[cfg(feature = "profiling")]
                         puffin::profile_scope!("map_view_2d");
                         let world = self.snapshot.as_ref().map(|(_, w)| w);
-                        let active_filter = filter_active.then_some(&self.cached_filter_matches);
+                        let active_trade_heatmap =
+                            if let Some(query) = self.active_trade_heatmap.as_ref() {
+                                let key = (
+                                    query.clone(),
+                                    self.snapshot_revision,
+                                    self.galaxy_revision,
+                                );
+                                if self.trade_heatmap_cache_key.as_ref() != Some(&key) {
+                                    self.cached_trade_heatmap =
+                                        Some(map_domain::filter::compute_trade_heatmap(
+                                            query,
+                                            &self.universe,
+                                            world,
+                                        ));
+                                    self.trade_heatmap_cache_key = Some(key);
+                                }
+                                self.cached_trade_heatmap.as_ref()
+                            } else {
+                                None
+                            };
+                        let active_filter = (active_trade_heatmap.is_none() && filter_active)
+                            .then_some(&self.cached_filter_matches);
                         let mvr = self.map_view.show(
                             ui,
                             &self.universe,
@@ -1457,11 +1500,21 @@ impl eframe::App for App {
                             player_sector,
                             self.filter_mode,
                             active_filter,
+                            active_trade_heatmap,
                             &self.settings,
                         );
                         let mut post_render_mutated = false;
                         if mvr.clear_filter_clicked {
                             self.filter_mode = MapFilterMode::Normal;
+                            post_render_mutated = true;
+                        }
+                        if mvr.clear_trade_heatmap_clicked {
+                            self.active_trade_heatmap = None;
+                            post_render_mutated = true;
+                        } else if mvr.toggle_trade_heatmap_direction
+                            && let Some(query) = self.active_trade_heatmap.as_ref()
+                        {
+                            self.active_trade_heatmap = Some(query.toggled());
                             post_render_mutated = true;
                         }
                         if let Some(sector_id) = mvr.double_clicked_sector {

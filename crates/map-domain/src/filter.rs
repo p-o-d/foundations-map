@@ -9,8 +9,8 @@ use std::collections::HashMap;
 
 use crate::ids::SectorId;
 use crate::resources::{SectorResource, combine_resources};
-use crate::universe::Universe;
-use crate::world::{EntityId, LiveObjectKind, World};
+use crate::universe::{Universe, WarePrice};
+use crate::world::{DealEvaluation, EntityId, LiveObjectKind, TradeDirection, World};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MapFilterMode {
@@ -130,6 +130,213 @@ pub fn matched_sectors(
         });
     }
     out
+}
+
+/// Active ware profitability heat map query for the 2D universe map.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TradeHeatmapQuery {
+    /// Canonical lowercase ware ID (e.g. `"energycells"`, `"hullparts"`).
+    pub ware_id: String,
+    /// Station-side offer direction:
+    /// - `TradeDirection::Sell` = stations SELLING the ware (player wants to BUY cheap).
+    /// - `TradeDirection::Buy`  = stations BUYING the ware (player wants to SELL high).
+    pub direction: TradeDirection,
+}
+
+impl TradeHeatmapQuery {
+    pub fn toggled(&self) -> Self {
+        Self {
+            ware_id: self.ware_id.clone(),
+            direction: match self.direction {
+                TradeDirection::Buy => TradeDirection::Sell,
+                TradeDirection::Sell => TradeDirection::Buy,
+            },
+        }
+    }
+}
+
+/// One matching station/resupplier offer inside a sector for a `TradeHeatmap`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SectorHeatmapOffer {
+    pub entity_id: EntityId,
+    pub price_cents: i64,
+    pub amount: i64,
+    pub is_supply: bool,
+    pub eval: Option<DealEvaluation>,
+}
+
+/// Aggregated profitability summary for one sector in a `TradeHeatmap`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SectorTradeHeatmap {
+    pub sector_id: SectorId,
+    /// Most profitable matching offer in this sector for the player.
+    pub best_offer: SectorHeatmapOffer,
+    /// Total tradable volume across all matching offers in this sector.
+    pub total_amount: i64,
+    /// Total number of matching offers in this sector.
+    pub offer_count: usize,
+    /// Up to 5 best offers in this sector sorted best-first (for hover tooltips).
+    pub top_offers: Vec<SectorHeatmapOffer>,
+}
+
+/// Galaxy-wide profitability heat map for a single `(ware_id, direction)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TradeHeatmap {
+    pub query: TradeHeatmapQuery,
+    pub ware_price: Option<WarePrice>,
+    pub sectors: HashMap<SectorId, SectorTradeHeatmap>,
+    /// Galaxy-wide best (most profitable for player) unit price in centi-credits.
+    pub best_price_cents: Option<i64>,
+    /// Galaxy-wide worst unit price in centi-credits.
+    pub worst_price_cents: Option<i64>,
+    pub total_offers: usize,
+    pub total_volume: i64,
+}
+
+impl TradeHeatmap {
+    /// Normalized heat value in `[-1.0, +1.0]` for coloring a sector hex:
+    /// `+1.0` = best player deal (bright emerald), `0.0` = average (gold),
+    /// `-1.0` = worst player deal (crimson).
+    ///
+    /// Uses `DealEvaluation::deal_score` when the ware has a non-flat reference
+    /// `[min, average, max]` price band; falls back to relative galaxy spread
+    /// across `worst_price_cents..best_price_cents` when no band is available.
+    pub fn normalized_heat(&self, entry: &SectorTradeHeatmap) -> f32 {
+        let has_non_flat_band = self
+            .ware_price
+            .is_some_and(|wp| wp.average > 0 && wp.max > wp.min);
+        if has_non_flat_band && let Some(ev) = entry.best_offer.eval {
+            return (ev.deal_score as f32).clamp(-1.0, 1.0);
+        }
+        if let (Some(best), Some(worst)) = (self.best_price_cents, self.worst_price_cents)
+            && best != worst
+        {
+            let span = (best - worst) as f64;
+            let t = ((entry.best_offer.price_cents - worst) as f64 / span).clamp(0.0, 1.0);
+            return (t * 2.0 - 1.0) as f32;
+        }
+        0.0
+    }
+}
+
+/// Compute a galaxy-wide profitability heat map for `query`.
+///
+/// Only includes live (non-wreck) entities with positive tradable `amount > 0`.
+pub fn compute_trade_heatmap(
+    query: &TradeHeatmapQuery,
+    universe: &Universe,
+    world: Option<&World>,
+) -> TradeHeatmap {
+    let ware_lc = query.ware_id.to_lowercase();
+    let ware_price = universe
+        .ware_prices
+        .get(&query.ware_id)
+        .or_else(|| universe.ware_prices.get(&ware_lc))
+        .copied();
+
+    let mut by_sector: HashMap<SectorId, Vec<SectorHeatmapOffer>> = HashMap::new();
+    let mut total_offers: usize = 0;
+    let mut total_volume: i64 = 0;
+
+    if let Some(world) = world {
+        for (&eid, offers) in &world.trade_offers {
+            if world.wreck_entities.contains(&eid) {
+                continue;
+            }
+            let Some(&sector_id) = world.sectors.get(&eid) else {
+                continue;
+            };
+            for offer in offers {
+                if offer.amount <= 0
+                    || offer.direction != query.direction
+                    || !offer.ware_id.eq_ignore_ascii_case(&ware_lc)
+                {
+                    continue;
+                }
+                let eval = ware_price.and_then(|wp| offer.evaluate(wp));
+                total_offers += 1;
+                total_volume = total_volume.saturating_add(offer.amount);
+                by_sector
+                    .entry(sector_id)
+                    .or_default()
+                    .push(SectorHeatmapOffer {
+                        entity_id: eid,
+                        price_cents: offer.price_cents,
+                        amount: offer.amount,
+                        is_supply: offer.is_supply,
+                        eval,
+                    });
+            }
+        }
+    }
+
+    let cmp_best_first = |a: &SectorHeatmapOffer, b: &SectorHeatmapOffer| {
+        let price_ord = match query.direction {
+            // Player buys from selling stations: lower price is better.
+            TradeDirection::Sell => a.price_cents.cmp(&b.price_cents),
+            // Player sells to buying stations: higher price is better.
+            TradeDirection::Buy => b.price_cents.cmp(&a.price_cents),
+        };
+        price_ord
+            .then_with(|| b.amount.cmp(&a.amount))
+            .then_with(|| a.entity_id.cmp(&b.entity_id))
+            .then_with(|| a.is_supply.cmp(&b.is_supply))
+    };
+
+    let mut sectors: HashMap<SectorId, SectorTradeHeatmap> =
+        HashMap::with_capacity(by_sector.len());
+    let mut best_price_cents: Option<i64> = None;
+    let mut worst_price_cents: Option<i64> = None;
+
+    for (sector_id, mut list) in by_sector {
+        list.sort_by(cmp_best_first);
+        let offer_count = list.len();
+        let sector_volume = list
+            .iter()
+            .fold(0i64, |acc, o| acc.saturating_add(o.amount));
+        let best_offer = list[0].clone();
+        let worst_in_sector = list[list.len() - 1].price_cents;
+
+        best_price_cents = Some(match best_price_cents {
+            None => best_offer.price_cents,
+            Some(cur) => match query.direction {
+                TradeDirection::Sell => cur.min(best_offer.price_cents),
+                TradeDirection::Buy => cur.max(best_offer.price_cents),
+            },
+        });
+        worst_price_cents = Some(match worst_price_cents {
+            None => worst_in_sector,
+            Some(cur) => match query.direction {
+                TradeDirection::Sell => cur.max(worst_in_sector),
+                TradeDirection::Buy => cur.min(worst_in_sector),
+            },
+        });
+
+        list.truncate(5);
+        sectors.insert(
+            sector_id,
+            SectorTradeHeatmap {
+                sector_id,
+                best_offer,
+                total_amount: sector_volume,
+                offer_count,
+                top_offers: list,
+            },
+        );
+    }
+
+    TradeHeatmap {
+        query: TradeHeatmapQuery {
+            ware_id: ware_lc,
+            direction: query.direction,
+        },
+        ware_price,
+        sectors,
+        best_price_cents,
+        worst_price_cents,
+        total_offers,
+        total_volume,
+    }
 }
 
 #[cfg(test)]
@@ -335,5 +542,174 @@ mod tests {
             free[&SectorId(1)],
             vec![FilterHit::Entity(501), FilterHit::Entity(502)]
         );
+    }
+
+    #[test]
+    fn compute_trade_heatmap_ranks_best_sector_deals_for_buy_and_sell() {
+        use crate::universe::WarePrice;
+        use crate::world::{DealTier, TradeOffer};
+
+        let mut u = uni();
+        u.ware_prices.insert(
+            "energycells".into(),
+            WarePrice {
+                min: 10,
+                average: 16,
+                max: 22,
+            },
+        );
+
+        let mut w = World::new();
+        // Sector 1: cheap seller (11 Cr) + expensive seller (21 Cr) + wrecked seller (10 Cr)
+        for &(id, sec, wreck) in &[
+            (10u64, SectorId(1), false),
+            (11u64, SectorId(1), false),
+            (12u64, SectorId(1), true),
+            (20u64, SectorId(2), false),
+        ] {
+            w.insert_entity(
+                id,
+                "Station".into(),
+                LiveObjectKind::Station,
+                None,
+                Vec3::ZERO,
+                sec,
+                None,
+                None,
+            );
+            if wreck {
+                w.wreck_entities.insert(id);
+            }
+        }
+        w.trade_offers.insert(
+            10,
+            vec![TradeOffer {
+                ware_id: "energycells".into(),
+                direction: TradeDirection::Sell,
+                price_cents: 1100,
+                amount: 500,
+                is_supply: false,
+            }],
+        );
+        w.trade_offers.insert(
+            11,
+            vec![TradeOffer {
+                ware_id: "energycells".into(),
+                direction: TradeDirection::Sell,
+                price_cents: 2100,
+                amount: 1200,
+                is_supply: false,
+            }],
+        );
+        w.trade_offers.insert(
+            12,
+            vec![TradeOffer {
+                ware_id: "energycells".into(),
+                direction: TradeDirection::Sell,
+                price_cents: 1000,
+                amount: 9999,
+                is_supply: false,
+            }],
+        );
+        w.trade_offers.insert(
+            20,
+            vec![
+                TradeOffer {
+                    ware_id: "energycells".into(),
+                    direction: TradeDirection::Sell,
+                    price_cents: 2200,
+                    amount: 300,
+                    is_supply: false,
+                },
+                TradeOffer {
+                    ware_id: "energycells".into(),
+                    direction: TradeDirection::Buy,
+                    price_cents: 2200,
+                    amount: 800,
+                    is_supply: false,
+                },
+            ],
+        );
+
+        // Player wants to BUY (stations SELLING)
+        let sell_map = compute_trade_heatmap(
+            &TradeHeatmapQuery {
+                ware_id: "EnergyCells".into(),
+                direction: TradeDirection::Sell,
+            },
+            &u,
+            Some(&w),
+        );
+        assert_eq!(sell_map.sectors.len(), 2);
+        assert_eq!(sell_map.total_offers, 3);
+        assert_eq!(sell_map.total_volume, 2000);
+        assert_eq!(sell_map.best_price_cents, Some(1100));
+        assert_eq!(sell_map.worst_price_cents, Some(2200));
+
+        let s1 = &sell_map.sectors[&SectorId(1)];
+        assert_eq!(s1.best_offer.entity_id, 10);
+        assert_eq!(s1.best_offer.price_cents, 1100);
+        assert_eq!(s1.total_amount, 1700);
+        assert_eq!(s1.offer_count, 2);
+        assert_eq!(s1.best_offer.eval.unwrap().tier, DealTier::Great);
+        assert!(sell_map.normalized_heat(s1) > 0.8);
+
+        let s2 = &sell_map.sectors[&SectorId(2)];
+        assert_eq!(s2.best_offer.price_cents, 2200);
+        assert_eq!(s2.best_offer.eval.unwrap().tier, DealTier::Poor);
+        assert!((sell_map.normalized_heat(s2) + 1.0).abs() < 1e-5);
+
+        // Toggle to BUY (player wants to SELL to buying stations)
+        let buy_map = compute_trade_heatmap(&sell_map.query.toggled(), &u, Some(&w));
+        assert_eq!(buy_map.sectors.len(), 1);
+        let b2 = &buy_map.sectors[&SectorId(2)];
+        assert_eq!(b2.best_offer.price_cents, 2200);
+        assert_eq!(b2.best_offer.eval.unwrap().tier, DealTier::Great);
+        assert!((buy_map.normalized_heat(b2) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn normalized_heat_falls_back_to_galaxy_spread_when_ware_price_missing() {
+        use crate::world::TradeOffer;
+
+        let u = uni();
+        let mut w = World::new();
+        for &(id, sec, price) in &[
+            (1u64, SectorId(1), 1000i64),
+            (2u64, SectorId(2), 2000i64),
+            (3u64, SectorId(3), 3000i64),
+        ] {
+            w.insert_entity(
+                id,
+                "St".into(),
+                LiveObjectKind::Station,
+                None,
+                Vec3::ZERO,
+                sec,
+                None,
+                None,
+            );
+            w.trade_offers.insert(
+                id,
+                vec![TradeOffer {
+                    ware_id: "modware".into(),
+                    direction: TradeDirection::Buy,
+                    price_cents: price,
+                    amount: 10,
+                    is_supply: false,
+                }],
+            );
+        }
+        let hm = compute_trade_heatmap(
+            &TradeHeatmapQuery {
+                ware_id: "modware".into(),
+                direction: TradeDirection::Buy,
+            },
+            &u,
+            Some(&w),
+        );
+        assert!((hm.normalized_heat(&hm.sectors[&SectorId(3)]) - 1.0).abs() < 1e-5);
+        assert!(hm.normalized_heat(&hm.sectors[&SectorId(2)]).abs() < 1e-5);
+        assert!((hm.normalized_heat(&hm.sectors[&SectorId(1)]) + 1.0).abs() < 1e-5);
     }
 }

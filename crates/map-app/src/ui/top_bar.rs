@@ -13,8 +13,20 @@ use crate::theme;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchTarget {
     Sector(SectorId),
-    StaticObject { sector: SectorId, obj: ObjectId },
-    LiveEntity { sector: SectorId, entity: EntityId },
+    StaticObject {
+        sector: SectorId,
+        obj: ObjectId,
+    },
+    LiveEntity {
+        sector: SectorId,
+        entity: EntityId,
+    },
+    /// Open a 2D galaxy profitability heat map for a ware (`Sell` = stations
+    /// selling so player can buy; `Buy` = stations buying so player can sell).
+    TradeHeatmap {
+        ware_id: String,
+        direction: TradeDirection,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -323,8 +335,11 @@ pub fn search_universe(
     hits
 }
 
-/// Match ware names/IDs against live station trade offers and return the best
-/// Sellers (lowest price first) and Buyers (highest price first).
+/// Match ware names/IDs against live station trade offers and return:
+/// 1. Two profitability heat map prompt options per matched ware (Buy & Sell),
+///    ranked ahead of individual station offers so searching a good immediately
+///    prompts Buy vs Sell heat map selection.
+/// 2. Individual best Sellers (lowest price first) and Buyers (highest price first).
 fn search_ware_trades(q: &str, universe: &Universe, world: &World) -> Vec<SearchHit> {
     if q.len() < 2 || world.trade_offers.is_empty() {
         return Vec::new();
@@ -342,8 +357,20 @@ fn search_ware_trades(q: &str, universe: &Universe, world: &World) -> Vec<Search
         offer: &'a TradeOffer,
     }
 
+    struct WareHeatmapSummary {
+        ware_id: String,
+        ware_name: String,
+        score: u8,
+        sell_sectors: std::collections::HashSet<SectorId>,
+        best_sell_price_cents: Option<i64>,
+        buy_sectors: std::collections::HashSet<SectorId>,
+        best_buy_price_cents: Option<i64>,
+    }
+
     let mut sells: Vec<TradeCandidate<'_>> = Vec::new();
     let mut buys: Vec<TradeCandidate<'_>> = Vec::new();
+    let mut ware_summaries: std::collections::HashMap<String, WareHeatmapSummary> =
+        std::collections::HashMap::new();
 
     for (&eid, offers) in &world.trade_offers {
         if world.wreck_entities.contains(&eid) {
@@ -377,6 +404,38 @@ fn search_ware_trades(q: &str, universe: &Universe, world: &World) -> Vec<Search
                 continue;
             }
 
+            let summary =
+                ware_summaries
+                    .entry(id_lc.clone())
+                    .or_insert_with(|| WareHeatmapSummary {
+                        ware_id: id_lc,
+                        ware_name: ware_display.clone(),
+                        score,
+                        sell_sectors: std::collections::HashSet::new(),
+                        best_sell_price_cents: None,
+                        buy_sectors: std::collections::HashSet::new(),
+                        best_buy_price_cents: None,
+                    });
+            summary.score = summary.score.max(score);
+            match offer.direction {
+                TradeDirection::Sell => {
+                    summary.sell_sectors.insert(sector_id);
+                    summary.best_sell_price_cents = Some(
+                        summary
+                            .best_sell_price_cents
+                            .map_or(offer.price_cents, |cur| cur.min(offer.price_cents)),
+                    );
+                }
+                TradeDirection::Buy => {
+                    summary.buy_sectors.insert(sector_id);
+                    summary.best_buy_price_cents = Some(
+                        summary
+                            .best_buy_price_cents
+                            .map_or(offer.price_cents, |cur| cur.max(offer.price_cents)),
+                    );
+                }
+            }
+
             let cand = TradeCandidate {
                 score,
                 eid,
@@ -408,8 +467,104 @@ fn search_ware_trades(q: &str, universe: &Universe, world: &World) -> Vec<Search
             .then_with(|| a.eid.cmp(&b.eid))
     });
 
+    const MAX_WARE_HEATMAPS: usize = 3;
     const MAX_PER_SIDE: usize = 6;
-    let mut out = Vec::with_capacity(MAX_PER_SIDE * 2);
+    let mut out = Vec::with_capacity(MAX_WARE_HEATMAPS * 2 + MAX_PER_SIDE * 2);
+
+    // Emit paired Buy & Sell profitability heat map options for the top matching wares.
+    let mut summaries: Vec<WareHeatmapSummary> = ware_summaries.into_values().collect();
+    summaries.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| {
+                (b.sell_sectors.len() + b.buy_sectors.len())
+                    .cmp(&(a.sell_sectors.len() + a.buy_sectors.len()))
+            })
+            .then_with(|| a.ware_name.cmp(&b.ware_name))
+    });
+
+    let format_best_price =
+        |ware_id: &str, direction: TradeDirection, price_cents: i64| -> String {
+            let probe = TradeOffer {
+                ware_id: ware_id.to_string(),
+                direction,
+                price_cents,
+                amount: 1,
+                is_supply: false,
+            };
+            let price_base = theme::format_credits(probe.price_cr_rounded());
+            let eval = universe
+                .ware_prices
+                .get(ware_id)
+                .copied()
+                .and_then(|wp| probe.evaluate(wp));
+            match eval {
+                Some(ev) => format!(
+                    "{price_base} ({})",
+                    theme::format_signed_pct_rounded(ev.price_delta_pct)
+                ),
+                None => price_base,
+            }
+        };
+
+    let plural_sectors = |n: usize| -> String {
+        if n == 1 {
+            "1 sector".to_string()
+        } else {
+            format!("{n} sectors")
+        }
+    };
+
+    for (idx, s) in summaries.into_iter().take(MAX_WARE_HEATMAPS).enumerate() {
+        // Score +2 above individual station offers of the same match tier, while
+        // staying below exact sector name matches (100).
+        let hm_score = s.score.saturating_add(2).min(98);
+        let base_tie = ((MAX_WARE_HEATMAPS - idx) as i64) * 100;
+
+        let buy_from_sub = if let Some(best) = s.best_sell_price_cents {
+            format!(
+                "Stations selling · {} · best {}",
+                plural_sectors(s.sell_sectors.len()),
+                format_best_price(&s.ware_id, TradeDirection::Sell, best)
+            )
+        } else {
+            "Stations selling · No active sellers".to_string()
+        };
+        out.push(SearchHit {
+            title: format!("Buy {} — Heat Map", s.ware_name),
+            subtitle: buy_from_sub,
+            badge: "BUY MAP",
+            accent: theme::WARN_AMBER,
+            target: SearchTarget::TradeHeatmap {
+                ware_id: s.ware_id.clone(),
+                direction: TradeDirection::Sell,
+            },
+            score: hm_score,
+            rank_tie: base_tie + 2,
+        });
+
+        let sell_to_sub = if let Some(best) = s.best_buy_price_cents {
+            format!(
+                "Stations buying · {} · best {}",
+                plural_sectors(s.buy_sectors.len()),
+                format_best_price(&s.ware_id, TradeDirection::Buy, best)
+            )
+        } else {
+            "Stations buying · No active buyers".to_string()
+        };
+        out.push(SearchHit {
+            title: format!("Sell {} — Heat Map", s.ware_name),
+            subtitle: sell_to_sub,
+            badge: "SELL MAP",
+            accent: theme::SUCCESS_GREEN,
+            target: SearchTarget::TradeHeatmap {
+                ware_id: s.ware_id,
+                direction: TradeDirection::Buy,
+            },
+            score: hm_score,
+            rank_tie: base_tie + 1,
+        });
+    }
 
     let make_hit = |c: TradeCandidate<'_>, rank_tie: i64| -> SearchHit {
         let station = crate::colors::resolve_entity_label_without_code(world, universe, c.eid);
@@ -1898,7 +2053,33 @@ mod tests {
         );
 
         let hits = search_universe("hull parts", &u, Some(&w), 10);
-        assert_eq!(hits.len(), 3);
+        // 2 heat map prompts (Buy & Sell) + 3 live station offers = 5 hits
+        assert_eq!(hits.len(), 5);
+        // First two hits prompt the user with Buy & Sell heat map options
+        assert_eq!(hits[0].badge, "BUY MAP");
+        assert_eq!(
+            hits[0].target,
+            SearchTarget::TradeHeatmap {
+                ware_id: "hullparts".into(),
+                direction: TradeDirection::Sell,
+            }
+        );
+        assert!(hits[0].title.contains("Buy Hull Parts"));
+        assert!(hits[0].subtitle.contains("1 sector"));
+        assert!(hits[0].subtitle.contains("180 Cr (-14%)"));
+
+        assert_eq!(hits[1].badge, "SELL MAP");
+        assert_eq!(
+            hits[1].target,
+            SearchTarget::TradeHeatmap {
+                ware_id: "hullparts".into(),
+                direction: TradeDirection::Buy,
+            }
+        );
+        assert!(hits[1].title.contains("Sell Hull Parts"));
+        assert!(hits[1].subtitle.contains("1 sector"));
+        assert!(hits[1].subtitle.contains("265 Cr (+27%)"));
+
         // Cheapest seller ranks above pricier seller
         let sell_targets: Vec<EntityId> = hits
             .iter()
@@ -1936,7 +2117,7 @@ mod tests {
         assert!(buy_hit.subtitle.contains("3,000 req"));
         assert!(buy_hit.subtitle.contains("Argon Prime"));
 
-        // Ware without reference price omits the percentage delta cleanly
+        // Ware without reference price omits the percentage delta cleanly (2 map prompts + 1 offer)
         u.ware_names
             .insert("unpricedware".into(), "Unpriced Ware".into());
         w.trade_offers.entry(10).or_default().push(TradeOffer {
@@ -1947,9 +2128,19 @@ mod tests {
             is_supply: false,
         });
         let unpriced_hits = search_universe("unpriced ware", &u, Some(&w), 10);
-        assert_eq!(unpriced_hits.len(), 1);
+        assert_eq!(unpriced_hits.len(), 3);
+        assert_eq!(unpriced_hits[0].badge, "BUY MAP");
         assert_eq!(
             unpriced_hits[0].subtitle,
+            "Stations selling · 1 sector · best 120 Cr"
+        );
+        assert_eq!(unpriced_hits[1].badge, "SELL MAP");
+        assert_eq!(
+            unpriced_hits[1].subtitle,
+            "Stations buying · No active buyers"
+        );
+        assert_eq!(
+            unpriced_hits[2].subtitle,
             "Unpriced Ware · 120 Cr · 55 avail · Argon Prime"
         );
     }

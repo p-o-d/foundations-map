@@ -3,11 +3,11 @@ use std::sync::Arc;
 
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Stroke, Vec2};
 use glam::Vec2 as GVec2;
-use map_domain::filter::{FilterHit, MapFilterMode};
+use map_domain::filter::{FilterHit, MapFilterMode, SectorTradeHeatmap, TradeHeatmap};
 use map_domain::ids::{ClusterId, FactionId, SectorId};
 use map_domain::resources::ResourceTier;
 use map_domain::universe::{GateType, Universe};
-use map_domain::world::{LiveObjectKind, World};
+use map_domain::world::{LiveObjectKind, TradeDirection, World};
 
 use crate::settings::AppSettings;
 use crate::theme;
@@ -497,6 +497,162 @@ fn filter_tooltip_ui(
                 .size(10.5)
                 .color(theme::TEXT_MUTED),
         );
+    }
+}
+
+fn heatmap_tooltip_ui(
+    ui: &mut egui::Ui,
+    sector_name: &str,
+    heatmap: &TradeHeatmap,
+    entry: Option<&SectorTradeHeatmap>,
+    universe: &Universe,
+    world: Option<&World>,
+) {
+    let ware_name = crate::colors::resolve_ware_name(universe, &heatmap.query.ware_id);
+    let (action_verb, qty_verb, qty_short) = match heatmap.query.direction {
+        TradeDirection::Sell => ("selling", "Available", "avail"),
+        TradeDirection::Buy => ("buying", "Required", "req"),
+    };
+
+    ui.label(
+        egui::RichText::new(sector_name)
+            .size(13.0)
+            .strong()
+            .color(theme::TEXT_PRIMARY),
+    );
+
+    let Some(entry) = entry else {
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new(format!("No stations {action_verb} {ware_name} here"))
+                .size(11.0)
+                .color(theme::TEXT_MUTED),
+        );
+        return;
+    };
+
+    let best = &entry.best_offer;
+    let heat = heatmap.normalized_heat(entry);
+    let heat_col = theme::heatmap_color(heat);
+    let best_col = best
+        .eval
+        .map(|ev| theme::deal_tier_color(ev.tier))
+        .unwrap_or(heat_col);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(
+            egui::RichText::new(format!("Best {ware_name}:"))
+                .size(11.5)
+                .color(theme::TEXT_SECONDARY),
+        );
+        ui.label(
+            egui::RichText::new(theme::format_credits_exact(best.price_cents))
+                .size(11.5)
+                .monospace()
+                .strong()
+                .color(best_col),
+        );
+        if let Some(ev) = best.eval {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} · {} {}",
+                    theme::format_signed_pct_tenths(ev.price_delta_pct),
+                    theme::deal_tier_glyph(ev.tier),
+                    theme::deal_tier_label(ev.tier),
+                ))
+                .size(10.5)
+                .monospace()
+                .strong()
+                .color(best_col),
+            );
+        }
+    });
+
+    if let Some(wp) = heatmap.ware_price.filter(|wp| wp.average > 0) {
+        ui.label(
+            egui::RichText::new(format!(
+                "Ref: Min {} · Avg {} · Max {} Cr",
+                theme::fmt_thousands(wp.min),
+                theme::fmt_thousands(wp.average),
+                theme::fmt_thousands(wp.max),
+            ))
+            .size(10.0)
+            .monospace()
+            .color(theme::TEXT_MUTED),
+        );
+    }
+
+    let station_word = if entry.offer_count == 1 {
+        "offer"
+    } else {
+        "offers"
+    };
+    ui.label(
+        egui::RichText::new(format!(
+            "{qty_verb}: {} across {} {station_word}",
+            theme::fmt_thousands(entry.total_amount.max(0) as u64),
+            entry.offer_count,
+        ))
+        .size(10.5)
+        .color(theme::TEXT_SECONDARY),
+    );
+
+    if let Some(world) = world {
+        ui.separator();
+        for offer in &entry.top_offers {
+            let station =
+                crate::colors::resolve_entity_label_without_code(world, universe, offer.entity_id);
+            let price_rounded = (offer.price_cents as f64 / 100.0).round() as i64;
+            let row_col = offer
+                .eval
+                .map(|ev| theme::deal_tier_color(ev.tier))
+                .unwrap_or(theme::TEXT_PRIMARY);
+            let delta = offer
+                .eval
+                .map(|ev| {
+                    format!(
+                        " ({})",
+                        theme::format_signed_pct_rounded(ev.price_delta_pct)
+                    )
+                })
+                .unwrap_or_default();
+            let sup = if offer.is_supply { " [SUP]" } else { "" };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    egui::RichText::new(format!("{station}{sup}"))
+                        .size(11.0)
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.label(
+                    egui::RichText::new(format!("{}{delta}", theme::format_credits(price_rounded)))
+                        .size(10.5)
+                        .monospace()
+                        .strong()
+                        .color(row_col),
+                );
+                ui.label(
+                    egui::RichText::new(format!(
+                        "· {} {qty_short}",
+                        theme::fmt_thousands(offer.amount.max(0) as u64)
+                    ))
+                    .size(10.0)
+                    .monospace()
+                    .color(theme::TEXT_MUTED),
+                );
+            });
+        }
+        if entry.offer_count > entry.top_offers.len() {
+            ui.label(
+                egui::RichText::new(format!(
+                    "+{} more {station_word} in sector",
+                    entry.offer_count - entry.top_offers.len()
+                ))
+                .size(10.0)
+                .color(theme::TEXT_MUTED),
+            );
+        }
     }
 }
 
@@ -1731,6 +1887,7 @@ impl MapView {
         player_sector: Option<SectorId>,
         filter_mode: MapFilterMode,
         filter: Option<&HashMap<SectorId, Vec<FilterHit>>>,
+        trade_heatmap: Option<&TradeHeatmap>,
         settings: &AppSettings,
     ) -> MapViewResponse {
         let avail = ui.available_size();
@@ -1831,6 +1988,8 @@ impl MapView {
                 double_clicked_sector: None,
                 clicked_empty: false,
                 clear_filter_clicked: false,
+                toggle_trade_heatmap_direction: false,
+                clear_trade_heatmap_clicked: false,
                 response,
             };
         }
@@ -2028,6 +2187,7 @@ impl MapView {
         }
 
         // ── 4a. Sector Hexagons & Specular Bevels ─────────────────────────
+        let heatmap_active = trade_heatmap.is_some();
         for (sector, &(_, screen_pos, sec_r)) in universe.sectors.iter().zip(sector_screens.iter())
         {
             if !rect.expand(sec_r + 60.0).contains(screen_pos) {
@@ -2036,12 +2196,24 @@ impl MapView {
             let is_selected = selected == Some(sector.id);
             let is_hovered = hovered_sector == Some(sector.id);
             let is_player_here = player_sector == Some(sector.id);
-            let filtered_out = filter.map(|f| !f.contains_key(&sector.id)).unwrap_or(false);
-            let is_filter_match = filter.is_some() && !filtered_out;
+            let heatmap_hit = trade_heatmap.and_then(|hm| {
+                hm.sectors.get(&sector.id).map(|entry| {
+                    let heat = hm.normalized_heat(entry);
+                    (entry, heat, theme::heatmap_color(heat))
+                })
+            });
+            let filtered_out = if heatmap_active {
+                heatmap_hit.is_none()
+            } else {
+                filter.map(|f| !f.contains_key(&sector.id)).unwrap_or(false)
+            };
+            let is_filter_match = !heatmap_active && filter.is_some() && !filtered_out;
 
-            // Preserve faction or filter fill even when selected!
+            // Preserve faction, heatmap, or filter fill even when selected!
             let fill_color = if filtered_out {
-                Color32::from_rgba_unmultiplied(20, 26, 38, 130)
+                Color32::from_rgba_unmultiplied(18, 24, 34, 128)
+            } else if let Some((_, _, heat_col)) = heatmap_hit {
+                theme::with_alpha(heat_col, if is_hovered { 215 } else { 170 })
             } else if is_filter_match {
                 theme::with_alpha(theme::FILTER_MATCH, if is_hovered { 185 } else { 145 })
             } else if let Some(fid) = sector.faction {
@@ -2061,6 +2233,8 @@ impl MapView {
                 (theme::SELECTION, 2.4)
             } else if is_hovered {
                 (theme::ACCENT, 2.0)
+            } else if let Some((_, _, heat_col)) = heatmap_hit {
+                (heat_col, 1.9)
             } else if is_filter_match {
                 (theme::FILTER_MATCH, 1.8)
             } else if filtered_out {
@@ -2074,7 +2248,7 @@ impl MapView {
                 (theme::BORDER, (sec_r * 0.07).clamp(0.75, 1.1))
             };
 
-            // Outer glow ring for selected, filter-matched, or player sector
+            // Outer glow ring for selected, player, or top-tier profitable sector
             if is_selected {
                 let outer_r = sec_r + (sec_r * 0.22).clamp(2.0, 4.5);
                 painter.add(egui::Shape::convex_polygon(
@@ -2088,6 +2262,15 @@ impl MapView {
                     hex_polygon(screen_pos, outer_r),
                     theme::with_alpha(theme::PLAYER_CYAN, 26),
                     Stroke::new(1.4, theme::with_alpha(theme::PLAYER_CYAN, 210)),
+                ));
+            } else if let Some((_, heat, heat_col)) = heatmap_hit
+                && heat >= 0.50
+            {
+                let outer_r = sec_r + (sec_r * 0.20).clamp(1.8, 3.8);
+                painter.add(egui::Shape::convex_polygon(
+                    hex_polygon(screen_pos, outer_r),
+                    theme::with_alpha(heat_col, 24),
+                    Stroke::new(1.2, theme::with_alpha(heat_col, 160)),
                 ));
             }
 
@@ -2205,8 +2388,18 @@ impl MapView {
             let is_selected = selected == Some(sector.id);
             let is_hovered = hovered_sector == Some(sector.id);
             let is_player_here = player_sector == Some(sector.id);
-            let filtered_out = filter.map(|f| !f.contains_key(&sector.id)).unwrap_or(false);
-            let is_filter_match = filter.is_some() && !filtered_out;
+            let heatmap_hit = trade_heatmap.and_then(|hm| {
+                hm.sectors.get(&sector.id).map(|entry| {
+                    let heat = hm.normalized_heat(entry);
+                    (entry, heat, theme::heatmap_color(heat))
+                })
+            });
+            let filtered_out = if heatmap_active {
+                heatmap_hit.is_none()
+            } else {
+                filter.map(|f| !f.contains_key(&sector.id)).unwrap_or(false)
+            };
+            let is_filter_match = (heatmap_active || filter.is_some()) && !filtered_out;
 
             // Player indicator dot at top vertex of player's current sector
             if is_player_here {
@@ -2271,6 +2464,34 @@ impl MapView {
                 painter.galley(pill_rect.min + Vec2::new(3.0, 1.0), galley, label_col);
             }
 
+            // Inline profitability delta / price micro-pill centered inside matching heatmap hexes
+            if let Some((entry, _, heat_col)) = heatmap_hit
+                && (sec_r >= 22.0 || is_hovered || is_selected)
+            {
+                let chip_txt = if let Some(ev) = entry.best_offer.eval {
+                    theme::format_signed_pct_rounded(ev.price_delta_pct)
+                } else {
+                    let rounded = (entry.best_offer.price_cents as f64 / 100.0).round() as i64;
+                    theme::format_credits(rounded)
+                };
+                let chip_font = FontId::monospace((sec_r * 0.34).clamp(8.5, 11.0));
+                let chip_galley = painter.layout_no_wrap(chip_txt, chip_font, heat_col);
+                let chip_sz = chip_galley.size() + Vec2::new(7.0, 3.0);
+                let chip_rect = Rect::from_center_size(screen_pos, chip_sz);
+                painter.rect_filled(
+                    chip_rect,
+                    CornerRadius::same(4),
+                    theme::with_alpha(theme::BG_VOID, 212),
+                );
+                painter.rect_stroke(
+                    chip_rect,
+                    CornerRadius::same(4),
+                    Stroke::new(0.8, theme::with_alpha(heat_col, 165)),
+                    egui::StrokeKind::Inside,
+                );
+                painter.galley(chip_rect.min + Vec2::new(3.5, 1.5), chip_galley, heat_col);
+            }
+
             // Cached count badges (collision-free spacing, LOD at low zoom, hidden on filtered-out hexes)
             if settings.show_map_badges
                 && (!filtered_out || is_selected || is_hovered)
@@ -2305,12 +2526,23 @@ impl MapView {
         // ── 4b. Crisp Subtle Radial Edge Vignette around 2D Canvas ───────
         draw_canvas_vignette(&painter, rect);
 
-        // ── 5. Hover Tooltip (Filter Mode OR Rich Normal Mode) ────────────
+        // ── 5. Hover Tooltip (Heatmap OR Filter Mode OR Rich Normal Mode) ─
         if let Some(hid) = hovered_sector
             && let Some(sec) = universe.sector(hid)
         {
             let layer = ui.layer_id();
-            if let Some(hits) = filter.and_then(|f| f.get(&hid)) {
+            if let Some(hm) = trade_heatmap {
+                egui::Tooltip::always_open(
+                    ui.ctx().clone(),
+                    layer,
+                    egui::Id::unique("sector_heatmap_tip"),
+                    egui::PopupAnchor::Pointer,
+                )
+                .at_pointer()
+                .show(|ui| {
+                    heatmap_tooltip_ui(ui, &sec.name, hm, hm.sectors.get(&hid), universe, world);
+                });
+            } else if let Some(hits) = filter.and_then(|f| f.get(&hid)) {
                 egui::Tooltip::always_open(
                     ui.ctx().clone(),
                     layer,
@@ -2369,11 +2601,144 @@ impl MapView {
 
         // ── 7. Floating Translucent Map HUD Overlays ──────────────────────
         let mut clear_filter_clicked = false;
+        let mut toggle_trade_heatmap_direction = false;
+        let mut clear_trade_heatmap_clicked = false;
         let mut hud_button_clicked = false;
         let mut hud_rects: Vec<Rect> = Vec::with_capacity(3);
 
-        // Active Filter Banner (top-center of map)
-        if let Some(fmap) = filter {
+        // Active Trade Profitability Heat Map Banner OR Active Filter Banner (top-center)
+        if let Some(hm) = trade_heatmap {
+            let ware_name = crate::colors::resolve_ware_name(universe, &hm.query.ware_id);
+            let (mode_badge, mode_accent, switch_lbl) = match hm.query.direction {
+                TradeDirection::Sell => ("BUY", theme::WARN_AMBER, "⇄ Sell"),
+                TradeDirection::Buy => ("SELL", theme::SUCCESS_GREEN, "⇄ Buy"),
+            };
+            let banner_w = (rect.width() - 28.0).clamp(240.0, 680.0);
+            let show_legend = banner_w >= 460.0;
+            let banner_rect = Rect::from_center_size(
+                Pos2::new(rect.center().x, rect.top() + 26.0),
+                Vec2::new(banner_w, 34.0),
+            );
+            let mut banner_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(banner_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Center)),
+            );
+            let hud_resp = theme::hud_frame().show(&mut banner_ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    theme::pill_badge(ui, mode_badge, mode_accent);
+                    ui.label(
+                        egui::RichText::new(&ware_name)
+                            .size(11.5)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    let sec_word = if hm.sectors.len() == 1 {
+                        "sector"
+                    } else {
+                        "sectors"
+                    };
+                    let stats_txt = if let Some(best_c) = hm.best_price_cents {
+                        let rounded = (best_c as f64 / 100.0).round() as i64;
+                        format!(
+                            "· {} {sec_word} · best {}",
+                            hm.sectors.len(),
+                            theme::format_credits(rounded)
+                        )
+                    } else {
+                        "· 0 sectors".to_string()
+                    };
+                    ui.label(
+                        egui::RichText::new(stats_txt)
+                            .size(10.5)
+                            .monospace()
+                            .color(theme::TEXT_SECONDARY),
+                    );
+
+                    if show_legend {
+                        ui.label(egui::RichText::new("·").color(theme::TEXT_FAINT));
+                        ui.label(
+                            egui::RichText::new("Poor")
+                                .size(9.5)
+                                .color(theme::heatmap_color(-1.0)),
+                        );
+                        let (bar_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(54.0, 7.0), Sense::hover());
+                        const SEGMENTS: usize = 9;
+                        let seg_w = bar_rect.width() / SEGMENTS as f32;
+                        for i in 0..SEGMENTS {
+                            let s = -1.0 + 2.0 * (i as f32 + 0.5) / SEGMENTS as f32;
+                            let seg_r = Rect::from_min_size(
+                                Pos2::new(bar_rect.left() + i as f32 * seg_w, bar_rect.top()),
+                                Vec2::new(seg_w + 0.5, bar_rect.height()),
+                            );
+                            let cr = if i == 0 {
+                                CornerRadius {
+                                    nw: 3,
+                                    sw: 3,
+                                    ne: 0,
+                                    se: 0,
+                                }
+                            } else if i + 1 == SEGMENTS {
+                                CornerRadius {
+                                    nw: 0,
+                                    sw: 0,
+                                    ne: 3,
+                                    se: 3,
+                                }
+                            } else {
+                                CornerRadius::ZERO
+                            };
+                            ui.painter().rect_filled(seg_r, cr, theme::heatmap_color(s));
+                        }
+                        ui.label(
+                            egui::RichText::new("Great")
+                                .size(9.5)
+                                .color(theme::heatmap_color(1.0)),
+                        );
+                    }
+
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(switch_lbl)
+                                    .size(10.5)
+                                    .color(theme::TEXT_PRIMARY),
+                            )
+                            .fill(theme::BG_WIDGET)
+                            .stroke(Stroke::new(1.0, theme::BORDER))
+                            .corner_radius(CornerRadius::same(4))
+                            .min_size(Vec2::new(0.0, 18.0)),
+                        )
+                        .on_hover_text(
+                            "Toggle between Buying (station sells) and Selling (station buys)",
+                        )
+                        .clicked()
+                    {
+                        toggle_trade_heatmap_direction = true;
+                        hud_button_clicked = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Clear").size(10.5).color(theme::ACCENT),
+                            )
+                            .fill(theme::ACCENT_SOFT)
+                            .stroke(Stroke::new(1.0, theme::with_alpha(theme::ACCENT, 120)))
+                            .corner_radius(CornerRadius::same(4))
+                            .min_size(Vec2::new(0.0, 18.0)),
+                        )
+                        .on_hover_text("Exit trade heat map (Esc)")
+                        .clicked()
+                    {
+                        clear_trade_heatmap_clicked = true;
+                        hud_button_clicked = true;
+                    }
+                });
+            });
+            hud_rects.push(hud_resp.response.rect);
+        } else if let Some(fmap) = filter {
             let banner_w = (rect.width() - 28.0).clamp(180.0, 380.0);
             let banner_rect = Rect::from_center_size(
                 Pos2::new(rect.center().x, rect.top() + 26.0),
@@ -2571,6 +2936,8 @@ impl MapView {
             double_clicked_sector,
             clicked_empty: clicked_pos.is_some() && clicked_sector.is_none(),
             clear_filter_clicked,
+            toggle_trade_heatmap_direction,
+            clear_trade_heatmap_clicked,
             response,
         }
     }
@@ -2834,6 +3201,8 @@ pub struct MapViewResponse {
     pub double_clicked_sector: Option<SectorId>,
     pub clicked_empty: bool,
     pub clear_filter_clicked: bool,
+    pub toggle_trade_heatmap_direction: bool,
+    pub clear_trade_heatmap_clicked: bool,
     pub response: Response,
 }
 

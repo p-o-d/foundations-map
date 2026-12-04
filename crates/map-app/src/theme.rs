@@ -273,6 +273,39 @@ pub fn deal_tier_glyph(tier: DealTier) -> &'static str {
     }
 }
 
+/// Smooth 5-stop profitability heat map colour for a normalized deal score in
+/// `[-1.0, +1.0]` (`-1.0` = poor crimson, `0.0` = average warm gold,
+/// `+1.0` = great emerald). Non-finite values fall back to `0.0` (gold).
+pub fn heatmap_color(score: f32) -> Color32 {
+    const STOPS: [(f32, [u8; 3]); 5] = [
+        (-1.0, [220, 68, 72]),  // Poor — crimson
+        (-0.5, [232, 130, 56]), // Low — warm orange
+        (0.0, [218, 188, 74]),  // Average — warm gold
+        (0.5, [66, 204, 152]),  // Good — teal-mint
+        (1.0, [44, 224, 136]),  // Great — vibrant emerald
+    ];
+    let s = if score.is_finite() {
+        score.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    for pair in STOPS.windows(2) {
+        let (x0, c0) = pair[0];
+        let (x1, c1) = pair[1];
+        if s <= x1 {
+            let t = ((s - x0) / (x1 - x0)).clamp(0.0, 1.0);
+            let lerp = |a: u8, b: u8| -> u8 {
+                (a as f32 + (b as f32 - a as f32) * t)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            return Color32::from_rgb(lerp(c0[0], c1[0]), lerp(c0[1], c1[1]), lerp(c0[2], c1[2]));
+        }
+    }
+    let last = STOPS[STOPS.len() - 1].1;
+    Color32::from_rgb(last[0], last[1], last[2])
+}
+
 /// Format a non-negative integer with thousands separators.
 pub fn fmt_thousands(n: u64) -> String {
     let s = n.to_string();
@@ -621,6 +654,11 @@ mod tests {
                     );
                 }
             }
+            let swap_w = ui.fonts_mut(|f| f.glyph_width(&font, '⇄'));
+            assert!(
+                swap_w.is_finite() && swap_w > 0.0,
+                "swap glyph width {swap_w}"
+            );
         });
         out.textures_delta.clear();
     }
@@ -753,5 +791,18 @@ mod tests {
             );
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn heatmap_color_interpolates_crimson_gold_emerald_and_clamps() {
+        let poor = heatmap_color(-1.0);
+        let avg = heatmap_color(0.0);
+        let great = heatmap_color(1.0);
+        assert!(poor.r() > 200 && poor.g() < 100, "poor should be crimson");
+        assert!(avg.r() > 200 && avg.g() > 170, "avg should be warm gold");
+        assert!(great.g() > 210 && great.r() < 80, "great should be emerald");
+        assert_eq!(heatmap_color(-99.0), poor);
+        assert_eq!(heatmap_color(99.0), great);
+        assert_eq!(heatmap_color(f32::NAN), avg);
     }
 }
