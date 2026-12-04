@@ -1,0 +1,39 @@
+name: Update Release Notes
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing GitHub Release tag to regenerate notes for (e.g. v0.3.0)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  update-notes:
+    name: regenerate release notes (Gemini)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Generate AI release notes (Gemini)
+        id: notes
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+          REQUIRE_AI: 'true'
+        run: bash .github/scripts/generate-release-notes.sh
+      - name: Update GitHub release body
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          BODY_PATH: ${{ steps.notes.outputs.body_path }}
+        run: |
+          cat "$BODY_PATH"
+          gh release edit "$TAG" --repo "${{ github.repository }}" --notes-file "$BODY_PATH"
