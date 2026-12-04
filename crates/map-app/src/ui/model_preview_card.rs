@@ -26,15 +26,18 @@ const MIN_VIEWPORT_HEIGHT: f32 = 280.0;
 const CARD_MIN_WIDTH: f32 = 210.0;
 const CARD_MAX_WIDTH: f32 = 264.0;
 const CARD_ANCHOR_OFFSET: f32 = 14.0;
+const CARD_FRAME_MARGIN: f32 = 8.0;
+const CARD_H_PADDING: f32 = CARD_FRAME_MARGIN * 2.0;
 const VIEWPORT_HEIGHT_NORMAL: f32 = 188.0;
 const VIEWPORT_HEIGHT_COMPACT: f32 = 132.0;
 const COMPACT_VIEWPORT_THRESHOLD: f32 = 420.0;
-/// Preset enlarged card width / viewport height toggled by the header resize button.
-const EXPANDED_CARD_WIDTH: f32 = 460.0;
-const EXPANDED_VIEWPORT_HEIGHT: f32 = 340.0;
+/// Preset enlarged card width / viewport height toggled by the header resize button
+/// (50% larger than the original 460×340 expanded preset).
+const EXPANDED_CARD_WIDTH: f32 = 690.0;
+const EXPANDED_VIEWPORT_HEIGHT: f32 = 510.0;
 /// Approximate vertical chrome overhead (frame margins + header + item spacing).
 const CARD_CHROME_HEIGHT: f32 = 44.0;
-/// Hit target size for the bottom-right corner drag-resize handle.
+/// Inner hit target size for the bottom corner drag-resize handles.
 const RESIZE_GRIP_SIZE: f32 = 16.0;
 const ANIM_TICK_MS: u64 = 33;
 
@@ -44,6 +47,8 @@ struct CardDimensions {
     default_vp_h: f32,
     max_card_w: f32,
     max_vp_h: f32,
+    /// Locked 3D viewport aspect ratio (`inner_w / vp_h`) preserved across all sizes.
+    vp_aspect: f32,
     card_w: f32,
     vp_h: f32,
 }
@@ -57,31 +62,55 @@ impl CardDimensions {
         } else {
             VIEWPORT_HEIGHT_NORMAL
         };
+        let default_inner_w = (default_card_w - CARD_H_PADDING).max(160.0);
+        let vp_aspect = default_inner_w / default_vp_h;
 
-        let max_card_w = (avail_w * 0.85).max(default_card_w);
+        let avail_max_card_w = (avail_w * 0.85).max(default_card_w);
         let avail_vp_h =
             (view_rect.height() - CARD_ANCHOR_OFFSET * 2.0 - CARD_CHROME_HEIGHT).max(0.0);
-        let max_vp_h = (avail_vp_h * 0.85).max(default_vp_h);
+        let avail_max_vp_h = (avail_vp_h * 0.85).max(default_vp_h);
+        let avail_max_inner_w = (avail_max_card_w - CARD_H_PADDING).max(default_inner_w);
 
-        let (card_w, vp_h) = if collapsed {
-            (default_card_w, default_vp_h)
-        } else if let Some(sz) = custom_size {
-            (
-                sz.x.clamp(default_card_w, max_card_w),
-                sz.y.clamp(default_vp_h, max_vp_h),
-            )
-        } else {
-            (default_card_w, default_vp_h)
-        };
+        // Cap maximum size to the expanded preset (still bounded by 85% of smaller viewports)
+        // while uniformly preserving `vp_aspect`.
+        let expanded_vp_h =
+            EXPANDED_VIEWPORT_HEIGHT.max((EXPANDED_CARD_WIDTH - CARD_H_PADDING) / vp_aspect);
+        let max_vp_h = avail_max_vp_h
+            .min(avail_max_inner_w / vp_aspect)
+            .min(expanded_vp_h)
+            .max(default_vp_h);
+        let max_card_w = (max_vp_h * vp_aspect + CARD_H_PADDING).max(default_card_w);
 
-        Self {
+        let mut dims = Self {
             default_card_w,
             default_vp_h,
             max_card_w,
             max_vp_h,
-            card_w,
-            vp_h,
+            vp_aspect,
+            card_w: default_card_w,
+            vp_h: default_vp_h,
+        };
+
+        if !collapsed && let Some(sz) = custom_size {
+            let h_from_w = (sz.x - CARD_H_PADDING).max(0.0) / vp_aspect;
+            let target_vp_h = if (h_from_w - sz.y).abs() <= 1.0 {
+                sz.y
+            } else {
+                sz.y.min(h_from_w)
+            };
+            let fitted = dims.size_for_vp_height(target_vp_h);
+            dims.card_w = fitted.x;
+            dims.vp_h = fitted.y;
         }
+
+        dims
+    }
+
+    fn size_for_vp_height(&self, target_vp_h: f32) -> Vec2 {
+        let vp_h = target_vp_h.clamp(self.default_vp_h, self.max_vp_h);
+        let card_w =
+            (vp_h * self.vp_aspect + CARD_H_PADDING).clamp(self.default_card_w, self.max_card_w);
+        Vec2::new(card_w, vp_h)
     }
 
     fn can_enlarge(&self) -> bool {
@@ -93,10 +122,22 @@ impl CardDimensions {
     }
 
     fn preset_expanded_size(&self) -> Vec2 {
-        Vec2::new(
-            EXPANDED_CARD_WIDTH.clamp(self.default_card_w, self.max_card_w),
-            EXPANDED_VIEWPORT_HEIGHT.clamp(self.default_vp_h, self.max_vp_h),
-        )
+        Vec2::new(self.max_card_w, self.max_vp_h)
+    }
+}
+
+/// Convert outward corner drag deltas `(dx_grow, dy_grow)` into a single
+/// ratio-preserving viewport height delta (`vp_h` units).
+///
+/// Continuous everywhere, zero sign-flip jitter on off-diagonal motion, and
+/// tracks 1:1 along horizontal, vertical, and aspect-diagonal drags.
+fn ratio_resize_delta_vp_h(dx_grow: f32, dy_grow: f32, vp_aspect: f32) -> f32 {
+    let hx = dx_grow / vp_aspect.max(1e-3);
+    let hy = dy_grow;
+    if hx * hy >= 0.0 {
+        if hx.abs() >= hy.abs() { hx } else { hy }
+    } else {
+        hx + hy
     }
 }
 
@@ -162,7 +203,7 @@ pub fn show(
         view_rect.top() + CARD_ANCHOR_OFFSET,
     );
     let dims = CardDimensions::compute(view_rect, manager.collapsed, manager.custom_size);
-    let inner_w = (dims.card_w - 16.0).max(160.0);
+    let inner_w = (dims.card_w - CARD_H_PADDING).max(160.0);
     let vp_h = dims.vp_h;
 
     let mut interacted = false;
@@ -175,7 +216,7 @@ pub fn show(
         .show(ctx, |ui| {
             theme::hud_frame()
                 .stroke(Stroke::new(1.0, theme::with_alpha(theme::SELECTION, 115)))
-                .inner_margin(Margin::same(8))
+                .inner_margin(Margin::same(CARD_FRAME_MARGIN as i8))
                 .show(ui, |ui| {
                     ui.set_width(inner_w);
                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 6.0);
@@ -284,56 +325,87 @@ pub fn show(
                         let (vp_rect, _) =
                             ui.allocate_exact_size(Vec2::new(inner_w, vp_h), Sense::hover());
 
-                        // Register bottom-right corner drag-resize handle BEFORE viewport
-                        // orbit interaction so resizing never steals camera drag or orbits.
-                        let grip_resp = if dims.can_enlarge() {
-                            let grip_rect = Rect::from_min_max(
-                                Pos2::new(
-                                    vp_rect.right() - RESIZE_GRIP_SIZE,
-                                    vp_rect.bottom() - RESIZE_GRIP_SIZE,
-                                ),
-                                vp_rect.max,
-                            );
-                            Some(ui.interact(
-                                grip_rect,
-                                ui.scope_id().with("preview_resize_grip"),
-                                Sense::click_and_drag(),
-                            ))
-                        } else {
-                            None
-                        };
-
+                        // Register viewport orbit interaction FIRST, then the corner drag-resize
+                        // handles AFTER so the grips sit on top in egui's hit-test order and
+                        // resizing never steals camera drag or orbits the 3D preview.
                         let vp_resp = ui.interact(
                             vp_rect,
                             ui.scope_id().with("preview_viewport"),
                             Sense::click_and_drag(),
                         );
 
+                        // Each hit target spans both the inner viewport corner and the outer frame
+                        // margin corner so grabbing the window corner directly always catches.
+                        let (grip_bl_resp, grip_br_resp) = if dims.can_enlarge() {
+                            let grip_bl_rect = Rect::from_min_max(
+                                Pos2::new(
+                                    vp_rect.left() - CARD_FRAME_MARGIN,
+                                    vp_rect.bottom() - RESIZE_GRIP_SIZE,
+                                ),
+                                Pos2::new(
+                                    vp_rect.left() + RESIZE_GRIP_SIZE,
+                                    vp_rect.bottom() + CARD_FRAME_MARGIN,
+                                ),
+                            );
+                            let grip_br_rect = Rect::from_min_max(
+                                Pos2::new(
+                                    vp_rect.right() - RESIZE_GRIP_SIZE,
+                                    vp_rect.bottom() - RESIZE_GRIP_SIZE,
+                                ),
+                                Pos2::new(
+                                    vp_rect.right() + CARD_FRAME_MARGIN,
+                                    vp_rect.bottom() + CARD_FRAME_MARGIN,
+                                ),
+                            );
+                            (
+                                Some(ui.interact(
+                                    grip_bl_rect,
+                                    ui.scope_id().with("preview_resize_grip_bl"),
+                                    Sense::click_and_drag(),
+                                )),
+                                Some(ui.interact(
+                                    grip_br_rect,
+                                    ui.scope_id().with("preview_resize_grip"),
+                                    Sense::click_and_drag(),
+                                )),
+                            )
+                        } else {
+                            (None, None)
+                        };
+
                         let mut grip_active = false;
-                        if let Some(ref g) = grip_resp {
-                            if g.dragged_by(egui::PointerButton::Primary) {
-                                let delta = g.drag_delta();
-                                let new_w = (dims.card_w + delta.x)
-                                    .clamp(dims.default_card_w, dims.max_card_w);
-                                let new_h =
-                                    (dims.vp_h + delta.y).clamp(dims.default_vp_h, dims.max_vp_h);
-                                if new_w <= dims.default_card_w + 0.5
-                                    && new_h <= dims.default_vp_h + 0.5
-                                {
+                        let mut handle_resize_grip =
+                            |g: &egui::Response, x_sign: f32, cursor: egui::CursorIcon| {
+                                if g.dragged_by(egui::PointerButton::Primary) {
+                                    let delta = g.drag_delta();
+                                    let delta_vp_h = ratio_resize_delta_vp_h(
+                                        delta.x * x_sign,
+                                        delta.y,
+                                        dims.vp_aspect,
+                                    );
+                                    let new_size = dims.size_for_vp_height(dims.vp_h + delta_vp_h);
+                                    if new_size.y <= dims.default_vp_h + 0.5 {
+                                        manager.custom_size = None;
+                                    } else {
+                                        manager.custom_size = Some(new_size);
+                                    }
+                                    ctx.request_repaint();
+                                } else if g.double_clicked() {
                                     manager.custom_size = None;
-                                } else {
-                                    manager.custom_size = Some(Vec2::new(new_w, new_h));
+                                    ctx.request_repaint();
                                 }
-                                ctx.request_repaint();
-                            } else if g.double_clicked() {
-                                manager.custom_size = None;
-                                ctx.request_repaint();
-                            }
-                            if g.hovered() || g.dragged() {
-                                ctx.set_cursor_icon(egui::CursorIcon::ResizeNwSe);
-                                grip_active = true;
-                            }
-                            interacted |= g.clicked() || g.double_clicked() || g.dragged();
+                                if g.hovered() || g.dragged() {
+                                    ctx.set_cursor_icon(cursor);
+                                    grip_active = true;
+                                }
+                                interacted |= g.clicked() || g.double_clicked() || g.dragged();
+                            };
+
+                        if let Some(ref g) = grip_bl_resp {
+                            handle_resize_grip(g, -1.0, egui::CursorIcon::ResizeNeSw);
+                        }
+                        if let Some(ref g) = grip_br_resp {
+                            handle_resize_grip(g, 1.0, egui::CursorIcon::ResizeNwSe);
                         }
 
                         interacted |=
@@ -406,8 +478,8 @@ pub fn show(
 
                                 if vp_resp.hovered() && !grip_active {
                                     ui.painter().text(
-                                        Pos2::new(vp_rect.left() + 7.0, vp_rect.bottom() - 6.0),
-                                        egui::Align2::LEFT_BOTTOM,
+                                        Pos2::new(vp_rect.center().x, vp_rect.bottom() - 6.0),
+                                        egui::Align2::CENTER_BOTTOM,
                                         "Drag orbit · Scroll zoom",
                                         FontId::proportional(9.5),
                                         theme::with_alpha(theme::TEXT_MUTED, 150),
@@ -436,14 +508,23 @@ pub fn show(
                             egui::StrokeKind::Inside,
                         );
 
-                        // Subtle bottom-right diagonal resize grip ticks
-                        if let Some(g) = grip_resp {
+                        // Subtle bottom-left & bottom-right diagonal resize grip ticks
+                        if let Some(g) = grip_bl_resp {
                             let grip_col = if g.dragged() || g.hovered() {
                                 theme::ACCENT
                             } else {
                                 theme::with_alpha(theme::TEXT_MUTED, 145)
                             };
-                            draw_resize_grip(ui.painter(), vp_rect, grip_col);
+                            draw_resize_grip_bottom_left(ui.painter(), vp_rect, grip_col);
+                            g.on_hover_text("Drag to resize · Double-click to reset");
+                        }
+                        if let Some(g) = grip_br_resp {
+                            let grip_col = if g.dragged() || g.hovered() {
+                                theme::ACCENT
+                            } else {
+                                theme::with_alpha(theme::TEXT_MUTED, 145)
+                            };
+                            draw_resize_grip_bottom_right(ui.painter(), vp_rect, grip_col);
                             g.on_hover_text("Drag to resize · Double-click to reset");
                         }
                     } else {
@@ -597,8 +678,18 @@ fn draw_spin_toggle_btn(ui: &mut egui::Ui, paused: bool, tooltip: &str) -> egui:
     resp.on_hover_text(tooltip)
 }
 
+/// Draw 3 subtle diagonal grip ticks in the bottom-left corner of the viewport well.
+fn draw_resize_grip_bottom_left(painter: &egui::Painter, vp_rect: Rect, color: Color32) {
+    let stroke = Stroke::new(1.15, color);
+    let l = vp_rect.left() + 2.5;
+    let b = vp_rect.bottom() - 2.5;
+    for offset in [3.5_f32, 7.0, 10.5] {
+        painter.line_segment([Pos2::new(l + offset, b), Pos2::new(l, b - offset)], stroke);
+    }
+}
+
 /// Draw 3 subtle diagonal grip ticks in the bottom-right corner of the viewport well.
-fn draw_resize_grip(painter: &egui::Painter, vp_rect: Rect, color: Color32) {
+fn draw_resize_grip_bottom_right(painter: &egui::Painter, vp_rect: Rect, color: Color32) {
     let stroke = Stroke::new(1.15, color);
     let r = vp_rect.right() - 2.5;
     let b = vp_rect.bottom() - 2.5;
@@ -1300,5 +1391,311 @@ mod tests {
             Duration::ZERO,
             "expanding preview card must request immediate repaint"
         );
+    }
+
+    #[test]
+    fn expanded_preset_and_clamping_preserve_viewport_aspect_ratio() {
+        let wide_view = Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0));
+        let def = CardDimensions::compute(wide_view, false, None);
+        let expected_aspect = (def.default_card_w - CARD_H_PADDING) / def.default_vp_h;
+
+        // Expanded preset is 50% larger than the original 460×340 (690×510+) and preserves ratio.
+        let preset = def.preset_expanded_size();
+        assert!(
+            preset.x >= 690.0 - 1e-2,
+            "expanded card width should be >= 690, got {}",
+            preset.x
+        );
+        assert!(
+            preset.y >= 510.0 - 1e-2,
+            "expanded viewport height should be >= 510, got {}",
+            preset.y
+        );
+        let preset_aspect = (preset.x - CARD_H_PADDING) / preset.y;
+        assert!(
+            (preset_aspect - expected_aspect).abs() < 1e-3,
+            "preset aspect {} should match default aspect {}",
+            preset_aspect,
+            expected_aspect
+        );
+
+        // Oversized custom_size clamps to the exact expanded window size (max == expanded).
+        let huge = CardDimensions::compute(wide_view, false, Some(Vec2::new(5000.0, 5000.0)));
+        assert!((huge.card_w - preset.x).abs() < 1e-3);
+        assert!((huge.vp_h - preset.y).abs() < 1e-3);
+
+        // Width-limited narrow/tall viewport still preserves exact aspect ratio at max and preset.
+        let narrow_view = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 900.0));
+        let narrow_max =
+            CardDimensions::compute(narrow_view, false, Some(Vec2::new(4000.0, 4000.0)));
+        let narrow_expected =
+            (narrow_max.default_card_w - CARD_H_PADDING) / narrow_max.default_vp_h;
+        let narrow_actual = (narrow_max.card_w - CARD_H_PADDING) / narrow_max.vp_h;
+        assert!(
+            (narrow_actual - narrow_expected).abs() < 1e-3,
+            "clamped narrow max aspect {} should match default aspect {}",
+            narrow_actual,
+            narrow_expected
+        );
+
+        // Non-proportional custom_size is projected back onto the locked aspect ratio.
+        let skewed = CardDimensions::compute(wide_view, false, Some(Vec2::new(700.0, 260.0)));
+        let skewed_aspect = (skewed.card_w - CARD_H_PADDING) / skewed.vp_h;
+        assert!(
+            (skewed_aspect - expected_aspect).abs() < 1e-3,
+            "projected aspect {} should match default aspect {}",
+            skewed_aspect,
+            expected_aspect
+        );
+    }
+
+    #[test]
+    fn ratio_resize_delta_tracks_axes_and_diagonal_without_jitter() {
+        let aspect = 248.0 / 188.0;
+        // 1:1 vertical tracking
+        assert!((ratio_resize_delta_vp_h(0.0, 40.0, aspect) - 40.0).abs() < 1e-4);
+        assert!((ratio_resize_delta_vp_h(0.0, -30.0, aspect) + 30.0).abs() < 1e-4);
+        // 1:1 horizontal tracking (converted to vp_h units)
+        assert!((ratio_resize_delta_vp_h(aspect * 50.0, 0.0, aspect) - 50.0).abs() < 1e-4);
+        // 1:1 aspect-diagonal tracking
+        assert!((ratio_resize_delta_vp_h(aspect * 25.0, 25.0, aspect) - 25.0).abs() < 1e-4);
+        // Perpendicular motion cancels cleanly to zero
+        assert!(ratio_resize_delta_vp_h(-aspect * 20.0, 20.0, aspect).abs() < 1e-4);
+    }
+
+    #[test]
+    fn dragging_bottom_left_corner_resizes_preserving_ratio_without_orbiting() {
+        use crate::renderer::preview_gpu::{PreviewMeshData, PreviewVertex};
+
+        let ctx = egui::Context::default();
+        let mut sector = test_sector();
+        sector.static_objects.push(StaticObject {
+            id: ObjectId(9),
+            kind: StaticObjectKind::Gate,
+            position: glam::Vec3::ZERO,
+            faction: None,
+            name: "South Gate".into(),
+            rotation: None,
+            is_inactive: false,
+            details: vec![("Macro".into(), "test_bl_resize_macro".into())],
+        });
+        let universe = Universe::default();
+        let mut manager = ModelPreviewManager::new(None, None);
+        manager.spin_paused = true;
+        manager.insert_test_mesh(
+            "test_bl_resize_macro",
+            PreviewMeshData {
+                vertices: vec![
+                    PreviewVertex {
+                        pos: [0.0, 0.0, 0.0],
+                        normal: [0.0, 1.0, 0.0],
+                    },
+                    PreviewVertex {
+                        pos: [1.0, 0.0, 0.0],
+                        normal: [0.0, 1.0, 0.0],
+                    },
+                    PreviewVertex {
+                        pos: [0.0, 1.0, 0.0],
+                        normal: [0.0, 1.0, 0.0],
+                    },
+                ],
+                indices: vec![0, 1, 2],
+                bounds_min: glam::Vec3::new(-1.0, -1.0, -1.0),
+                bounds_max: glam::Vec3::new(1.0, 1.0, 1.0),
+            },
+        );
+
+        let view_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let def = CardDimensions::compute(view_rect, false, None);
+        let initial_camera = manager.camera;
+
+        // Settle layout and get initial card rect.
+        let mut sim_time = 0.0_f64;
+        let mut card_rect = Rect::NOTHING;
+        for _ in 0..4 {
+            sim_time += 0.5;
+            let raw = egui::RawInput {
+                focused: true,
+                time: Some(sim_time),
+                screen_rect: Some(view_rect),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                card_rect = show(
+                    ui.ctx(),
+                    view_rect,
+                    Some(&sector),
+                    None,
+                    &universe,
+                    Some(ObjectId(9)),
+                    None,
+                    &mut manager,
+                )
+                .rect
+                .expect("preview card should render");
+            });
+            out.textures_delta.clear();
+        }
+
+        // Grab bottom-left corner (right inside the outer bottom-left corner of the card).
+        let start_pos = Pos2::new(card_rect.left() + 10.0, card_rect.bottom() - 10.0);
+        let run_events = |events: Vec<egui::Event>,
+                          sim_time: &mut f64,
+                          manager: &mut ModelPreviewManager|
+         -> Rect {
+            *sim_time += 0.05;
+            let raw = egui::RawInput {
+                focused: true,
+                time: Some(*sim_time),
+                screen_rect: Some(view_rect),
+                events,
+                ..Default::default()
+            };
+            let mut rect = Rect::NOTHING;
+            let mut out = ctx.run_ui(raw, |ui| {
+                rect = show(
+                    ui.ctx(),
+                    view_rect,
+                    Some(&sector),
+                    None,
+                    &universe,
+                    Some(ObjectId(9)),
+                    None,
+                    manager,
+                )
+                .rect
+                .expect("preview card should render");
+            });
+            out.textures_delta.clear();
+            rect
+        };
+
+        // Press on bottom-left corner
+        run_events(
+            vec![
+                egui::Event::PointerMoved(start_pos),
+                egui::Event::PointerButton {
+                    pos: start_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut sim_time,
+            &mut manager,
+        );
+
+        // Drag downward by 100 px (grows card while preserving exact aspect ratio)
+        let mid_pos = Pos2::new(start_pos.x, start_pos.y + 100.0);
+        run_events(
+            vec![egui::Event::PointerMoved(mid_pos)],
+            &mut sim_time,
+            &mut manager,
+        );
+
+        let grown = manager
+            .custom_size
+            .expect("dragging bottom-left corner down should set custom_size");
+        assert!(
+            (grown.y - (def.default_vp_h + 100.0)).abs() < 1.0,
+            "expected vp_h ~ {}, got {}",
+            def.default_vp_h + 100.0,
+            grown.y
+        );
+        let grown_aspect = (grown.x - CARD_H_PADDING) / grown.y;
+        assert!(
+            (grown_aspect - def.vp_aspect).abs() < 1e-3,
+            "resized aspect {} should preserve default aspect {}",
+            grown_aspect,
+            def.vp_aspect
+        );
+        assert_eq!(
+            manager.camera, initial_camera,
+            "dragging bottom-left resize grip must not orbit the 3D preview camera"
+        );
+
+        // Drag further down past max -> clamps cleanly at expanded size while preserving ratio
+        let far_down = Pos2::new(start_pos.x, start_pos.y + 1500.0);
+        run_events(
+            vec![egui::Event::PointerMoved(far_down)],
+            &mut sim_time,
+            &mut manager,
+        );
+        let at_max = manager.custom_size.expect("clamped max size");
+        let expanded = def.preset_expanded_size();
+        assert!((at_max.y - expanded.y).abs() < 1e-2);
+        assert!((at_max.x - expanded.x).abs() < 1e-2);
+
+        // Drag all the way back up while held -> resets cleanly to default (min) size
+        let far_up = Pos2::new(start_pos.x, start_pos.y - 1000.0);
+        run_events(
+            vec![egui::Event::PointerMoved(far_up)],
+            &mut sim_time,
+            &mut manager,
+        );
+        // Release pointer
+        run_events(
+            vec![egui::Event::PointerButton {
+                pos: far_up,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut sim_time,
+            &mut manager,
+        );
+        assert!(
+            manager.custom_size.is_none(),
+            "shrinking back to minimum should snap custom_size back to None"
+        );
+        assert_eq!(
+            manager.camera, initial_camera,
+            "full resize drag gesture must leave camera untouched"
+        );
+
+        // Also verify grabbing the outer bottom-left corner frame border and dragging
+        // diagonally down-left grows the card proportionally without orbiting.
+        let outer_bl = Pos2::new(card_rect.left() + 2.0, card_rect.bottom() - 2.0);
+        run_events(
+            vec![
+                egui::Event::PointerMoved(outer_bl),
+                egui::Event::PointerButton {
+                    pos: outer_bl,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut sim_time,
+            &mut manager,
+        );
+        let diag_bl = Pos2::new(outer_bl.x - 40.0 * def.vp_aspect, outer_bl.y + 40.0);
+        run_events(
+            vec![egui::Event::PointerMoved(diag_bl)],
+            &mut sim_time,
+            &mut manager,
+        );
+        run_events(
+            vec![egui::Event::PointerButton {
+                pos: diag_bl,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut sim_time,
+            &mut manager,
+        );
+        let diag_grown = manager
+            .custom_size
+            .expect("dragging outer bottom-left corner should resize card");
+        assert!(
+            (diag_grown.y - (def.default_vp_h + 40.0)).abs() < 1.0,
+            "expected vp_h ~ {}, got {}",
+            def.default_vp_h + 40.0,
+            diag_grown.y
+        );
+        let diag_aspect = (diag_grown.x - CARD_H_PADDING) / diag_grown.y;
+        assert!((diag_aspect - def.vp_aspect).abs() < 1e-3);
+        assert_eq!(manager.camera, initial_camera);
     }
 }
