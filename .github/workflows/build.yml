@@ -56,7 +56,11 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      models: read
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -65,11 +69,82 @@ jobs:
           mkdir -p release
           cp artifacts/foundations-map-linux-x86_64/foundations-map release/foundations-map-linux-x86_64
           cp artifacts/foundations-map-windows-x86_64/foundations-map.exe release/foundations-map-windows-x86_64.exe
+      - name: Generate AI release notes (GitHub Models)
+        id: notes
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MODEL: ${{ vars.RELEASE_NOTES_MODEL || 'openai/gpt-4o-mini' }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          PREV_TAG="$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null || true)"
+          if [ -n "$PREV_TAG" ]; then
+            COMMITS="$(git log "${PREV_TAG}..HEAD" --no-merges -n 60 --pretty=format:'- %s')"
+          else
+            COMMITS="$(git log -n 40 --no-merges --pretty=format:'- %s')"
+          fi
+
+          if [ -z "$COMMITS" ]; then
+            echo "::notice::No commits found for release notes; falling back to GitHub auto-generated notes."
+            echo "has_notes=false" >> "$GITHUB_OUTPUT"
+            echo "body_path=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Cap prompt size defensively for free-tier token limits.
+          COMMITS="$(printf '%s' "$COMMITS" | head -c 8000)"
+
+          PAYLOAD="$(jq -n \
+            --arg model "$MODEL" \
+            --arg tag "$TAG" \
+            --arg commits "$COMMITS" \
+            '{
+              model: $model,
+              temperature: 0.3,
+              max_tokens: 350,
+              messages: [
+                {
+                  role: "system",
+                  content: "You write short, clear, player-facing release notes for Foundations Map (an X4: Foundations 2D/3D universe & savegame map viewer). Output 3-8 concise Markdown bullet points summarizing user-visible features, performance improvements, and fixes. Skip internal CI/formatting/test chatter unless user-facing. Do not include a top-level title or version heading. Keep it under 150 words."
+                },
+                {
+                  role: "user",
+                  content: ("Summarize these commits for release " + $tag + ":\n\n" + $commits)
+                }
+              ]
+            }')"
+
+          HTTP_CODE="$(curl --silent --show-error --max-time 30 \
+            -o models-response.json -w "%{http_code}" \
+            -X POST "https://models.github.ai/inference/chat/completions" \
+            -H "Content-Type: application/json" \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -d "$PAYLOAD" || echo "000")"
+
+          SUMMARY=""
+          if [ "$HTTP_CODE" = "200" ]; then
+            SUMMARY="$(jq -r '.choices[0].message.content // empty' models-response.json 2>/dev/null || true)"
+          fi
+
+          if [ -n "$SUMMARY" ]; then
+            printf '%s\n' "$SUMMARY" > release-notes.md
+            if [ -n "$PREV_TAG" ]; then
+              printf '\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n' \
+                "$REPO" "$PREV_TAG" "$TAG" >> release-notes.md
+            fi
+            echo "has_notes=true" >> "$GITHUB_OUTPUT"
+            echo "body_path=release-notes.md" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::GitHub Models returned HTTP ${HTTP_CODE}; falling back to GitHub auto-generated release notes."
+            echo "has_notes=false" >> "$GITHUB_OUTPUT"
+            echo "body_path=" >> "$GITHUB_OUTPUT"
+          fi
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
           files: release/*
-          generate_release_notes: true
+          body_path: ${{ steps.notes.outputs.body_path }}
+          generate_release_notes: ${{ steps.notes.outputs.has_notes != 'true' }}
 
   publish-nexus:
     name: publish nexus mods
