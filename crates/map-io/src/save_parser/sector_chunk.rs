@@ -58,6 +58,9 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
     // Depth counter while inside `<offers>` elements. `<trade>` elements inside
     // this scope at the enclosing entity's own component depth are offers.
     let mut in_offers: u32 = 0;
+    // Active `<trade>` inside `<offers>` when parsed via `Event::Start`, so child
+    // `<restrictions factions="..."/>` elements can filter player-blocked offers.
+    let mut pending_trade: Option<PendingTradeOffer> = None;
     // Counters to track <construction><sequence> nesting for module detection.
     let mut in_construction: u32 = 0;
     let mut in_seq_under_construction: u32 = 0;
@@ -214,7 +217,23 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                         }
                     }
                     "trade" if in_offers > 0 => {
-                        apply_trade_offer(stack.last_mut(), comp_depth, e);
+                        if pending_trade.is_none()
+                            && let Some(top) = stack.last()
+                            && let Some((offer, invert_faction_restriction)) =
+                                parse_trade_offer(top, comp_depth, e)
+                        {
+                            pending_trade = Some(PendingTradeOffer {
+                                trade_xml_depth: xml_depth,
+                                offer,
+                                invert_faction_restriction,
+                                player_blocked: false,
+                            });
+                        }
+                    }
+                    "restrictions" if pending_trade.is_some() => {
+                        if let Some(ref mut pt) = pending_trade {
+                            apply_trade_restrictions(pt, xml_depth, e);
+                        }
                     }
                     "source" => {
                         apply_source_job(stack.last_mut(), comp_depth, e);
@@ -339,7 +358,16 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                         }
                     }
                     "trade" if in_offers > 0 => {
-                        apply_trade_offer(stack.last_mut(), comp_depth, e);
+                        if let Some(top) = stack.last_mut()
+                            && let Some((offer, _invert)) = parse_trade_offer(top, comp_depth, e)
+                        {
+                            top.trade_offers.push(offer);
+                        }
+                    }
+                    "restrictions" if pending_trade.is_some() => {
+                        if let Some(ref mut pt) = pending_trade {
+                            apply_trade_restrictions(pt, elem_depth, e);
+                        }
                     }
                     "source" => {
                         apply_source_job(stack.last_mut(), comp_depth, e);
@@ -421,8 +449,24 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                             });
                         }
                     }
+                    "trade" if pending_trade.is_some() => {
+                        if pending_trade
+                            .as_ref()
+                            .is_some_and(|pt| pt.trade_xml_depth == xml_depth)
+                            && let Some(pt) = pending_trade.take()
+                            && !pt.player_blocked
+                            && pt.offer.amount > 0
+                            && let Some(top) = stack.last_mut()
+                            && comp_depth == top.open_depth
+                        {
+                            top.trade_offers.push(pt.offer);
+                        }
+                    }
                     "offers" => {
                         in_offers = in_offers.saturating_sub(1);
+                        if in_offers == 0 {
+                            pending_trade = None;
+                        }
                     }
                     "construction" => {
                         in_construction = in_construction.saturating_sub(1);
@@ -727,15 +771,6 @@ fn apply_entry_quaternion(pe: &mut PendingConstructionEntry, elem_depth: u32, e:
     }
 }
 
-fn apply_trade_offer(top: Option<&mut Pending>, comp_depth: u32, e: &BytesStart<'_>) {
-    if let Some(top) = top
-        && comp_depth == top.open_depth
-        && let Some(offer) = build_offer(e)
-    {
-        top.trade_offers.push(offer);
-    }
-}
-
 fn apply_source_job(top: Option<&mut Pending>, comp_depth: u32, e: &BytesStart<'_>) {
     if let Some(job) = attr_str(e, "job").filter(|s| !s.is_empty())
         && let Some(top) = top
@@ -744,6 +779,13 @@ fn apply_source_job(top: Option<&mut Pending>, comp_depth: u32, e: &BytesStart<'
     {
         top.job = Some(job.to_lowercase());
     }
+}
+
+struct PendingTradeOffer {
+    trade_xml_depth: u32,
+    offer: TradeOffer,
+    invert_faction_restriction: bool,
+    player_blocked: bool,
 }
 
 struct PendingConstructionEntry {
@@ -971,27 +1013,67 @@ fn parse_i64_attr(s: &str) -> i64 {
         .unwrap_or(0)
 }
 
-fn build_offer(e: &BytesStart<'_>) -> Option<TradeOffer> {
+fn parse_trade_offer(
+    top: &Pending,
+    comp_depth: u32,
+    e: &BytesStart<'_>,
+) -> Option<(TradeOffer, bool)> {
     use map_domain::world::TradeDirection;
+    if comp_depth != top.open_depth {
+        return None;
+    }
     // Real X4 data emits exactly one of buyer= / seller=; if somehow both,
-    // buyer wins (we never observed this in saves).
+    // buyer wins (we never observed this in saves). When present, buyer=/seller=
+    // must match the enclosing component's entity ID.
     let mut has_buyer = false;
     let mut has_seller = false;
     let mut ware_id: Option<String> = None;
-    let mut price: i64 = 0;
-    let mut amount: i64 = 0;
-    let mut desired: i64 = 0;
+    let mut price_cents: i64 = 0;
+    // X4 omits `amount` when amount == 1 and writes explicit `amount="0"` when empty.
+    let mut amount: i64 = 1;
+    let mut is_supply = false;
+    let mut invert_faction_restriction = false;
 
     for attr in e.attributes().filter_map(Result::ok) {
         match attr.key.as_ref() {
-            "buyer" => has_buyer = true,
-            "seller" => has_seller = true,
-            "ware" => ware_id = Some(attr.value.to_lowercase()),
-            "price" => price = parse_i64_attr(&attr.value),
+            "buyer" => {
+                if parse_entity_id(&attr.value) != Some(top.id) {
+                    return None;
+                }
+                has_buyer = true;
+            }
+            "seller" => {
+                if parse_entity_id(&attr.value) != Some(top.id) {
+                    return None;
+                }
+                has_seller = true;
+            }
+            "ware" => {
+                let w = attr.value.trim().to_lowercase();
+                if !w.is_empty() {
+                    ware_id = Some(w);
+                }
+            }
+            "price" => price_cents = parse_i64_attr(&attr.value),
             "amount" => amount = parse_i64_attr(&attr.value),
-            "desired" => desired = parse_i64_attr(&attr.value),
+            "flags" => {
+                for tok in attr.value.split('|').map(str::trim) {
+                    if tok.eq_ignore_ascii_case("shady") {
+                        return None;
+                    }
+                    if tok.eq_ignore_ascii_case("supplies") {
+                        is_supply = true;
+                    } else if tok.eq_ignore_ascii_case("invertfactionrestriction") {
+                        invert_faction_restriction = true;
+                    }
+                }
+            }
             _ => {}
         }
+    }
+
+    if amount <= 0 {
+        return None;
     }
 
     let direction = if has_buyer {
@@ -1002,13 +1084,47 @@ fn build_offer(e: &BytesStart<'_>) -> Option<TradeOffer> {
         return None;
     };
     let ware_id = ware_id?;
-    Some(TradeOffer {
-        ware_id,
-        direction,
-        price,
-        amount,
-        desired,
-    })
+    Some((
+        TradeOffer {
+            ware_id,
+            direction,
+            price_cents,
+            amount,
+            is_supply,
+        },
+        invert_faction_restriction,
+    ))
+}
+
+fn apply_trade_restrictions(pt: &mut PendingTradeOffer, elem_depth: u32, e: &BytesStart<'_>) {
+    if elem_depth != pt.trade_xml_depth + 1 {
+        return;
+    }
+    let Some(factions) = attr_raw_str(e, "factions") else {
+        return;
+    };
+    let mut has_any = false;
+    let mut has_player = false;
+    for tok in factions
+        .split(|c: char| c.is_whitespace() || c == '|')
+        .filter(|s| !s.is_empty())
+    {
+        has_any = true;
+        if tok.eq_ignore_ascii_case("player") {
+            has_player = true;
+        }
+    }
+    if pt.invert_faction_restriction {
+        // Blacklist: block if player is listed.
+        if has_player {
+            pt.player_blocked = true;
+        }
+    } else {
+        // Whitelist: block if restricted to specific factions excluding player.
+        if has_any && !has_player {
+            pt.player_blocked = true;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1219,20 +1335,18 @@ mod tests {
         let station = out.iter().find(|r| r.id == 0x100).expect("station present");
         assert_eq!(
             station.trade_offers.len(),
-            3,
-            "expected 3 offers, got {:?}",
+            2,
+            "expected 2 tradeable offers (amount=0 filtered out), got {:?}",
             station.trade_offers
         );
 
-        let ec = station
-            .trade_offers
-            .iter()
-            .find(|o| o.ware_id == "energycells")
-            .unwrap();
-        assert_eq!(ec.direction, TradeDirection::Buy);
-        assert_eq!(ec.price, 1092);
-        assert_eq!(ec.amount, 0);
-        assert_eq!(ec.desired, 0, "desired absent ⇒ 0");
+        assert!(
+            !station
+                .trade_offers
+                .iter()
+                .any(|o| o.ware_id == "energycells"),
+            "amount=0 buy offer must be filtered out"
+        );
 
         let sp = station
             .trade_offers
@@ -1240,7 +1354,9 @@ mod tests {
             .find(|o| o.ware_id == "spices")
             .unwrap();
         assert_eq!(sp.direction, TradeDirection::Buy);
-        assert_eq!(sp.desired, 4672);
+        assert_eq!(sp.price_cents, 2800);
+        assert_eq!(sp.amount, 4672);
+        assert!(!sp.is_supply);
 
         let med = station
             .trade_offers
@@ -1248,7 +1364,88 @@ mod tests {
             .find(|o| o.ware_id == "medicalsupplies")
             .unwrap();
         assert_eq!(med.direction, TradeDirection::Sell);
+        assert_eq!(med.price_cents, 7174);
         assert_eq!(med.amount, 6299);
+        assert!(!med.is_supply);
+    }
+
+    #[test]
+    fn filters_untradeable_shady_restricted_and_mismatched_offers_and_keeps_omitted_amount_and_supplies()
+     {
+        use map_domain::world::TradeDirection;
+        let chunk: &[u8] = br#"<component class="sector" macro="m">
+  <component class="station" macro="st" owner="argon" id="[0x51b7]">
+    <offset><position x="0" y="0" z="0"/></offset>
+    <trade>
+      <offers>
+        <production>
+          <!-- Omitted amount defaults to 1 and supplies flag sets is_supply=true -->
+          <trade id="[0x1]" buyer="[0x51b7]" ware="dronecomponents" price="102800" desired="1" flags="supplies|invertfactionrestriction"><source class="production"/></trade>
+          <!-- Explicit amount=0 filtered out for both Buy and Sell -->
+          <trade id="[0x2]" buyer="[0x51b7]" ware="plasmaconductors" price="79869" amount="0" flags="invertfactionrestriction"><source class="production"/></trade>
+          <trade id="[0x3]" seller="[0x51b7]" ware="shieldcomponents" price="26400" amount="0" flags="invertfactionrestriction"><source class="production"/></trade>
+          <!-- Shady black marketeer offer filtered out even without restrictions -->
+          <trade id="[0x4]" buyer="[0x51b7]" ware="majadust" price="37965" amount="168" flags="buyercargovirtual|invertfactionrestriction|shady"><source class="production"/><restrictions factions="player"/></trade>
+          <trade id="[0x5]" buyer="[0x51b7]" ware="spaceweed" price="35000" amount="50" flags="shady"/>
+          <!-- Inverted faction restriction (blacklist) containing player -> filtered out -->
+          <trade id="[0x6]" buyer="[0x51b7]" ware="spacefuel" price="22000" amount="80" flags="invertfactionrestriction"><source class="production"/><restrictions factions="argon player"/></trade>
+          <!-- Inverted faction restriction NOT containing player -> kept -->
+          <trade id="[0x7]" seller="[0x51b7]" ware="energycells" price="1092" amount="500" flags="invertfactionrestriction"><source class="production"/><restrictions factions="xenon khaak"/></trade>
+          <!-- Non-inverted whitelist containing player (player station self-only rule) -> kept -->
+          <trade id="[0x8]" buyer="[0x51b7]" ware="hullparts" price="20900" amount="300"><source class="production"/><restrictions factions="player"/></trade>
+          <!-- Non-inverted whitelist excluding player (NPC-only rule) -> filtered out -->
+          <trade id="[0x9]" seller="[0x51b7]" ware="claytronics" price="204000" amount="40"><source class="production"/><restrictions factions="argon teladi"/></trade>
+          <!-- Mismatched buyer/seller ID -> filtered out -->
+          <trade id="[0xa]" buyer="[0x9999]" ware="microchips" price="90000" amount="10"/>
+          <!-- Omitted amount on self-closing sell offer -> defaults to 1 -->
+          <trade id="[0xb]" seller="[0x51b7]" ware="smartchips" price="14550"/>
+        </production>
+      </offers>
+    </trade>
+  </component>
+</component>"#;
+
+        let out = parse_sector_chunk(chunk, "m");
+        let station = out
+            .iter()
+            .find(|r| r.id == 0x51b7)
+            .expect("station present");
+        let wares: Vec<&str> = station
+            .trade_offers
+            .iter()
+            .map(|o| o.ware_id.as_str())
+            .collect();
+        assert_eq!(
+            wares,
+            vec!["dronecomponents", "energycells", "hullparts", "smartchips"],
+            "unexpected kept offers: {:?}",
+            station.trade_offers
+        );
+
+        let drone = &station.trade_offers[0];
+        assert_eq!(drone.direction, TradeDirection::Buy);
+        assert_eq!(drone.price_cents, 102800);
+        assert_eq!(drone.amount, 1, "omitted amount must default to 1");
+        assert!(drone.is_supply, "supplies flag must set is_supply=true");
+
+        let ec = &station.trade_offers[1];
+        assert_eq!(ec.direction, TradeDirection::Sell);
+        assert_eq!(ec.price_cents, 1092);
+        assert!((ec.price_cr() - 10.92).abs() < 1e-9);
+        assert_eq!(ec.amount, 500);
+        assert!(!ec.is_supply);
+
+        let hp = &station.trade_offers[2];
+        assert_eq!(hp.direction, TradeDirection::Buy);
+        assert_eq!(hp.price_cents, 20900);
+        assert_eq!(hp.amount, 300);
+        assert!(!hp.is_supply);
+
+        let sc = &station.trade_offers[3];
+        assert_eq!(sc.direction, TradeDirection::Sell);
+        assert_eq!(sc.price_cents, 14550);
+        assert_eq!(sc.amount, 1);
+        assert!(!sc.is_supply);
     }
 
     #[test]
@@ -1481,7 +1678,7 @@ mod tests {
   <component class="station" macro="st" owner="argon" id="[0x100]">
     <offset><position x="0" y="0" z="0"/></offset>
     <trade><offers><production>
-      <trade id="[0x1]" buyer="[0x100]" ware="energycells" price="50" amount="0"/>
+      <trade id="[0x1]" buyer="[0x100]" ware="energycells" price="1600" amount="100"/>
     </production></offers></trade>
     <connections>
       <component class="ship_xs" macro="drone" owner="argon" id="[0x200]">
@@ -1669,9 +1866,9 @@ mod tests {
         // Only the station's own offer should be recorded (not buildstorage's), with float fallback.
         assert_eq!(factory.trade_offers.len(), 1);
         assert_eq!(factory.trade_offers[0].ware_id, "energycells");
-        assert_eq!(factory.trade_offers[0].price, 16);
+        assert_eq!(factory.trade_offers[0].price_cents, 16);
         assert_eq!(factory.trade_offers[0].amount, 501);
-        assert_eq!(factory.trade_offers[0].desired, 1000);
+        assert!(!factory.trade_offers[0].is_supply);
 
         let carrier = out.iter().find(|r| r.id == 0x200).unwrap();
         assert_eq!(

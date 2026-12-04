@@ -1,4 +1,5 @@
 use crate::ids::{FactionId, SectorId};
+use crate::universe::WarePrice;
 use glam::{Quat, Vec3};
 use std::collections::{HashMap, HashSet};
 
@@ -300,13 +301,122 @@ pub enum TradeDirection {
     Sell,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DealTier {
+    Poor,
+    BelowAverage,
+    Average,
+    Good,
+    Great,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DealEvaluation {
+    /// Signed percentage difference vs ware average price: `((price_cr / avg) - 1.0) * 100.0` (unclamped).
+    pub price_delta_pct: f64,
+    /// Player-perspective profitability % (> 0 good for player, < 0 bad).
+    /// Equals `+price_delta_pct` for Buy (player sells to station) and `-price_delta_pct` for Sell (player buys from station).
+    pub profit_pct: f64,
+    /// Normalized deal quality score in `[-1.0, +1.0]` piecewise linear across `[min, average, max]`
+    /// (+1.0 = best possible player deal, 0.0 = average, -1.0 = worst), matching Egosoft's `helper.lua`.
+    pub deal_score: f64,
+    pub tier: DealTier,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TradeOffer {
     pub ware_id: String,
     pub direction: TradeDirection,
-    pub price: i64,
+    /// Unit price in centi-credits (1/100 Cr), matching X4 save XML `<trade price="..."/>`.
+    pub price_cents: i64,
+    /// True tradeable quantity (> 0): required units for Buy, available units for Sell.
     pub amount: i64,
-    pub desired: i64,
+    /// True when the offer carries X4's `supplies` flag (station drone/missile supply buy).
+    pub is_supply: bool,
+}
+
+impl TradeOffer {
+    /// Unit price in whole credits (fractional).
+    pub fn price_cr(&self) -> f64 {
+        self.price_cents as f64 / 100.0
+    }
+
+    /// Unit price rounded to the nearest whole credit.
+    pub fn price_cr_rounded(&self) -> i64 {
+        (self.price_cents as f64 / 100.0).round() as i64
+    }
+
+    /// Total value of the full offer (`price_cents * amount / 100`), rounded to nearest whole credit
+    /// using `i128` arithmetic and clamped to `[i64::MIN, i64::MAX]` so huge lots never overflow.
+    pub fn total_value_cr_rounded(&self) -> i64 {
+        let total_cents = (self.price_cents as i128) * (self.amount as i128);
+        let rounded = if total_cents >= 0 {
+            (total_cents + 50) / 100
+        } else {
+            (total_cents - 50) / 100
+        };
+        rounded.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+    }
+
+    /// Evaluate this offer's profitability against a ware's reference `[min, average, max]` band.
+    /// Returns `None` when `wp.average == 0`.
+    pub fn evaluate(&self, wp: WarePrice) -> Option<DealEvaluation> {
+        if wp.average == 0 {
+            return None;
+        }
+        let p = self.price_cr();
+        let min = wp.min as f64;
+        let avg = wp.average as f64;
+        let max = wp.max as f64;
+
+        let price_delta_pct = ((p / avg) - 1.0) * 100.0;
+        let profit_pct = match self.direction {
+            TradeDirection::Buy => price_delta_pct,
+            TradeDirection::Sell => -price_delta_pct,
+        };
+
+        let pc = if min <= max {
+            p.clamp(min, max)
+        } else {
+            p.clamp(max, min)
+        };
+        let norm_price = if pc >= avg {
+            if max > avg {
+                (pc - avg) / (max - avg)
+            } else {
+                0.0
+            }
+        } else if avg > min {
+            (pc - avg) / (avg - min)
+        } else {
+            0.0
+        }
+        .clamp(-1.0, 1.0);
+
+        let deal_score = match self.direction {
+            TradeDirection::Buy => norm_price,
+            TradeDirection::Sell => -norm_price,
+        };
+
+        let tier = if deal_score >= 0.50 {
+            DealTier::Great
+        } else if deal_score >= 0.15 {
+            DealTier::Good
+        } else if deal_score > -0.15 {
+            DealTier::Average
+        } else if deal_score > -0.50 {
+            DealTier::BelowAverage
+        } else {
+            DealTier::Poor
+        };
+
+        Some(DealEvaluation {
+            price_delta_pct,
+            profit_pct,
+            deal_score,
+            tier,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -466,16 +576,16 @@ mod tests {
                 TradeOffer {
                     ware_id: "energycells".into(),
                     direction: TradeDirection::Buy,
-                    price: 1092,
-                    amount: 0,
-                    desired: 1200,
+                    price_cents: 1092,
+                    amount: 1200,
+                    is_supply: false,
                 },
                 TradeOffer {
                     ware_id: "medicalsupplies".into(),
                     direction: TradeDirection::Sell,
-                    price: 7174,
+                    price_cents: 7174,
                     amount: 6299,
-                    desired: 6299,
+                    is_supply: false,
                 },
             ],
         );
@@ -484,6 +594,165 @@ mod tests {
         assert_eq!(offers[0].direction, TradeDirection::Buy);
         assert_eq!(offers[1].ware_id, "medicalsupplies");
         assert!(w.trade_offers_of(999).is_empty());
+    }
+
+    #[test]
+    fn trade_offer_price_and_total_value_conversions() {
+        let offer = TradeOffer {
+            ware_id: "energycells".into(),
+            direction: TradeDirection::Sell,
+            price_cents: 1092,
+            amount: 100,
+            is_supply: false,
+        };
+        assert!((offer.price_cr() - 10.92).abs() < 1e-9);
+        assert_eq!(offer.price_cr_rounded(), 11);
+        assert_eq!(offer.total_value_cr_rounded(), 1092);
+
+        // Rounding half away from zero: 10.50 Cr * 1 -> 11 Cr; 10.49 Cr * 1 -> 10 Cr.
+        let half_up = TradeOffer {
+            ware_id: "x".into(),
+            direction: TradeDirection::Buy,
+            price_cents: 1050,
+            amount: 1,
+            is_supply: false,
+        };
+        assert_eq!(half_up.price_cr_rounded(), 11);
+        assert_eq!(half_up.total_value_cr_rounded(), 11);
+
+        let below_half = TradeOffer {
+            price_cents: 1049,
+            ..half_up.clone()
+        };
+        assert_eq!(below_half.price_cr_rounded(), 10);
+        assert_eq!(below_half.total_value_cr_rounded(), 10);
+
+        // Huge lot that would overflow i64 in centi-credits (10^11 * 10^9 = 10^20 cents -> 10^18 Cr).
+        let huge = TradeOffer {
+            ware_id: "computronicsubstrate".into(),
+            direction: TradeDirection::Buy,
+            price_cents: 100_000_000_000,
+            amount: 1_000_000_000,
+            is_supply: false,
+        };
+        assert_eq!(huge.total_value_cr_rounded(), 1_000_000_000_000_000_000);
+
+        // Extreme overflow clamps cleanly to i64::MAX rather than wrapping or panicking.
+        let extreme = TradeOffer {
+            ware_id: "extreme".into(),
+            direction: TradeDirection::Buy,
+            price_cents: i64::MAX,
+            amount: 10_000,
+            is_supply: false,
+        };
+        assert_eq!(extreme.total_value_cr_rounded(), i64::MAX);
+    }
+
+    #[test]
+    fn trade_offer_evaluate_buy_and_sell_across_band_and_edge_cases() {
+        // Energy Cells: min 10, avg 16, max 22
+        let ec = WarePrice {
+            min: 10,
+            average: 16,
+            max: 22,
+        };
+        let make = |dir, price_cents| TradeOffer {
+            ware_id: "energycells".into(),
+            direction: dir,
+            price_cents,
+            amount: 100,
+            is_supply: false,
+        };
+
+        // Buy at min (10.00 Cr) -> worst for player (-37.5%, score -1.0, Poor)
+        let buy_min = make(TradeDirection::Buy, 1000).evaluate(ec).unwrap();
+        assert!((buy_min.price_delta_pct - (-37.5)).abs() < 1e-6);
+        assert!((buy_min.profit_pct - (-37.5)).abs() < 1e-6);
+        assert!((buy_min.deal_score - (-1.0)).abs() < 1e-6);
+        assert_eq!(buy_min.tier, DealTier::Poor);
+
+        // Buy at avg (16.00 Cr) -> neutral (0%, score 0.0, Average)
+        let buy_avg = make(TradeDirection::Buy, 1600).evaluate(ec).unwrap();
+        assert!(buy_avg.price_delta_pct.abs() < 1e-9);
+        assert!(buy_avg.profit_pct.abs() < 1e-9);
+        assert!(buy_avg.deal_score.abs() < 1e-9);
+        assert_eq!(buy_avg.tier, DealTier::Average);
+
+        // Buy at max (22.00 Cr) -> best for player (+37.5%, score +1.0, Great)
+        let buy_max = make(TradeDirection::Buy, 2200).evaluate(ec).unwrap();
+        assert!((buy_max.price_delta_pct - 37.5).abs() < 1e-6);
+        assert!((buy_max.profit_pct - 37.5).abs() < 1e-6);
+        assert!((buy_max.deal_score - 1.0).abs() < 1e-6);
+        assert_eq!(buy_max.tier, DealTier::Great);
+
+        // Sell at min (10.00 Cr) -> best for player (-37.5% price delta, +37.5% profit, score +1.0, Great)
+        let sell_min = make(TradeDirection::Sell, 1000).evaluate(ec).unwrap();
+        assert!((sell_min.price_delta_pct - (-37.5)).abs() < 1e-6);
+        assert!((sell_min.profit_pct - 37.5).abs() < 1e-6);
+        assert!((sell_min.deal_score - 1.0).abs() < 1e-6);
+        assert_eq!(sell_min.tier, DealTier::Great);
+
+        // Sell at avg (16.00 Cr) -> neutral
+        let sell_avg = make(TradeDirection::Sell, 1600).evaluate(ec).unwrap();
+        assert!(sell_avg.deal_score.abs() < 1e-9);
+        assert_eq!(sell_avg.tier, DealTier::Average);
+
+        // Sell at max (22.00 Cr) -> worst for player (+37.5% price delta, -37.5% profit, score -1.0, Poor)
+        let sell_max = make(TradeDirection::Sell, 2200).evaluate(ec).unwrap();
+        assert!((sell_max.price_delta_pct - 37.5).abs() < 1e-6);
+        assert!((sell_max.profit_pct - (-37.5)).abs() < 1e-6);
+        assert!((sell_max.deal_score - (-1.0)).abs() < 1e-6);
+        assert_eq!(sell_max.tier, DealTier::Poor);
+
+        // Intermediate tiers: Good (>= 0.15) and BelowAverage (> -0.50, <= -0.15).
+        // Buy at 17.50 Cr -> norm = (17.5 - 16) / 6 = +0.25 -> Good.
+        let buy_good = make(TradeDirection::Buy, 1750).evaluate(ec).unwrap();
+        assert!((buy_good.deal_score - 0.25).abs() < 1e-6);
+        assert_eq!(buy_good.tier, DealTier::Good);
+        // Sell at 17.50 Cr -> deal_score = -0.25 -> BelowAverage.
+        let sell_below = make(TradeDirection::Sell, 1750).evaluate(ec).unwrap();
+        assert!((sell_below.deal_score - (-0.25)).abs() < 1e-6);
+        assert_eq!(sell_below.tier, DealTier::BelowAverage);
+
+        // Shortage Buy above max (1.10x max): Quantum Tubes [225, 300, 375] @ 412.50 Cr
+        let qt = WarePrice {
+            min: 225,
+            average: 300,
+            max: 375,
+        };
+        let shortage = TradeOffer {
+            ware_id: "quantumtubes".into(),
+            direction: TradeDirection::Buy,
+            price_cents: 41250,
+            amount: 459,
+            is_supply: false,
+        }
+        .evaluate(qt)
+        .unwrap();
+        // price_delta_pct is unclamped (+37.5%), deal_score is clamped to +1.0.
+        assert!((shortage.price_delta_pct - 37.5).abs() < 1e-6);
+        assert!((shortage.profit_pct - 37.5).abs() < 1e-6);
+        assert!((shortage.deal_score - 1.0).abs() < 1e-9);
+        assert_eq!(shortage.tier, DealTier::Great);
+
+        // Flat band (min == average == max) -> deal_score = 0.0, Average (no div-by-zero).
+        let flat = WarePrice {
+            min: 100,
+            average: 100,
+            max: 100,
+        };
+        let flat_eval = make(TradeDirection::Buy, 12000).evaluate(flat).unwrap();
+        assert!((flat_eval.price_delta_pct - 20.0).abs() < 1e-6);
+        assert!(flat_eval.deal_score.abs() < 1e-9);
+        assert_eq!(flat_eval.tier, DealTier::Average);
+
+        // Zero average -> None.
+        let zero = WarePrice {
+            min: 0,
+            average: 0,
+            max: 0,
+        };
+        assert_eq!(make(TradeDirection::Buy, 1000).evaluate(zero), None);
     }
 
     #[test]

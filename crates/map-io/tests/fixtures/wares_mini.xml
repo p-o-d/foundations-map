@@ -1,7 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <wares>
-  <ware id="energycells" name="{20201,1101}" tags="economy"/>
-  <ware id="medicalsupplies" name="{20201,1102}" tags="economy"/>
+  <ware id="energycells" name="{20201,1101}" tags="economy">
+    <price min="10" average="16" max="22"/>
+  </ware>
+  <ware id="medicalsupplies" name="{20201,1102}" tags="economy">
+    <production time="300" amount="270" method="default">
+      <primary>
+        <ware ware="energycells" amount="60"/>
+      </primary>
+    </production>
+    <price min="43" average="66" max="89"/>
+  </ware>
   <ware id="literalwell" name="Hand-Written Name" tags="misc"/>
   <ware id="unknownware" name="{20201,9999}" tags="economy"/>
   <missingid name="{20201,1101}"/>

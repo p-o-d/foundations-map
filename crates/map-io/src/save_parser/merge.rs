@@ -341,9 +341,9 @@ mod tests {
             trade_offers: vec![TradeOffer {
                 ware_id: "energycells".into(),
                 direction: TradeDirection::Buy,
-                price: 1092,
-                amount: 0,
-                desired: 1200,
+                price_cents: 1092,
+                amount: 1200,
+                is_supply: false,
             }],
             display_name_ref: None,
             production_module_macros: vec![],

@@ -30,6 +30,15 @@ pub struct WareGroupMeta {
     pub factory_name: String,
 }
 
+/// Reference price band for a ware from `libraries/wares.xml`
+/// (`<price min="..." average="..." max="..."/>`), in whole credits (Cr).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WarePrice {
+    pub min: u64,
+    pub average: u64,
+    pub max: u64,
+}
+
 /// Authoritative endpoint metadata for a jumpgate `Connection`, linking two
 /// `(SectorId, gate_connection_name_lowercase)` endpoints to their entry in
 /// `Universe.connections`. Lets savegame gate-state deltas update connection
@@ -99,6 +108,9 @@ pub struct Universe {
     /// Lowercase ware id (e.g. "energycells") → display name (e.g. "Energy Cells").
     /// Built once at galaxy load from `libraries/wares.xml`. Empty if parse failed.
     pub ware_names: std::collections::HashMap<String, String>,
+    /// Lowercase ware id (e.g. "energycells") → reference price band (whole Cr)
+    /// from `libraries/wares.xml` `<price min="..." average="..." max="..."/>`.
+    pub ware_prices: HashMap<String, WarePrice>,
     /// Lowercase ware id → station/factory display name from `wares.xml`
     /// `factoryname=` (e.g. "energycells" → "Solar Power Plant"). This is the
     /// name the game shows for an NPC factory producing that ware, distinct from
@@ -548,6 +560,7 @@ mod tests {
             faction_strings: HashMap::new(),
             faction_table: HashMap::new(),
             ware_names: HashMap::new(),
+            ware_prices: HashMap::new(),
             ware_factory_names: HashMap::new(),
             prod_module_wares: HashMap::new(),
             job_names: HashMap::new(),

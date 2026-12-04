@@ -12,7 +12,7 @@ use map_domain::ids::{ClusterId, FactionId, ObjectId, SectorId};
 use map_domain::objects::{StaticObject, StaticObjectKind};
 use map_domain::resources::{ResourceTier, SectorResource};
 use map_domain::universe::{
-    Cluster, Connection, GateConnectionLink, GateType, Sector, Universe, WareGroupMeta,
+    Cluster, Connection, GateConnectionLink, GateType, Sector, Universe, WareGroupMeta, WarePrice,
 };
 
 use crate::vfs::{VfsIndex, VfsLayerFile};
@@ -842,6 +842,7 @@ pub fn parse_galaxy_from_game_with_options(
     let mut ware_names: HashMap<String, String> = HashMap::new();
     let mut ware_factory_names: HashMap<String, String> = HashMap::new();
     let mut ware_to_group: HashMap<String, String> = HashMap::new();
+    let mut ware_prices: HashMap<String, WarePrice> = HashMap::new();
     if let Some(docs) = merged_lib_files.get("libraries/wares.xml") {
         for doc in docs {
             for (k, v) in parse_ware_names_xml(doc, &translations) {
@@ -852,6 +853,9 @@ pub fn parse_galaxy_from_game_with_options(
             }
             for (k, v) in parse_ware_to_group_xml(doc) {
                 ware_to_group.insert(k, v);
+            }
+            for (k, v) in parse_ware_prices_xml(doc) {
+                ware_prices.insert(k, v);
             }
         }
     }
@@ -865,8 +869,9 @@ pub fn parse_galaxy_from_game_with_options(
         }
     }
     eprintln!(
-        "[map] Ware names: {}, factory names: {}, ware groups: {}",
+        "[map] Ware names: {}, prices: {}, factory names: {}, ware groups: {}",
         ware_names.len(),
+        ware_prices.len(),
         ware_factory_names.len(),
         ware_groups.len()
     );
@@ -1527,6 +1532,7 @@ pub fn parse_galaxy_from_game_with_options(
         faction_strings: HashMap::new(),
         faction_table: HashMap::new(),
         ware_names,
+        ware_prices,
         ware_factory_names,
         prod_module_wares,
         job_names,
@@ -4118,6 +4124,104 @@ pub fn parse_ware_to_group_xml(xml: &[u8]) -> HashMap<String, String> {
     out
 }
 
+/// Parse a non-negative whole-credit price attribute (`u64`), falling back to
+/// rounded `f64` (clamping negative values to `0`) when mods author decimals.
+fn parse_u64_price(val: Option<String>) -> Option<u64> {
+    let s = val?;
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(v) = trimmed.parse::<u64>() {
+        return Some(v);
+    }
+    if let Ok(v) = trimmed.parse::<i64>() {
+        return Some(v.max(0) as u64);
+    }
+    if let Ok(f) = trimmed.parse::<f64>()
+        && f.is_finite()
+    {
+        return Some(if f <= 0.0 { 0 } else { f.round() as u64 });
+    }
+    None
+}
+
+/// Parse `libraries/wares.xml` reference price bands (`<price min="..." average="..." max="..."/>`)
+/// into `ware_id (lowercase) -> WarePrice`.
+///
+/// Tracks XML element depth so ONLY a direct `<price>` child of a top-level
+/// `<ware id="...">` is captured, never confused by nested
+/// `<production><primary><ware ware="..."/></primary></production>` elements.
+pub fn parse_ware_prices_xml(xml: &[u8]) -> HashMap<String, WarePrice> {
+    let input = strip_bom_bytes(xml);
+    let mut reader = Reader::from_reader(input);
+    reader.config_mut().trim_text(true);
+    let mut out: HashMap<String, WarePrice> = HashMap::new();
+    let mut buf = Vec::new();
+    let mut xml_depth: u32 = 0;
+    let mut active_ware: Option<(u32, String)> = None;
+
+    loop {
+        buf.clear();
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => {
+                xml_depth += 1;
+                match e.name().as_ref() {
+                    "ware" if active_ware.is_none() => {
+                        if let Some(id) = attr_value(e, "id") {
+                            let id_lc = id.trim().to_lowercase();
+                            if !id_lc.is_empty() {
+                                active_ware = Some((xml_depth, id_lc));
+                            }
+                        }
+                    }
+                    "price" => {
+                        if let Some((ware_depth, ref ware_id)) = active_ware
+                            && xml_depth == ware_depth + 1
+                            && let Some(average) = parse_u64_price(attr_value(e, "average"))
+                        {
+                            let min = parse_u64_price(attr_value(e, "min")).unwrap_or(average);
+                            let max = parse_u64_price(attr_value(e, "max")).unwrap_or(average);
+                            out.insert(ware_id.clone(), WarePrice { min, average, max });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                let elem_depth = xml_depth + 1;
+                if e.name().as_ref() == "price"
+                    && let Some((ware_depth, ref ware_id)) = active_ware
+                    && elem_depth == ware_depth + 1
+                    && let Some(average) = parse_u64_price(attr_value(e, "average"))
+                {
+                    let min = parse_u64_price(attr_value(e, "min")).unwrap_or(average);
+                    let max = parse_u64_price(attr_value(e, "max")).unwrap_or(average);
+                    out.insert(ware_id.clone(), WarePrice { min, average, max });
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                if e.name().as_ref() == "ware"
+                    && active_ware.as_ref().is_some_and(|(d, _)| *d == xml_depth)
+                {
+                    active_ware = None;
+                }
+                xml_depth = xml_depth.saturating_sub(1);
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => {
+                eprintln!(
+                    "[map] parse_ware_prices_xml: XML error at byte {}: {e}",
+                    reader.error_position()
+                );
+                break;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Parse `libraries/waregroups.xml` into `group_id (lowercase) -> WareGroupMeta`.
 pub fn parse_ware_groups_xml(
     xml: &[u8],
@@ -4392,6 +4496,92 @@ mod tests {
             Some("unknownware")
         );
         assert!(!names.contains_key("missingid"));
+    }
+
+    #[test]
+    fn parse_ware_prices_extracts_direct_prices_ignores_nested_and_applies_mod_diff() {
+        use map_domain::universe::WarePrice;
+
+        let xml = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/wares_mini.xml"),
+        )
+        .unwrap();
+
+        let prices = super::parse_ware_prices_xml(&xml);
+        assert_eq!(
+            prices.get("energycells"),
+            Some(&WarePrice {
+                min: 10,
+                average: 16,
+                max: 22,
+            })
+        );
+        assert_eq!(
+            prices.get("medicalsupplies"),
+            Some(&WarePrice {
+                min: 43,
+                average: 66,
+                max: 89,
+            })
+        );
+        assert!(!prices.contains_key("literalwell"));
+        assert!(!prices.contains_key("unknownware"));
+
+        // Verify nested <production><primary><ware ware="..."/> with bogus nested <price>
+        // never interferes with the enclosing ware's direct <price>, and test float/negative
+        // fallback + uppercase ware ID lowercasing.
+        let tricky = br#"<wares>
+          <ware id="HullParts" name="Hull Parts">
+            <production time="900" amount="294">
+              <primary>
+                <ware ware="energycells" amount="80">
+                  <price min="1" average="2" max="3"/>
+                </ware>
+              </primary>
+            </production>
+            <price min="146" average="209" max="272"/>
+          </ware>
+          <ware id="mod_decimal_ware">
+            <price min="-5.2" average="12.6" max="25.4"/>
+          </ware>
+        </wares>"#;
+        let tricky_prices = super::parse_ware_prices_xml(tricky);
+        assert_eq!(
+            tricky_prices.get("hullparts"),
+            Some(&WarePrice {
+                min: 146,
+                average: 209,
+                max: 272,
+            })
+        );
+        assert!(
+            !tricky_prices.contains_key("energycells"),
+            "nested <production><primary><ware> must never emit a ware price"
+        );
+        assert_eq!(
+            tricky_prices.get("mod_decimal_ware"),
+            Some(&WarePrice {
+                min: 0,
+                average: 13,
+                max: 25,
+            })
+        );
+
+        // Verify mod <diff> patching /wares/ware[@id='energycells']/price/@max flows through.
+        let diff = br#"<?xml version="1.0" encoding="utf-8"?>
+        <diff>
+          <replace sel="/wares/ware[@id='energycells']/price/@max">35</replace>
+        </diff>"#;
+        let merged = crate::xml_diff::apply_xml_diffs(&xml, &[diff.as_slice()]);
+        let patched_prices = super::parse_ware_prices_xml(&merged);
+        assert_eq!(
+            patched_prices.get("energycells"),
+            Some(&WarePrice {
+                min: 10,
+                average: 16,
+                max: 35,
+            })
+        );
     }
 
     #[test]
