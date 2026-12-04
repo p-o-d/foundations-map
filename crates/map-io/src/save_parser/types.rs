@@ -1,8 +1,8 @@
 //! Shared types for the parallel save parser.
 
 use map_domain::world::{
-    EntityId, LiveGateState, LiveObjectKind, ShipModuleAttachment, StationModulePlacement,
-    TradeOffer,
+    EntityHealthState, EntityId, LiveGateState, LiveObjectKind, ShipCargo, ShipModuleAttachment,
+    StationModulePlacement, TradeOffer,
 };
 use std::ops::Range;
 
@@ -64,6 +64,10 @@ pub struct EntityRecord {
     pub job: Option<String>,
     /// Entity carries `state="wreck"` — a destroyed hull, not a live ship.
     pub is_wreck: bool,
+    /// Parsed live hull/shield state (or station module snapshots) for this entity.
+    pub health_state: Option<EntityHealthState>,
+    /// Parsed ship storage macros & cargo items (ships only).
+    pub ship_cargo: Option<ShipCargo>,
 }
 
 /// Live gate record extracted from one `<component class="gate">` inside a sector chunk.
@@ -127,6 +131,8 @@ mod tests {
             name_index: None,
             job: None,
             is_wreck: false,
+            health_state: None,
+            ship_cargo: None,
         };
         assert_eq!(e.id, 0x1_0000_0100);
         assert_eq!(e.display_name_ref.as_deref(), Some("{20102,1701}"));

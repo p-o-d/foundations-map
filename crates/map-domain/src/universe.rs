@@ -39,6 +39,17 @@ pub struct WarePrice {
     pub max: u64,
 }
 
+/// Ship or station storage module capacity specification from a storage macro's
+/// `<properties><cargo max="..." tags="..."/></properties>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageSpec {
+    /// Maximum storage volume in cubic metres (`m³`).
+    pub max_volume: u64,
+    /// Raw space-separated X4 transport tags (e.g. `"container"`, `"solid"`,
+    /// `"liquid"`, or `"container liquid solid"`).
+    pub tags: String,
+}
+
 /// Authoritative endpoint metadata for a jumpgate `Connection`, linking two
 /// `(SectorId, gate_connection_name_lowercase)` endpoints to their entry in
 /// `Universe.connections`. Lets savegame gate-state deltas update connection
@@ -111,6 +122,31 @@ pub struct Universe {
     /// Lowercase ware id (e.g. "energycells") → reference price band (whole Cr)
     /// from `libraries/wares.xml` `<price min="..." average="..." max="..."/>`.
     pub ware_prices: HashMap<String, WarePrice>,
+    /// Lowercase ware id (e.g. "hullparts") → unit cargo volume in `m³` from
+    /// `libraries/wares.xml` `volume="..."`.
+    pub ware_volumes: HashMap<String, u64>,
+    /// Lowercase ship / station-module macro name → maximum hull HP from
+    /// `<properties><hull max="..."/></properties>`.
+    pub macro_hull_max: HashMap<String, f32>,
+    /// Lowercase shield generator macro name → maximum shield capacity (MJ)
+    /// from `<properties><recharge max="..."/></properties>`.
+    pub macro_shield_max: HashMap<String, f32>,
+    /// Lowercase storage module macro name → cargo capacity (`m³`) and
+    /// transport tags from `<properties><cargo max="..." tags="..."/></properties>`.
+    pub macro_storage: HashMap<String, StorageSpec>,
+    /// Lowercase ship / equipment / station-module macro name → build-resource
+    /// value in whole credits (Cr), computed from `libraries/wares.xml`
+    /// `<production>` primary wares × `ware_prices[ware].average`. Used to
+    /// compute salvageable scrap yields on wrecks.
+    pub macro_build_value_cr: HashMap<String, u64>,
+    /// Lowercase macro name → custom scrap ware ID (e.g. `"rawkhaakscrap"`)
+    /// from `<properties><hull scrapware="..."/>`. Macros absent from this map
+    /// yield standard `"rawscrap"`.
+    pub macro_scrap_ware: HashMap<String, String>,
+    /// Lowercase scrap ware ID → hull-to-scrap factor from
+    /// `libraries/parameters.xml` `<scrap><hull ware="..." factor="..."/>`
+    /// (used when a destructible has no `<production>` build resources, e.g. Kha'ak).
+    pub scrap_hull_factors: HashMap<String, f32>,
     /// Lowercase ware id → station/factory display name from `wares.xml`
     /// `factoryname=` (e.g. "energycells" → "Solar Power Plant"). This is the
     /// name the game shows for an NPC factory producing that ware, distinct from

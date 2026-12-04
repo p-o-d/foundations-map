@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use map_domain::universe::StorageSpec;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
@@ -150,6 +151,137 @@ pub fn parse_all_macro_production_wares(xml: &[u8]) -> HashMap<String, String> {
             Err(e) => {
                 eprintln!(
                     "[map] parse_all_macro_production_wares: XML error at byte {}: {e}",
+                    reader.error_position()
+                );
+                break;
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    out
+}
+
+/// Hull, shield, storage, and custom scrap-ware metadata extracted from one or
+/// more X4 macro definitions in a single XML pass.
+#[derive(Debug, Default)]
+pub struct ParsedMacroStats {
+    pub hull_max: HashMap<String, f32>,
+    pub shield_max: HashMap<String, f32>,
+    pub storage: HashMap<String, StorageSpec>,
+    pub scrap_ware: HashMap<String, String>,
+}
+
+/// Extract `<hull max="..."/>`, `<recharge max="..."/>` (shield generators),
+/// and `<cargo max="..." tags="..."/>` (storage modules) from `<properties>`
+/// blocks across single- or multi-macro XML documents.
+pub fn parse_all_macro_stats(xml: &[u8]) -> ParsedMacroStats {
+    let input = xml.strip_prefix(UTF8_BOM).unwrap_or(xml);
+    let mut reader = Reader::from_reader(input);
+    reader.config_mut().trim_text(true);
+    let mut out = ParsedMacroStats::default();
+    // (macro_name_lc, is_shieldgenerator)
+    let mut macro_stack: Vec<Option<(String, bool)>> = Vec::new();
+    let mut props_depth: u32 = 0;
+    let mut buf = Vec::new();
+
+    let apply_elem = |e: &BytesStart<'_>,
+                      macro_stack: &[Option<(String, bool)>],
+                      props_depth: u32,
+                      out: &mut ParsedMacroStats| {
+        if props_depth == 0 {
+            return;
+        }
+        let Some((macro_name, is_shieldgen)) = macro_stack
+            .iter()
+            .rev()
+            .flatten()
+            .next()
+            .map(|(n, s)| (n.as_str(), *s))
+        else {
+            return;
+        };
+        match e.name().as_ref() {
+            "hull" if !is_shieldgen => {
+                if let Some(max_val) = attr_unescaped(e, "max")
+                    .and_then(|s| s.trim().parse::<f32>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                {
+                    out.hull_max
+                        .entry(macro_name.to_string())
+                        .or_insert(max_val);
+                }
+                if let Some(sw) = attr_unescaped(e, "scrapware")
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty())
+                {
+                    out.scrap_ware.entry(macro_name.to_string()).or_insert(sw);
+                }
+            }
+            "recharge" => {
+                if let Some(max_val) = attr_unescaped(e, "max")
+                    .and_then(|s| s.trim().parse::<f32>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                {
+                    out.shield_max
+                        .entry(macro_name.to_string())
+                        .or_insert(max_val);
+                }
+            }
+            "cargo" => {
+                if let Some(max_vol) = attr_unescaped(e, "max")
+                    .and_then(|s| s.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map(|v| v.round() as u64)
+                {
+                    let tags = attr_unescaped(e, "tags")
+                        .map(|s| s.trim().to_lowercase())
+                        .unwrap_or_default();
+                    out.storage
+                        .entry(macro_name.to_string())
+                        .or_insert(StorageSpec {
+                            max_volume: max_vol,
+                            tags,
+                        });
+                }
+            }
+            _ => {}
+        }
+    };
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                "macro" => {
+                    let name = attr_unescaped(e, "name")
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_lowercase());
+                    let is_shieldgen = attr_unescaped(e, "class")
+                        .is_some_and(|c| c.eq_ignore_ascii_case("shieldgenerator"));
+                    macro_stack.push(name.map(|n| (n, is_shieldgen)));
+                }
+                "properties" => {
+                    props_depth += 1;
+                }
+                _ => apply_elem(e, &macro_stack, props_depth, &mut out),
+            },
+            Ok(Event::Empty(ref e)) => {
+                apply_elem(e, &macro_stack, props_depth, &mut out);
+            }
+            Ok(Event::End(ref e)) => match e.name().as_ref() {
+                "macro" => {
+                    macro_stack.pop();
+                }
+                "properties" => {
+                    props_depth = props_depth.saturating_sub(1);
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) => break,
+            Err(e) => {
+                eprintln!(
+                    "[map] parse_all_macro_stats: XML error at byte {}: {e}",
                     reader.error_position()
                 );
                 break;
@@ -345,6 +477,62 @@ mod tests {
         assert_eq!(
             map.get("prod_mod_kyber_macro").map(String::as_str),
             Some("kybercrystals")
+        );
+    }
+
+    #[test]
+    fn parse_all_macro_stats_extracts_hull_shield_and_storage() {
+        let xml = br#"<macros>
+          <macro name="ship_arg_l_destroyer_01_a_macro" class="ship_l">
+            <properties>
+              <hull max="115000"/>
+            </properties>
+          </macro>
+          <macro name="shield_arg_l_standard_01_mk2_macro" class="shieldgenerator">
+            <properties>
+              <recharge max="65688" rate="405" delay="15"/>
+              <hull max="3000" threshold="0.2"/>
+            </properties>
+          </macro>
+          <macro name="storage_arg_l_destroyer_01_a_macro" class="storage">
+            <properties>
+              <cargo max="3100" tags="container"/>
+              <hull integrated="1"/>
+            </properties>
+          </macro>
+          <macro name="ship_kha_m_fighter_01_a_macro" class="ship_m">
+            <properties>
+              <hull max="4000" scrapware="rawkhaakscrap"/>
+            </properties>
+          </macro>
+        </macros>"#;
+        let stats = parse_all_macro_stats(xml);
+        assert_eq!(
+            stats.hull_max.get("ship_arg_l_destroyer_01_a_macro"),
+            Some(&115_000.0)
+        );
+        assert!(
+            !stats
+                .hull_max
+                .contains_key("shield_arg_l_standard_01_mk2_macro"),
+            "shieldgenerator surface hull must not pollute hull_max"
+        );
+        assert_eq!(
+            stats.shield_max.get("shield_arg_l_standard_01_mk2_macro"),
+            Some(&65_688.0)
+        );
+        let st = stats
+            .storage
+            .get("storage_arg_l_destroyer_01_a_macro")
+            .unwrap();
+        assert_eq!(st.max_volume, 3100);
+        assert_eq!(st.tags, "container");
+        assert_eq!(
+            stats
+                .scrap_ware
+                .get("ship_kha_m_fighter_01_a_macro")
+                .map(String::as_str),
+            Some("rawkhaakscrap")
         );
     }
 }

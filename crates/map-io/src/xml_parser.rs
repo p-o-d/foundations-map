@@ -12,7 +12,8 @@ use map_domain::ids::{ClusterId, FactionId, ObjectId, SectorId};
 use map_domain::objects::{StaticObject, StaticObjectKind};
 use map_domain::resources::{ResourceTier, SectorResource};
 use map_domain::universe::{
-    Cluster, Connection, GateConnectionLink, GateType, Sector, Universe, WareGroupMeta, WarePrice,
+    Cluster, Connection, GateConnectionLink, GateType, Sector, StorageSpec, Universe,
+    WareGroupMeta, WarePrice,
 };
 
 use crate::vfs::{VfsIndex, VfsLayerFile};
@@ -302,13 +303,17 @@ fn build_macro_index_from_layers(layers: &[VfsLayerFile]) -> crate::macro_index:
 /// without spending time on FX/weapons/engines/UI/scripts.
 fn should_load_macro_file(path: &str) -> bool {
     let rel = crate::macro_index::strip_extensions_prefix(path);
+    // Load shield generator macros (for shield capacity bars) while still
+    // skipping turrets, engines, weapons, and non-shield surface elements.
+    if rel.starts_with("assets/props/surfaceelements/") {
+        return rel.contains("shield");
+    }
     const SKIP_PREFIXES: &[&str] = &[
         "maps/",
         "assets/fx/",
         "assets/props/weaponsystems/",
         "assets/props/weapon_systems/",
         "assets/props/engines/",
-        "assets/props/surfaceelements/",
         "assets/interiors/",
         "assets/characters/",
         "assets/textures/",
@@ -568,6 +573,7 @@ pub fn parse_galaxy_from_game_with_options(
         "libraries/god.xml",
         "libraries/resourceareas.xml",
         "libraries/region_definitions.xml",
+        "libraries/parameters.xml",
     ]
     .iter()
     .map(|s| (*s).to_string())
@@ -843,6 +849,7 @@ pub fn parse_galaxy_from_game_with_options(
     let mut ware_factory_names: HashMap<String, String> = HashMap::new();
     let mut ware_to_group: HashMap<String, String> = HashMap::new();
     let mut ware_prices: HashMap<String, WarePrice> = HashMap::new();
+    let mut ware_volumes: HashMap<String, u64> = HashMap::new();
     if let Some(docs) = merged_lib_files.get("libraries/wares.xml") {
         for doc in docs {
             for (k, v) in parse_ware_names_xml(doc, &translations) {
@@ -856,6 +863,25 @@ pub fn parse_galaxy_from_game_with_options(
             }
             for (k, v) in parse_ware_prices_xml(doc) {
                 ware_prices.insert(k, v);
+            }
+            for (k, v) in parse_ware_volumes_xml(doc) {
+                ware_volumes.insert(k, v);
+            }
+        }
+    }
+    let mut macro_build_value_cr: HashMap<String, u64> = HashMap::new();
+    if let Some(docs) = merged_lib_files.get("libraries/wares.xml") {
+        for doc in docs {
+            for (k, v) in parse_macro_build_values_xml(doc, &ware_prices) {
+                macro_build_value_cr.insert(k, v);
+            }
+        }
+    }
+    let mut scrap_hull_factors: HashMap<String, f32> = HashMap::new();
+    if let Some(docs) = merged_lib_files.get("libraries/parameters.xml") {
+        for doc in docs {
+            for (k, v) in parse_scrap_hull_factors_xml(doc) {
+                scrap_hull_factors.insert(k, v);
             }
         }
     }
@@ -912,61 +938,82 @@ pub fn parse_galaxy_from_game_with_options(
         macro_file_layers.into_iter().collect();
     macro_layer_items.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let per_file_parsed: Vec<(HashMap<String, String>, HashMap<String, String>)> =
-        macro_layer_items
-            .par_iter()
-            .map(|(path, layers)| {
-                let mut ids: HashMap<String, String> = HashMap::new();
-                let mut prods: HashMap<String, String> = HashMap::new();
-                for doc in load_merged_xml_layers(layers) {
-                    let file_ids =
-                        crate::macro_identification::parse_all_macro_identifications(&doc);
-                    if file_ids.is_empty() {
-                        if let Some(single_id) =
-                            crate::macro_identification::parse_macro_identification(&doc)
-                            && let Some(keys) = path_to_exact_macros.get(path)
-                        {
-                            for k in keys {
-                                ids.insert(k.clone(), single_id.clone());
-                            }
-                        }
-                    } else {
-                        for (k, v) in file_ids {
-                            ids.insert(k, v);
+    type MacroParseBatch = (
+        HashMap<String, String>,
+        HashMap<String, String>,
+        crate::macro_identification::ParsedMacroStats,
+    );
+    let per_file_parsed: Vec<MacroParseBatch> = macro_layer_items
+        .par_iter()
+        .map(|(path, layers)| {
+            let mut ids: HashMap<String, String> = HashMap::new();
+            let mut prods: HashMap<String, String> = HashMap::new();
+            let mut stats = crate::macro_identification::ParsedMacroStats::default();
+            for doc in load_merged_xml_layers(layers) {
+                let file_ids = crate::macro_identification::parse_all_macro_identifications(&doc);
+                if file_ids.is_empty() {
+                    if let Some(single_id) =
+                        crate::macro_identification::parse_macro_identification(&doc)
+                        && let Some(keys) = path_to_exact_macros.get(path)
+                    {
+                        for k in keys {
+                            ids.insert(k.clone(), single_id.clone());
                         }
                     }
-
-                    let file_prods =
-                        crate::macro_identification::parse_all_macro_production_wares(&doc);
-                    if file_prods.is_empty() {
-                        if let Some(single_ware) = parse_macro_production_ware(&doc)
-                            && let Some(keys) = path_to_exact_macros.get(path)
-                        {
-                            for k in keys {
-                                prods.insert(k.clone(), single_ware.clone());
-                            }
-                        }
-                    } else {
-                        for (k, v) in file_prods {
-                            prods.insert(k, v);
-                        }
+                } else {
+                    for (k, v) in file_ids {
+                        ids.insert(k, v);
                     }
                 }
-                (ids, prods)
-            })
-            .collect();
+
+                let file_prods =
+                    crate::macro_identification::parse_all_macro_production_wares(&doc);
+                if file_prods.is_empty() {
+                    if let Some(single_ware) = parse_macro_production_ware(&doc)
+                        && let Some(keys) = path_to_exact_macros.get(path)
+                    {
+                        for k in keys {
+                            prods.insert(k.clone(), single_ware.clone());
+                        }
+                    }
+                } else {
+                    for (k, v) in file_prods {
+                        prods.insert(k, v);
+                    }
+                }
+
+                let file_stats = crate::macro_identification::parse_all_macro_stats(&doc);
+                stats.hull_max.extend(file_stats.hull_max);
+                stats.shield_max.extend(file_stats.shield_max);
+                stats.storage.extend(file_stats.storage);
+                stats.scrap_ware.extend(file_stats.scrap_ware);
+            }
+            (ids, prods, stats)
+        })
+        .collect();
 
     let mut macro_identifications: HashMap<String, String> = HashMap::new();
     let mut prod_module_wares: HashMap<String, String> = HashMap::new();
-    for (ids, prods) in per_file_parsed {
+    let mut macro_hull_max: HashMap<String, f32> = HashMap::new();
+    let mut macro_shield_max: HashMap<String, f32> = HashMap::new();
+    let mut macro_storage: HashMap<String, StorageSpec> = HashMap::new();
+    let mut macro_scrap_ware: HashMap<String, String> = HashMap::new();
+    for (ids, prods, stats) in per_file_parsed {
         macro_identifications.extend(ids);
         prod_module_wares.extend(prods);
+        macro_hull_max.extend(stats.hull_max);
+        macro_shield_max.extend(stats.shield_max);
+        macro_storage.extend(stats.storage);
+        macro_scrap_ware.extend(stats.scrap_ware);
     }
     eprintln!(
-        "[map] Macro identifications: {} ({} ms), prod modules: {}",
+        "[map] Macro identifications: {} ({} ms), prod modules: {}, hulls: {}, shields: {}, storages: {}",
         macro_identifications.len(),
         t_macro_id.elapsed().as_millis(),
         prod_module_wares.len(),
+        macro_hull_max.len(),
+        macro_shield_max.len(),
+        macro_storage.len(),
     );
 
     // 13. Factions & colors (last-wins across merged base/diff/extension layers).
@@ -1533,6 +1580,13 @@ pub fn parse_galaxy_from_game_with_options(
         faction_table: HashMap::new(),
         ware_names,
         ware_prices,
+        ware_volumes,
+        macro_hull_max,
+        macro_shield_max,
+        macro_storage,
+        macro_build_value_cr,
+        macro_scrap_ware,
+        scrap_hull_factors,
         ware_factory_names,
         prod_module_wares,
         job_names,
@@ -4230,6 +4284,247 @@ pub fn parse_ware_prices_xml(xml: &[u8]) -> HashMap<String, WarePrice> {
     out
 }
 
+/// Parse `libraries/wares.xml` unit cargo volumes (`volume="..."`) into
+/// `ware_id (lowercase) -> volume (m³)`.
+pub fn parse_ware_volumes_xml(xml: &[u8]) -> HashMap<String, u64> {
+    let input = strip_bom_bytes(xml);
+    let mut reader = Reader::from_reader(input);
+    reader.config_mut().trim_text(true);
+    let mut out: HashMap<String, u64> = HashMap::new();
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) if e.name().as_ref() == "ware" => {
+                if let Some(id) = attr_value(e, "id")
+                    && let Some(vol) = parse_u64_price(attr_value(e, "volume"))
+                    && vol > 0
+                {
+                    let id_lc = id.trim().to_lowercase();
+                    if !id_lc.is_empty() {
+                        out.insert(id_lc, vol);
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => {
+                eprintln!(
+                    "[map] parse_ware_volumes_xml: XML error at byte {}: {e}",
+                    reader.error_position()
+                );
+                break;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Parse `libraries/wares.xml` build-resource costs per `<component ref="..."/>`
+/// macro, returning `macro_name (lowercase) -> build_value_cr (u64)`.
+///
+/// Prefers `<production method="default">` when multiple production methods are
+/// defined, falling back to the first `<production>` block.
+pub fn parse_macro_build_values_xml(
+    xml: &[u8],
+    ware_prices: &HashMap<String, WarePrice>,
+) -> HashMap<String, u64> {
+    let input = strip_bom_bytes(xml);
+    let mut reader = Reader::from_reader(input);
+    reader.config_mut().trim_text(true);
+    let mut out: HashMap<String, u64> = HashMap::new();
+    let mut buf = Vec::new();
+
+    let mut xml_depth: u32 = 0;
+    let mut ware_depth: Option<u32> = None;
+    let mut component_ref: Option<String> = None;
+    let mut best_value_cr: Option<u64> = None;
+    let mut best_is_default = false;
+
+    let mut prod_depth: Option<u32> = None;
+    let mut prod_is_default = false;
+    let mut prod_value_cr: u64 = 0;
+    let mut primary_depth: Option<u32> = None;
+
+    let finish_ware = |comp_ref: &mut Option<String>,
+                       best_val: &mut Option<u64>,
+                       best_def: &mut bool,
+                       out: &mut HashMap<String, u64>| {
+        if let (Some(mac), Some(val)) = (comp_ref.take(), best_val.take())
+            && val > 0
+        {
+            out.insert(mac, val);
+        }
+        *best_def = false;
+    };
+
+    loop {
+        buf.clear();
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => {
+                xml_depth += 1;
+                match e.name().as_ref() {
+                    "ware" if ware_depth.is_none() => {
+                        ware_depth = Some(xml_depth);
+                        component_ref = None;
+                        best_value_cr = None;
+                        best_is_default = false;
+                    }
+                    "production" if ware_depth.is_some_and(|wd| xml_depth == wd + 1) => {
+                        prod_depth = Some(xml_depth);
+                        prod_is_default = attr_value(e, "method")
+                            .as_deref()
+                            .is_some_and(|m| m.eq_ignore_ascii_case("default"));
+                        prod_value_cr = 0;
+                    }
+                    "primary" if prod_depth.is_some_and(|pd| xml_depth == pd + 1) => {
+                        primary_depth = Some(xml_depth);
+                    }
+                    "ware" if primary_depth.is_some_and(|prd| xml_depth == prd + 1) => {
+                        if let Some(rw) = attr_value(e, "ware")
+                            && let Some(amt) = parse_u64_price(attr_value(e, "amount"))
+                            && let Some(wp) = ware_prices.get(&rw.trim().to_lowercase())
+                        {
+                            prod_value_cr =
+                                prod_value_cr.saturating_add(amt.saturating_mul(wp.average));
+                        }
+                    }
+                    "component" if ware_depth.is_some_and(|wd| xml_depth == wd + 1) => {
+                        if let Some(r) = attr_value(e, "ref") {
+                            let r_lc = r.trim().to_lowercase();
+                            if !r_lc.is_empty() {
+                                component_ref = Some(r_lc);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                let elem_depth = xml_depth + 1;
+                match e.name().as_ref() {
+                    "ware" if primary_depth.is_some_and(|prd| elem_depth == prd + 1) => {
+                        if let Some(rw) = attr_value(e, "ware")
+                            && let Some(amt) = parse_u64_price(attr_value(e, "amount"))
+                            && let Some(wp) = ware_prices.get(&rw.trim().to_lowercase())
+                        {
+                            prod_value_cr =
+                                prod_value_cr.saturating_add(amt.saturating_mul(wp.average));
+                        }
+                    }
+                    "component" if ware_depth.is_some_and(|wd| elem_depth == wd + 1) => {
+                        if let Some(r) = attr_value(e, "ref") {
+                            let r_lc = r.trim().to_lowercase();
+                            if !r_lc.is_empty() {
+                                component_ref = Some(r_lc);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                match e.name().as_ref() {
+                    "primary" if primary_depth == Some(xml_depth) => {
+                        primary_depth = None;
+                    }
+                    "production" if prod_depth == Some(xml_depth) => {
+                        if prod_value_cr > 0
+                            && (best_value_cr.is_none() || (prod_is_default && !best_is_default))
+                        {
+                            best_value_cr = Some(prod_value_cr);
+                            best_is_default = prod_is_default;
+                        }
+                        prod_depth = None;
+                        primary_depth = None;
+                    }
+                    "ware" if ware_depth == Some(xml_depth) => {
+                        finish_ware(
+                            &mut component_ref,
+                            &mut best_value_cr,
+                            &mut best_is_default,
+                            &mut out,
+                        );
+                        ware_depth = None;
+                        prod_depth = None;
+                        primary_depth = None;
+                    }
+                    _ => {}
+                }
+                xml_depth = xml_depth.saturating_sub(1);
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => {
+                eprintln!(
+                    "[map] parse_macro_build_values_xml: XML error at byte {}: {e}",
+                    reader.error_position()
+                );
+                break;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Parse `libraries/parameters.xml` `<scrap><hull ware="..." factor="..."/></scrap>`
+/// factors into `ware_id (lowercase) -> factor`.
+pub fn parse_scrap_hull_factors_xml(xml: &[u8]) -> HashMap<String, f32> {
+    let input = strip_bom_bytes(xml);
+    let mut reader = Reader::from_reader(input);
+    reader.config_mut().trim_text(true);
+    let mut out: HashMap<String, f32> = HashMap::new();
+    let mut buf = Vec::new();
+    let mut in_scrap: u32 = 0;
+
+    loop {
+        buf.clear();
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                "scrap" => in_scrap += 1,
+                "hull" if in_scrap > 0 => {
+                    if let Some(ware) = attr_value(e, "ware")
+                        && let Some(factor) = attr_value(e, "factor")
+                            .and_then(|s| s.trim().parse::<f32>().ok())
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                    {
+                        let ware_lc = ware.trim().to_lowercase();
+                        if !ware_lc.is_empty() {
+                            out.insert(ware_lc, factor);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(ref e)) if in_scrap > 0 && e.name().as_ref() == "hull" => {
+                if let Some(ware) = attr_value(e, "ware")
+                    && let Some(factor) = attr_value(e, "factor")
+                        .and_then(|s| s.trim().parse::<f32>().ok())
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                {
+                    let ware_lc = ware.trim().to_lowercase();
+                    if !ware_lc.is_empty() {
+                        out.insert(ware_lc, factor);
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) if e.name().as_ref() == "scrap" => {
+                in_scrap = in_scrap.saturating_sub(1);
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => {
+                eprintln!(
+                    "[map] parse_scrap_hull_factors_xml: XML error at byte {}: {e}",
+                    reader.error_position()
+                );
+                break;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Parse `libraries/waregroups.xml` into `group_id (lowercase) -> WareGroupMeta`.
 pub fn parse_ware_groups_xml(
     xml: &[u8],
@@ -4618,6 +4913,62 @@ mod tests {
                 max: 100,
             })
         );
+
+        let vols = super::parse_ware_volumes_xml(
+            br#"<wares>
+              <ware id="hullparts" volume="12"/>
+              <ware id="energycells" volume="1"/>
+              <ware id="virtual" volume="0"/>
+            </wares>"#,
+        );
+        assert_eq!(vols.get("hullparts"), Some(&12));
+        assert_eq!(vols.get("energycells"), Some(&1));
+        assert!(!vols.contains_key("virtual"));
+
+        // Verify build-resource value calculation prefers method="default"
+        let mut ref_prices = HashMap::new();
+        ref_prices.insert(
+            "energycells".into(),
+            WarePrice {
+                min: 10,
+                average: 16,
+                max: 22,
+            },
+        );
+        ref_prices.insert(
+            "hullparts".into(),
+            WarePrice {
+                min: 146,
+                average: 209,
+                max: 272,
+            },
+        );
+        let build_vals = super::parse_macro_build_values_xml(
+            br#"<wares>
+              <ware id="ship_arg_s_fighter_01_a">
+                <production method="closedloop">
+                  <primary><ware ware="energycells" amount="999"/></primary>
+                </production>
+                <production method="default">
+                  <primary>
+                    <ware ware="energycells" amount="56"/>
+                    <ware ware="hullparts" amount="122"/>
+                  </primary>
+                </production>
+                <component ref="ship_arg_s_fighter_01_a_macro"/>
+              </ware>
+            </wares>"#,
+            &ref_prices,
+        );
+        assert_eq!(
+            build_vals.get("ship_arg_s_fighter_01_a_macro"),
+            Some(&(56 * 16 + 122 * 209))
+        );
+
+        let scrap_factors = super::parse_scrap_hull_factors_xml(
+            br#"<parameters><economy><scrap buffer="2000"><hull ware="rawkhaakscrap" factor="500"/></scrap></economy></parameters>"#,
+        );
+        assert_eq!(scrap_factors.get("rawkhaakscrap"), Some(&500.0));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use crate::ids::{FactionId, SectorId};
-use crate::universe::WarePrice;
+use crate::universe::{Universe, WarePrice};
 use glam::{Quat, Vec3};
 use std::collections::{HashMap, HashSet};
 
@@ -73,6 +73,142 @@ pub struct LiveGateRecord {
     pub state: LiveGateState,
 }
 
+/// One structural module's live hull & shield state inside a station save.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StationModuleHealth {
+    /// Lowercase module macro name (e.g. `"prod_gen_hullparts_macro"`).
+    pub macro_name: String,
+    /// Explicit `<hull value="..."/>` HP when damaged/rebuilding, `Some(0.0)`
+    /// when `state="wreck"`, or `None` when undamaged (100% of macro max).
+    pub hull_value: Option<f32>,
+    /// Lowercase macros of installed `<component class="shieldgenerator"/>`
+    /// children attached to this module.
+    pub shield_macros: Vec<String>,
+    /// Total named shield groups recorded under the station's `<shields>` for
+    /// this module (`<group context="[mod]" group="..."/>`).
+    pub shield_groups_total: u16,
+    /// Number of those shield groups carrying an explicit `value="..."` attr.
+    pub shield_groups_explicit: u16,
+    /// Sum of explicit `value="..."` MJ values across those groups.
+    pub shield_explicit_sum: f32,
+}
+
+/// Raw save-parsed hull & shield state for a ship or station. Resolved against
+/// `Universe` macro stats (`macro_hull_max`, `macro_shield_max`) at display time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EntityHealthState {
+    /// Ships: explicit `<hull value="..."/>` when damaged (`None` = 100%).
+    pub hull_value: Option<f32>,
+    /// Ships: explicit main-hull `<shields><group value="..."/>` (without `group=`)
+    /// when depleted (`None` = 100%).
+    pub shield_value: Option<f32>,
+    /// Ships: capacity multiplier from `<modification capacity="..."/>` on the
+    /// main shield group (default `1.0`).
+    pub shield_capacity_mult: f32,
+    /// Ships: lowercase macros of main-hull `<component class="shieldgenerator"/>`
+    /// children (size-matched to the ship class, excluding turret-group shields).
+    pub ship_shield_macros: Vec<String>,
+    /// Stations: per-module live hull & shield snapshots (empty for ships).
+    pub station_modules: Vec<StationModuleHealth>,
+}
+
+impl Default for EntityHealthState {
+    fn default() -> Self {
+        Self {
+            hull_value: None,
+            shield_value: None,
+            shield_capacity_mult: 1.0,
+            ship_shield_macros: Vec::new(),
+            station_modules: Vec::new(),
+        }
+    }
+}
+
+impl EntityHealthState {
+    pub fn is_empty_for_ship(&self) -> bool {
+        self.hull_value.is_none()
+            && self.shield_value.is_none()
+            && (self.shield_capacity_mult - 1.0).abs() < 1e-6
+            && self.ship_shield_macros.is_empty()
+            && self.station_modules.is_empty()
+    }
+}
+
+/// Resolved current vs maximum hull (HP) and shield (MJ) values ready for UI.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedHealth {
+    pub hull_current: f32,
+    pub hull_max: f32,
+    pub shield_current: f32,
+    pub shield_max: f32,
+}
+
+impl ResolvedHealth {
+    pub fn hull_fraction(&self) -> Option<f32> {
+        (self.hull_max > 0.0).then(|| (self.hull_current / self.hull_max).clamp(0.0, 1.0))
+    }
+
+    pub fn shield_fraction(&self) -> Option<f32> {
+        (self.shield_max > 0.0).then(|| (self.shield_current / self.shield_max).clamp(0.0, 1.0))
+    }
+}
+
+/// One stacked ware currently held in a ship's cargo bay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CargoItem {
+    pub ware_id: String,
+    pub amount: u64,
+}
+
+/// Raw ship storage & cargo snapshot parsed from `<component class="storage">`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShipCargo {
+    /// Lowercase storage module macro names installed on the ship.
+    pub storage_macros: Vec<String>,
+    /// Live ware stacks held in cargo (`amount > 0`).
+    pub items: Vec<CargoItem>,
+}
+
+impl ShipCargo {
+    pub fn is_empty(&self) -> bool {
+        self.storage_macros.is_empty() && self.items.is_empty()
+    }
+}
+
+/// One ware stack resolved against `Universe::ware_volumes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCargoItem {
+    pub ware_id: String,
+    pub amount: u64,
+    pub unit_volume: u64,
+    pub total_volume: u64,
+}
+
+/// Resolved ship cargo capacity (`m³`), storage tags, and sorted items ready for UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedShipCargo {
+    pub used_volume: u64,
+    pub max_volume: u64,
+    /// Human-readable storage classes (e.g. `["Container"]`, `["Solid"]`, `["Universal"]`).
+    pub storage_labels: Vec<String>,
+    pub items: Vec<ResolvedCargoItem>,
+}
+
+impl ResolvedShipCargo {
+    pub fn fill_fraction(&self) -> Option<f32> {
+        (self.max_volume > 0)
+            .then(|| (self.used_volume as f32 / self.max_volume as f32).clamp(0.0, 1.0))
+    }
+}
+
+/// Resolved salvageable scrap yield for one scrap ware type on a wreck
+/// (e.g. `rawscrap` or `rawkhaakscrap`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WreckScrapEntry {
+    pub ware_id: String,
+    pub amount: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct World {
     pub names: HashMap<EntityId, String>,
@@ -104,6 +240,11 @@ pub struct World {
     /// shields, dockareas, bridges) captured from each live ship's direct
     /// `<connections>` children for 3D ship previews.
     pub ship_modules: HashMap<EntityId, Vec<ShipModuleAttachment>>,
+    /// Live hull & shield state per ship/station (absent for undamaged shieldless
+    /// ships, which resolve 100% hull directly from `Universe::macro_hull_max`).
+    pub health_states: HashMap<EntityId, EntityHealthState>,
+    /// Live storage macros & cargo stacks per ship.
+    pub ship_cargo: HashMap<EntityId, ShipCargo>,
     /// Stations carrying a wharf build-module (builds S/M ships). Drives the
     /// "Wharfs" map filter.
     pub wharf_stations: HashSet<EntityId>,
@@ -170,6 +311,8 @@ impl World {
             production_modules: HashMap::new(),
             station_modules: HashMap::new(),
             ship_modules: HashMap::new(),
+            health_states: HashMap::new(),
+            ship_cargo: HashMap::new(),
             wharf_stations: HashSet::new(),
             shipyard_stations: HashSet::new(),
             trade_stations: HashSet::new(),
@@ -265,6 +408,353 @@ impl World {
 
     pub fn ship_modules_of(&self, id: EntityId) -> &[ShipModuleAttachment] {
         self.ship_modules.get(&id).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub fn ship_cargo_of(&self, id: EntityId) -> Option<&ShipCargo> {
+        self.ship_cargo.get(&id)
+    }
+
+    /// Resolve current and maximum hull (HP) & shield (MJ) for a live ship or
+    /// station against `universe`'s macro statistics (`macro_hull_max`,
+    /// `macro_shield_max`). Returns `None` when neither hull nor shield capacity
+    /// can be determined and the entity is not a wreck.
+    pub fn resolve_health(&self, id: EntityId, universe: &Universe) -> Option<ResolvedHealth> {
+        let kind = self.kinds.get(&id)?;
+        let is_wreck = self.wreck_entities.contains(&id);
+        let state = self.health_states.get(&id);
+
+        if matches!(kind, LiveObjectKind::Station) {
+            let mut hull_max = 0.0_f32;
+            let mut hull_cur = 0.0_f32;
+            let mut shield_max = 0.0_f32;
+            let mut shield_cur = 0.0_f32;
+
+            if let Some(st) = state {
+                for m in &st.station_modules {
+                    let mod_hull_max = universe
+                        .macro_hull_max
+                        .get(&m.macro_name)
+                        .copied()
+                        .unwrap_or(0.0);
+                    if mod_hull_max > 0.0 {
+                        hull_max += mod_hull_max;
+                        let cur = if is_wreck {
+                            0.0
+                        } else {
+                            m.hull_value
+                                .unwrap_or(mod_hull_max)
+                                .clamp(0.0, mod_hull_max)
+                        };
+                        hull_cur += cur;
+                    }
+
+                    let mut mod_shield_max = 0.0_f32;
+                    for sm in &m.shield_macros {
+                        if let Some(&smax) = universe.macro_shield_max.get(sm)
+                            && smax > 0.0
+                        {
+                            mod_shield_max += smax;
+                        }
+                    }
+                    if mod_shield_max > 0.0 {
+                        shield_max += mod_shield_max;
+                        let cur = if is_wreck {
+                            0.0
+                        } else if m.shield_groups_total == 0 || m.shield_groups_explicit == 0 {
+                            mod_shield_max
+                        } else {
+                            let full_groups = m
+                                .shield_groups_total
+                                .saturating_sub(m.shield_groups_explicit);
+                            let full_share = mod_shield_max
+                                * (full_groups as f32 / m.shield_groups_total as f32);
+                            (m.shield_explicit_sum + full_share).clamp(0.0, mod_shield_max)
+                        };
+                        shield_cur += cur;
+                    }
+                }
+            }
+
+            // Fallback: if a station had no parsed module list yet (e.g. simple
+            // test fixture or non-modular station), check its base macro hull.
+            if hull_max <= 0.0
+                && let Some(mac) = self.names.get(&id)
+                && let Some(&base_max) = universe.macro_hull_max.get(&mac.to_lowercase())
+                && base_max > 0.0
+            {
+                hull_max = base_max;
+                hull_cur = if is_wreck {
+                    0.0
+                } else {
+                    state
+                        .and_then(|s| s.hull_value)
+                        .unwrap_or(base_max)
+                        .clamp(0.0, base_max)
+                };
+            }
+
+            if hull_max <= 0.0 && shield_max <= 0.0 && !is_wreck {
+                return None;
+            }
+            return Some(ResolvedHealth {
+                hull_current: hull_cur,
+                hull_max,
+                shield_current: shield_cur,
+                shield_max,
+            });
+        }
+
+        // Ship (XS / S / M / L / XL)
+        let macro_lc = self.names.get(&id).map(|s| s.to_lowercase());
+        let hull_max = macro_lc
+            .as_deref()
+            .and_then(|m| universe.macro_hull_max.get(m).copied())
+            .unwrap_or(0.0);
+        let hull_current = if is_wreck {
+            0.0
+        } else if let Some(v) = state.and_then(|s| s.hull_value) {
+            if hull_max > 0.0 {
+                v.clamp(0.0, hull_max)
+            } else {
+                v.max(0.0)
+            }
+        } else {
+            hull_max
+        };
+        let hull_max = if hull_max <= 0.0 && hull_current > 0.0 {
+            hull_current
+        } else {
+            hull_max
+        };
+
+        let mut base_shield_max = 0.0_f32;
+        if let Some(st) = state {
+            for sm in &st.ship_shield_macros {
+                if let Some(&smax) = universe.macro_shield_max.get(sm)
+                    && smax > 0.0
+                {
+                    base_shield_max += smax;
+                }
+            }
+        }
+        let mult = state
+            .map(|s| {
+                if s.shield_capacity_mult.is_finite() && s.shield_capacity_mult > 0.0 {
+                    s.shield_capacity_mult
+                } else {
+                    1.0
+                }
+            })
+            .unwrap_or(1.0);
+        let mut shield_max = base_shield_max * mult;
+        let shield_current = if is_wreck {
+            0.0
+        } else if let Some(v) = state.and_then(|s| s.shield_value) {
+            let v = v.max(0.0);
+            if shield_max > 0.0 {
+                // Modded shields or slight rounding can make `v` slightly exceed
+                // unmodded base; clamp cleanly to `max(shield_max, v)` only if
+                // within tolerance, otherwise cap at `shield_max`.
+                if v > shield_max && mult == 1.0 {
+                    shield_max = v;
+                }
+                v.clamp(0.0, shield_max)
+            } else {
+                shield_max = v;
+                v
+            }
+        } else {
+            shield_max
+        };
+
+        if hull_max <= 0.0 && shield_max <= 0.0 && !is_wreck {
+            return None;
+        }
+        Some(ResolvedHealth {
+            hull_current,
+            hull_max,
+            shield_current,
+            shield_max,
+        })
+    }
+
+    /// Resolve a ship's cargo bay capacity (`m³`), storage classes, and items
+    /// against `universe`'s storage macros and ware volumes.
+    pub fn resolve_ship_cargo(
+        &self,
+        id: EntityId,
+        universe: &Universe,
+    ) -> Option<ResolvedShipCargo> {
+        let kind = self.kinds.get(&id)?;
+        if matches!(kind, LiveObjectKind::Station) {
+            return None;
+        }
+        let cargo = self.ship_cargo.get(&id)?;
+        if cargo.is_empty() {
+            return None;
+        }
+
+        let mut max_volume: u64 = 0;
+        let mut has_container = false;
+        let mut has_solid = false;
+        let mut has_liquid = false;
+        for sm in &cargo.storage_macros {
+            if let Some(spec) = universe.macro_storage.get(sm) {
+                max_volume = max_volume.saturating_add(spec.max_volume);
+                for tok in spec.tags.split_whitespace() {
+                    if tok.eq_ignore_ascii_case("container") {
+                        has_container = true;
+                    } else if tok.eq_ignore_ascii_case("solid") {
+                        has_solid = true;
+                    } else if tok.eq_ignore_ascii_case("liquid") {
+                        has_liquid = true;
+                    }
+                }
+            }
+        }
+
+        let storage_labels = if has_container && has_solid && has_liquid {
+            vec!["Universal".to_string()]
+        } else {
+            let mut labels = Vec::new();
+            if has_container {
+                labels.push("Container".to_string());
+            }
+            if has_solid {
+                labels.push("Solid".to_string());
+            }
+            if has_liquid {
+                labels.push("Liquid".to_string());
+            }
+            labels
+        };
+
+        let mut used_volume: u64 = 0;
+        let mut items: Vec<ResolvedCargoItem> = Vec::with_capacity(cargo.items.len());
+        for it in &cargo.items {
+            if it.amount == 0 {
+                continue;
+            }
+            let unit_volume = universe.ware_volumes.get(&it.ware_id).copied().unwrap_or(1);
+            let total_volume = it.amount.saturating_mul(unit_volume);
+            used_volume = used_volume.saturating_add(total_volume);
+            items.push(ResolvedCargoItem {
+                ware_id: it.ware_id.clone(),
+                amount: it.amount,
+                unit_volume,
+                total_volume,
+            });
+        }
+
+        if max_volume == 0 && items.is_empty() {
+            return None;
+        }
+
+        Some(ResolvedShipCargo {
+            used_volume,
+            max_volume,
+            storage_labels,
+            items,
+        })
+    }
+
+    /// Estimate the salvageable scrap yield (e.g. `rawscrap` or `rawkhaakscrap`)
+    /// contained in a wrecked ship or station using X4's `wares.xml` build
+    /// resources and `parameters.xml` `<scrap><hull .../>` rules.
+    ///
+    /// Returns an empty vector for non-wreck entities.
+    pub fn resolve_wreck_scrap(&self, id: EntityId, universe: &Universe) -> Vec<WreckScrapEntry> {
+        if !self.wreck_entities.contains(&id) {
+            return Vec::new();
+        }
+        let Some(kind) = self.kinds.get(&id) else {
+            return Vec::new();
+        };
+
+        let mut totals_by_ware: HashMap<String, f64> = HashMap::new();
+        let mut add_macro = |macro_lc: &str| {
+            let scrap_ware = universe
+                .macro_scrap_ware
+                .get(macro_lc)
+                .map(String::as_str)
+                .unwrap_or("rawscrap");
+            let scrap_avg = universe
+                .ware_prices
+                .get(scrap_ware)
+                .map(|wp| wp.average)
+                .unwrap_or(0);
+            if scrap_avg == 0 {
+                return;
+            }
+
+            let raw_amount = if let Some(&build_cr) = universe.macro_build_value_cr.get(macro_lc)
+                && build_cr > 0
+            {
+                build_cr as f64 / scrap_avg as f64
+            } else if let Some(&factor) = universe.scrap_hull_factors.get(scrap_ware)
+                && factor > 0.0
+                && let Some(&hull_max) = universe.macro_hull_max.get(macro_lc)
+                && hull_max > 0.0
+            {
+                // `parameters.xml` hull factor is in centi-credits per HP; divide by
+                // `scrap_avg * 100` (centi-credits per unit) to obtain ware units.
+                (hull_max as f64 * factor as f64) / (scrap_avg as f64 * 100.0)
+            } else {
+                0.0
+            };
+
+            if raw_amount > 0.0 {
+                *totals_by_ware.entry(scrap_ware.to_string()).or_insert(0.0) += raw_amount;
+            }
+        };
+
+        if matches!(kind, LiveObjectKind::Station) {
+            let mut counted_modules = false;
+            if let Some(hs) = self.health_states.get(&id)
+                && !hs.station_modules.is_empty()
+            {
+                counted_modules = true;
+                for m in &hs.station_modules {
+                    add_macro(&m.macro_name);
+                    for sm in &m.shield_macros {
+                        add_macro(sm);
+                    }
+                }
+            }
+            if !counted_modules {
+                let mods = self.station_modules_of(id);
+                if !mods.is_empty() {
+                    counted_modules = true;
+                    for m in mods {
+                        add_macro(&m.macro_name);
+                    }
+                }
+            }
+            if !counted_modules && let Some(mac) = self.names.get(&id) {
+                add_macro(&mac.to_lowercase());
+            }
+        } else {
+            if let Some(mac) = self.names.get(&id) {
+                add_macro(&mac.to_lowercase());
+            }
+            for eq in self.ship_modules_of(id) {
+                add_macro(&eq.macro_name);
+            }
+        }
+
+        let mut out: Vec<WreckScrapEntry> = totals_by_ware
+            .into_iter()
+            .filter_map(|(ware_id, raw)| {
+                let amount = raw.round() as u64;
+                (amount > 0).then_some(WreckScrapEntry { ware_id, amount })
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.amount
+                .cmp(&a.amount)
+                .then_with(|| a.ware_id.cmp(&b.ware_id))
+        });
+        out
     }
 
     pub fn entities_in_sector(&self, sector: SectorId) -> &[EntityId] {
@@ -841,6 +1331,244 @@ mod tests {
         let ev_buy = high_buy.evaluate(malformed).unwrap();
         assert!((ev_buy.deal_score - 1.0).abs() < 1e-6);
         assert_eq!(ev_buy.tier, DealTier::Great);
+    }
+
+    #[test]
+    fn resolve_health_covers_ships_stations_wrecks_and_shield_mods() {
+        let mut u = Universe::default();
+        u.macro_hull_max.insert("ship_m_corvette".into(), 10_000.0);
+        u.macro_hull_max.insert("prod_hullparts".into(), 200_000.0);
+        u.macro_hull_max.insert("defence_disc".into(), 100_000.0);
+        u.macro_shield_max.insert("shield_m_mk2".into(), 5_000.0);
+        u.macro_shield_max.insert("shield_l_mk1".into(), 50_000.0);
+
+        let mut w = World::new();
+        // 1. Undamaged ship with no health_states entry -> 100% hull, 0 shield
+        w.insert_entity(
+            1,
+            "ship_m_corvette".into(),
+            LiveObjectKind::ShipMedium,
+            None,
+            Vec3::ZERO,
+            sector_a(),
+            None,
+            None,
+        );
+        let h1 = w.resolve_health(1, &u).unwrap();
+        assert_eq!(h1.hull_current, 10_000.0);
+        assert_eq!(h1.hull_max, 10_000.0);
+        assert_eq!(h1.hull_fraction(), Some(1.0));
+        assert_eq!(h1.shield_fraction(), None);
+
+        // 2. Damaged ship with 2x M shields + 1.1x capacity mod and partial shield
+        w.insert_entity(
+            2,
+            "ship_m_corvette".into(),
+            LiveObjectKind::ShipMedium,
+            None,
+            Vec3::ZERO,
+            sector_a(),
+            None,
+            None,
+        );
+        w.health_states.insert(
+            2,
+            EntityHealthState {
+                hull_value: Some(4_500.0),
+                shield_value: Some(5_500.0),
+                shield_capacity_mult: 1.1,
+                ship_shield_macros: vec!["shield_m_mk2".into(), "shield_m_mk2".into()],
+                station_modules: Vec::new(),
+            },
+        );
+        let h2 = w.resolve_health(2, &u).unwrap();
+        assert!((h2.hull_fraction().unwrap() - 0.45).abs() < 1e-5);
+        assert!((h2.shield_max - 11_000.0).abs() < 1e-3);
+        assert!((h2.shield_fraction().unwrap() - 0.5).abs() < 1e-5);
+
+        // 3. Station with 1 undamaged prod module + 1 damaged defence module with 2/4 full shield groups
+        w.insert_entity(
+            3,
+            "station_gen_factory_base_01_macro".into(),
+            LiveObjectKind::Station,
+            None,
+            Vec3::ZERO,
+            sector_a(),
+            None,
+            None,
+        );
+        w.health_states.insert(
+            3,
+            EntityHealthState {
+                station_modules: vec![
+                    StationModuleHealth {
+                        macro_name: "prod_hullparts".into(),
+                        hull_value: None,
+                        shield_macros: Vec::new(),
+                        shield_groups_total: 0,
+                        shield_groups_explicit: 0,
+                        shield_explicit_sum: 0.0,
+                    },
+                    StationModuleHealth {
+                        macro_name: "defence_disc".into(),
+                        hull_value: Some(40_000.0),
+                        shield_macros: vec!["shield_l_mk1".into(), "shield_l_mk1".into()],
+                        shield_groups_total: 4,
+                        shield_groups_explicit: 2,
+                        shield_explicit_sum: 10_000.0,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let h3 = w.resolve_health(3, &u).unwrap();
+        assert_eq!(h3.hull_max, 300_000.0);
+        assert_eq!(h3.hull_current, 240_000.0);
+        assert!((h3.hull_fraction().unwrap() - 0.8).abs() < 1e-5);
+        assert_eq!(h3.shield_max, 100_000.0);
+        // 2 full groups out of 4 = 50,000 + 10,000 explicit = 60,000 / 100,000 = 60%
+        assert!((h3.shield_current - 60_000.0).abs() < 1e-3);
+        assert!((h3.shield_fraction().unwrap() - 0.6).abs() < 1e-5);
+
+        // 4. Wreck reports 0 hull & 0 shield
+        w.wreck_entities.insert(2);
+        let hw = w.resolve_health(2, &u).unwrap();
+        assert_eq!(hw.hull_current, 0.0);
+        assert_eq!(hw.shield_current, 0.0);
+    }
+
+    #[test]
+    fn resolve_ship_cargo_computes_volume_and_storage_labels() {
+        use crate::universe::StorageSpec;
+        let mut u = Universe::default();
+        u.macro_storage.insert(
+            "storage_m_trans".into(),
+            StorageSpec {
+                max_volume: 8_200,
+                tags: "container".into(),
+            },
+        );
+        u.ware_volumes.insert("hullparts".into(), 12);
+        u.ware_volumes.insert("energycells".into(), 1);
+
+        let mut w = World::new();
+        w.insert_entity(
+            10,
+            "ship_m_trans".into(),
+            LiveObjectKind::ShipMedium,
+            None,
+            Vec3::ZERO,
+            sector_a(),
+            None,
+            None,
+        );
+        w.ship_cargo.insert(
+            10,
+            ShipCargo {
+                storage_macros: vec!["storage_m_trans".into()],
+                items: vec![
+                    CargoItem {
+                        ware_id: "hullparts".into(),
+                        amount: 300,
+                    },
+                    CargoItem {
+                        ware_id: "energycells".into(),
+                        amount: 500,
+                    },
+                ],
+            },
+        );
+        let cargo = w.resolve_ship_cargo(10, &u).unwrap();
+        assert_eq!(cargo.max_volume, 8_200);
+        assert_eq!(cargo.used_volume, 4_100);
+        assert!((cargo.fill_fraction().unwrap() - 0.5).abs() < 1e-5);
+        assert_eq!(cargo.storage_labels, vec!["Container".to_string()]);
+        assert_eq!(cargo.items.len(), 2);
+        assert_eq!(cargo.items[0].total_volume, 3_600);
+    }
+
+    #[test]
+    fn resolve_wreck_scrap_computes_standard_khaak_and_station_wrecks() {
+        let mut u = Universe::default();
+        u.ware_prices.insert(
+            "rawscrap".into(),
+            WarePrice {
+                min: 153,
+                average: 180,
+                max: 207,
+            },
+        );
+        u.ware_prices.insert(
+            "rawkhaakscrap".into(),
+            WarePrice {
+                min: 30,
+                average: 40,
+                max: 50,
+            },
+        );
+        u.macro_build_value_cr
+            .insert("ship_xen_xl_destroyer_01_a_macro".into(), 364_800);
+        u.macro_build_value_cr
+            .insert("engine_xen_xl_allround_01_mk1_macro".into(), 98_180);
+        u.macro_hull_max
+            .insert("ship_kha_m_fighter_01_a_macro".into(), 4_000.0);
+        u.macro_scrap_ware.insert(
+            "ship_kha_m_fighter_01_a_macro".into(),
+            "rawkhaakscrap".into(),
+        );
+        u.scrap_hull_factors.insert("rawkhaakscrap".into(), 500.0);
+
+        let mut w = World::new();
+        // 1. Live ship (not a wreck) -> empty
+        w.insert_entity(
+            1,
+            "ship_xen_xl_destroyer_01_a_macro".into(),
+            LiveObjectKind::ShipExtraLarge,
+            None,
+            Vec3::ZERO,
+            sector_a(),
+            None,
+            None,
+        );
+        assert!(w.resolve_wreck_scrap(1, &u).is_empty());
+
+        // 2. Wrecked Xenon K with 1 engine -> (364_800 + 98_180) / 180 = 2,572.1 -> 2,572
+        w.wreck_entities.insert(1);
+        w.ship_modules.insert(
+            1,
+            vec![ShipModuleAttachment {
+                parent_connection: "con_engine_01".into(),
+                macro_name: "engine_xen_xl_allround_01_mk1_macro".into(),
+                child_connection: "engineconnection01".into(),
+            }],
+        );
+        assert_eq!(
+            w.resolve_wreck_scrap(1, &u),
+            vec![WreckScrapEntry {
+                ware_id: "rawscrap".into(),
+                amount: 2_572,
+            }]
+        );
+
+        // 3. Wrecked Kha'ak fighter -> 4_000 * 500 / (40 * 100) = 500 rawkhaakscrap
+        w.insert_entity(
+            2,
+            "ship_kha_m_fighter_01_a_macro".into(),
+            LiveObjectKind::ShipMedium,
+            None,
+            Vec3::ZERO,
+            sector_a(),
+            None,
+            None,
+        );
+        w.wreck_entities.insert(2);
+        assert_eq!(
+            w.resolve_wreck_scrap(2, &u),
+            vec![WreckScrapEntry {
+                ware_id: "rawkhaakscrap".into(),
+                amount: 500,
+            }]
+        );
     }
 }
 

@@ -7,7 +7,8 @@ use map_domain::resources::{ResourceTier, combine_resources};
 use map_domain::universe::{GateType, Sector, Universe, WarePrice};
 use map_domain::view::ViewMode;
 use map_domain::world::{
-    DealEvaluation, DealTier, EntityId, LiveObjectKind, TradeDirection, TradeOffer, World,
+    DealEvaluation, DealTier, EntityId, LiveObjectKind, ResolvedHealth, ResolvedShipCargo,
+    TradeDirection, TradeOffer, World, WreckScrapEntry,
 };
 
 use crate::renderer::atlas::{
@@ -1053,6 +1054,28 @@ fn render_selected_entity_card(
             );
         }
 
+        // Wrecks show salvageable scrap instead of hull/shield/cargo bars;
+        // operational ships and stations show Shield & Hull bars (+ Cargo for ships).
+        if world.wreck_entities.contains(&eid) {
+            let scrap = world.resolve_wreck_scrap(eid, universe);
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            render_wreck_scrap_section(ui, &scrap, world.kinds.get(&eid), universe);
+        } else {
+            if let Some(health) = world.resolve_health(eid, universe) {
+                ui.add_space(7.0);
+                render_health_bars(ui, health);
+            }
+
+            if let Some(cargo) = world.resolve_ship_cargo(eid, universe) {
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+                render_ship_cargo_section(ui, &cargo, universe);
+            }
+        }
+
         // Trade Offers (stations and auxiliary resupply ships)
         let offers = world.trade_offers_of(eid);
         if !offers.is_empty() {
@@ -1304,6 +1327,422 @@ fn selectable_object_row(
 fn fmt_thousands(n: i64) -> String {
     let sign = if n < 0 { "-" } else { "" };
     format!("{sign}{}", theme::fmt_thousands(n.unsigned_abs()))
+}
+
+fn fmt_compact_stat(v: f32) -> String {
+    let v = v.max(0.0);
+    if v >= 1_000_000.0 {
+        format!("{:.2}M", v / 1_000_000.0)
+    } else if v >= 10_000.0 {
+        format!("{:.1}k", v / 1_000.0)
+    } else {
+        theme::fmt_thousands(v.round() as u64)
+    }
+}
+
+/// Shield bar accent — crisp cyan-blue matching X4's tactical HUD.
+const SHIELD_BLUE: Color32 = Color32::from_rgb(76, 178, 255);
+
+fn hull_bar_color(frac: f32) -> Color32 {
+    if frac < 0.35 {
+        theme::DANGER_RED
+    } else if frac < 0.70 {
+        theme::WARN_AMBER
+    } else {
+        theme::SUCCESS_GREEN
+    }
+}
+
+fn render_integrity_bar(
+    ui: &mut egui::Ui,
+    label: &str,
+    frac: f32,
+    color: Color32,
+    right_text: &str,
+    tooltip: &str,
+) {
+    let frac = frac.clamp(0.0, 1.0);
+    let inner = ui
+        .vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.5;
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(label)
+                        .size(9.5)
+                        .strong()
+                        .color(theme::TEXT_SECONDARY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(right_text)
+                            .size(10.0)
+                            .monospace()
+                            .strong()
+                            .color(color),
+                    );
+                });
+            });
+            let bar_w = ui.available_width().max(40.0);
+            let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 6.0), Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(bar_rect, CornerRadius::same(3), theme::BG_DARK);
+            painter.rect_stroke(
+                bar_rect,
+                CornerRadius::same(3),
+                Stroke::new(0.75, theme::BORDER_SUBTLE),
+                egui::StrokeKind::Inside,
+            );
+            if frac > 0.0 {
+                let fill_w = (bar_rect.width() * frac).max(2.0).min(bar_rect.width());
+                let fill_rect =
+                    egui::Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height()));
+                painter.rect_filled(
+                    fill_rect,
+                    CornerRadius::same(3),
+                    theme::with_alpha(color, 220),
+                );
+            }
+        })
+        .response;
+    inner.on_hover_text(tooltip);
+}
+
+fn render_health_bars(ui: &mut egui::Ui, health: ResolvedHealth) {
+    // Shield bar on top (matches X4 HUD), shown when entity has shield capacity.
+    if let Some(s_frac) = health.shield_fraction() {
+        let pct = (s_frac * 100.0).round() as i32;
+        let right = format!(
+            "{pct}% · {} / {}",
+            fmt_compact_stat(health.shield_current),
+            fmt_compact_stat(health.shield_max),
+        );
+        let tip = format!(
+            "Shield: {} / {} MJ ({pct}%)",
+            theme::fmt_thousands(health.shield_current.round().max(0.0) as u64),
+            theme::fmt_thousands(health.shield_max.round().max(0.0) as u64),
+        );
+        render_integrity_bar(ui, "SHIELD", s_frac, SHIELD_BLUE, &right, &tip);
+        ui.add_space(5.0);
+    }
+
+    // Hull bar below shield.
+    if let Some(h_frac) = health.hull_fraction() {
+        let pct = (h_frac * 100.0).round() as i32;
+        let col = hull_bar_color(h_frac);
+        let right = format!(
+            "{pct}% · {} / {}",
+            fmt_compact_stat(health.hull_current),
+            fmt_compact_stat(health.hull_max),
+        );
+        let tip = format!(
+            "Hull: {} / {} HP ({pct}%)",
+            theme::fmt_thousands(health.hull_current.round().max(0.0) as u64),
+            theme::fmt_thousands(health.hull_max.round().max(0.0) as u64),
+        );
+        render_integrity_bar(ui, "HULL", h_frac, col, &right, &tip);
+    }
+}
+
+fn render_wreck_scrap_section(
+    ui: &mut egui::Ui,
+    scrap: &[WreckScrapEntry],
+    kind: Option<&LiveObjectKind>,
+    universe: &Universe,
+) {
+    let salvage_mode = kind.map(|k| match k {
+        LiveObjectKind::ShipExtraSmall | LiveObjectKind::ShipSmall | LiveObjectKind::ShipMedium => {
+            (
+                "TOWABLE",
+                theme::SUCCESS_GREEN,
+                "Small/Medium wreck — can be towed directly by a Manticore tug.",
+            )
+        }
+        LiveObjectKind::ShipLarge | LiveObjectKind::ShipExtraLarge | LiveObjectKind::Station => (
+            "DISMANTLE",
+            theme::WARN_AMBER,
+            "Capital/Station wreck — break into Scrap Cubes with a Teuta compactor first.",
+        ),
+    });
+
+    ui.horizontal(|ui| {
+        theme::section_label(ui, "SCRAP");
+        if let Some((badge, color, tip)) = salvage_mode
+            && !scrap.is_empty()
+        {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.scope(|ui| {
+                    theme::pill_badge(ui, badge, color);
+                })
+                .response
+                .on_hover_text(tip);
+            });
+        }
+    });
+    ui.add_space(4.0);
+
+    if scrap.is_empty() {
+        ui.label(
+            egui::RichText::new("No salvageable scrap")
+                .size(11.0)
+                .italics()
+                .color(theme::TEXT_MUTED),
+        );
+        return;
+    }
+
+    for entry in scrap {
+        let ware_name = crate::colors::resolve_ware_name(universe, &entry.ware_id);
+        let amt_txt = theme::fmt_thousands(entry.amount);
+        let bg_idx = ui.painter().add(egui::Shape::Noop);
+        let frame_resp = egui::Frame::new()
+            .fill(Color32::TRANSPARENT)
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::symmetric(5, 3))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let right_reserve = ui.fonts_mut(|f| {
+                        f.layout_no_wrap(
+                            amt_txt.clone(),
+                            egui::FontId::monospace(11.5),
+                            theme::WARN_AMBER,
+                        )
+                        .size()
+                        .x + 8.0
+                    });
+                    let name_max_w = (ui.available_width() - right_reserve).max(48.0);
+                    let galley = theme::layout_truncated_text(
+                        ui.painter(),
+                        &ware_name,
+                        egui::FontId::proportional(11.5),
+                        theme::TEXT_PRIMARY,
+                        name_max_w,
+                    );
+                    let galley_sz = galley.size();
+                    let (name_rect, _) = ui.allocate_exact_size(
+                        Vec2::new(name_max_w.min(galley_sz.x), galley_sz.y),
+                        Sense::hover(),
+                    );
+                    ui.painter()
+                        .galley(name_rect.min, galley, theme::TEXT_PRIMARY);
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(&amt_txt)
+                                .size(11.5)
+                                .monospace()
+                                .strong()
+                                .color(theme::WARN_AMBER),
+                        );
+                    });
+                });
+            })
+            .response;
+
+        let hover_resp = frame_resp.interact(Sense::hover());
+        if hover_resp.hovered() {
+            ui.painter().set(
+                bg_idx,
+                egui::Shape::Rect(egui::epaint::RectShape::new(
+                    frame_resp.rect,
+                    CornerRadius::same(4),
+                    theme::with_alpha(theme::BG_HOVER, 180),
+                    Stroke::new(0.8, theme::BORDER_SUBTLE),
+                    egui::StrokeKind::Inside,
+                )),
+            );
+        }
+        let unit_vol = universe
+            .ware_volumes
+            .get(&entry.ware_id)
+            .copied()
+            .unwrap_or(10);
+        let total_vol = entry.amount.saturating_mul(unit_vol);
+        let avg_val = lookup_ware_price(universe, &entry.ware_id)
+            .filter(|wp| wp.average > 0)
+            .map(|wp| {
+                let total_cr = (entry.amount as u128).saturating_mul(wp.average as u128);
+                let total_cr_i64 = total_cr.min(i64::MAX as u128) as i64;
+                format!(
+                    "\nEst. value (avg): {}",
+                    theme::format_credits(total_cr_i64)
+                )
+            })
+            .unwrap_or_default();
+        let method_line = salvage_mode
+            .map(|(_, _, tip)| format!("\n{tip}"))
+            .unwrap_or_default();
+        hover_resp.on_hover_text(format!(
+            "{ware_name}\nAmount: {} units\nVolume: {} m³{avg_val}{method_line}",
+            theme::fmt_thousands(entry.amount),
+            theme::fmt_thousands(total_vol),
+        ));
+    }
+}
+
+fn render_ship_cargo_section(ui: &mut egui::Ui, cargo: &ResolvedShipCargo, universe: &Universe) {
+    ui.horizontal(|ui| {
+        theme::section_label(
+            ui,
+            &if cargo.items.is_empty() {
+                "CARGO".to_string()
+            } else {
+                format!("CARGO ({})", cargo.items.len())
+            },
+        );
+        if !cargo.storage_labels.is_empty() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                for lbl in cargo.storage_labels.iter().rev() {
+                    theme::pill_badge(ui, lbl, theme::TEXT_SECONDARY);
+                }
+            });
+        }
+    });
+    ui.add_space(4.0);
+
+    if let Some(fill) = cargo.fill_fraction() {
+        let pct = (fill * 100.0).round() as i32;
+        let bar_col = if fill >= 0.90 {
+            theme::WARN_AMBER
+        } else {
+            theme::ACCENT
+        };
+        let label = format!(
+            "{} / {} m³",
+            theme::fmt_thousands(cargo.used_volume),
+            theme::fmt_thousands(cargo.max_volume),
+        );
+        let right = format!("{pct}%");
+        let tip = format!(
+            "Cargo space used: {} / {} m³ ({pct}%)",
+            theme::fmt_thousands(cargo.used_volume),
+            theme::fmt_thousands(cargo.max_volume),
+        );
+        render_integrity_bar(ui, &label, fill, bar_col, &right, &tip);
+        ui.add_space(5.0);
+    }
+
+    if cargo.items.is_empty() {
+        ui.label(
+            egui::RichText::new("Cargo hold empty")
+                .size(11.0)
+                .italics()
+                .color(theme::TEXT_MUTED),
+        );
+        return;
+    }
+
+    let mut rows: Vec<(&map_domain::world::ResolvedCargoItem, String)> = cargo
+        .items
+        .iter()
+        .map(|it| (it, crate::colors::resolve_ware_name(universe, &it.ware_id)))
+        .collect();
+    rows.sort_by(|a, b| {
+        b.0.total_volume
+            .cmp(&a.0.total_volume)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+
+    for (item, ware_name) in rows {
+        let qty_txt = theme::fmt_thousands(item.amount);
+        let vol_txt = format!("{} m³", theme::fmt_thousands(item.total_volume));
+        let bg_idx = ui.painter().add(egui::Shape::Noop);
+        let frame_resp = egui::Frame::new()
+            .fill(Color32::TRANSPARENT)
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::symmetric(5, 2))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    // Reserve right-hand space for amount + volume so ware name truncates cleanly.
+                    let right_reserve = ui.fonts_mut(|f| {
+                        let qw = f
+                            .layout_no_wrap(
+                                qty_txt.clone(),
+                                egui::FontId::monospace(10.5),
+                                theme::TEXT_PRIMARY,
+                            )
+                            .size()
+                            .x;
+                        let vw = f
+                            .layout_no_wrap(
+                                vol_txt.clone(),
+                                egui::FontId::monospace(9.5),
+                                theme::TEXT_MUTED,
+                            )
+                            .size()
+                            .x;
+                        qw + vw + 12.0
+                    });
+                    let name_max_w = (ui.available_width() - right_reserve).max(48.0);
+                    let galley = theme::layout_truncated_text(
+                        ui.painter(),
+                        &ware_name,
+                        egui::FontId::proportional(11.5),
+                        theme::TEXT_PRIMARY,
+                        name_max_w,
+                    );
+                    let galley_sz = galley.size();
+                    let (name_rect, _) = ui.allocate_exact_size(
+                        Vec2::new(name_max_w.min(galley_sz.x), galley_sz.y),
+                        Sense::hover(),
+                    );
+                    ui.painter()
+                        .galley(name_rect.min, galley, theme::TEXT_PRIMARY);
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.label(
+                            egui::RichText::new(&vol_txt)
+                                .size(9.5)
+                                .monospace()
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.label(
+                            egui::RichText::new(&qty_txt)
+                                .size(10.5)
+                                .monospace()
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                    });
+                });
+            })
+            .response;
+
+        let hover_resp = frame_resp.interact(Sense::hover());
+        if hover_resp.hovered() {
+            ui.painter().set(
+                bg_idx,
+                egui::Shape::Rect(egui::epaint::RectShape::new(
+                    frame_resp.rect,
+                    CornerRadius::same(4),
+                    theme::with_alpha(theme::BG_HOVER, 180),
+                    Stroke::new(0.8, theme::BORDER_SUBTLE),
+                    egui::StrokeKind::Inside,
+                )),
+            );
+        }
+        let avg_val = lookup_ware_price(universe, &item.ware_id)
+            .filter(|wp| wp.average > 0)
+            .map(|wp| {
+                let total_cr = (item.amount as u128).saturating_mul(wp.average as u128);
+                let total_cr_i64 = total_cr.min(i64::MAX as u128) as i64;
+                format!(
+                    "\nEst. value (avg): {}",
+                    theme::format_credits(total_cr_i64)
+                )
+            })
+            .unwrap_or_default();
+        hover_resp.on_hover_text(format!(
+            "{ware_name}\nQuantity: {}\nVolume: {} m³ ({} m³/unit){avg_val}",
+            theme::fmt_thousands(item.amount),
+            theme::fmt_thousands(item.total_volume),
+            theme::fmt_thousands(item.unit_volume),
+        ));
+    }
 }
 
 struct PreparedTradeOffer<'a> {
@@ -2001,6 +2440,73 @@ mod tests {
         assert!(
             observed_right <= max_width + 1.0,
             "trade section width {observed_right} overflowed narrow {max_width}px panel"
+        );
+    }
+
+    #[test]
+    fn health_bars_and_cargo_fit_within_narrow_204px_panel() {
+        let mut u = Universe::default();
+        u.ware_names.insert(
+            "computronicsubstrate".into(),
+            "Computronic Substrate".into(),
+        );
+        u.ware_prices.insert(
+            "computronicsubstrate".into(),
+            WarePrice {
+                min: 7452,
+                average: 8280,
+                max: 9108,
+            },
+        );
+        let health = ResolvedHealth {
+            hull_current: 116_576.0,
+            hull_max: 182_000.0,
+            shield_current: 165_312.0,
+            shield_max: 201_600.0,
+        };
+        let cargo = ResolvedShipCargo {
+            used_volume: 6_800,
+            max_volume: 8_200,
+            storage_labels: vec!["Container".into()],
+            items: vec![map_domain::world::ResolvedCargoItem {
+                ware_id: "computronicsubstrate".into(),
+                amount: 340,
+                unit_volume: 20,
+                total_volume: 6_800,
+            }],
+        };
+
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut observed_w = 0.0_f32;
+        let max_width = 204.0_f32;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let inner = ui.allocate_ui_with_layout(
+                    Vec2::new(max_width, 400.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_max_width(max_width);
+                        render_health_bars(ui, health);
+                        render_ship_cargo_section(ui, &cargo, &u);
+                        render_wreck_scrap_section(
+                            ui,
+                            &[WreckScrapEntry {
+                                ware_id: "rawscrap".into(),
+                                amount: 2_572,
+                            }],
+                            Some(&LiveObjectKind::ShipExtraLarge),
+                            &u,
+                        );
+                    },
+                );
+                observed_w = inner.response.rect.width();
+            });
+        });
+        out.textures_delta.clear();
+        assert!(
+            observed_w <= max_width + 1.0,
+            "health/cargo section width {observed_w} overflowed narrow {max_width}px panel"
         );
     }
 }

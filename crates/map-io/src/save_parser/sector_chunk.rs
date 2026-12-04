@@ -3,10 +3,12 @@
 //! Runs inside a rayon worker; called once per `SectorChunk`. Returns
 //! `Vec<EntityRecord>` with ships and stations. No shared state.
 
+use std::collections::HashMap;
+
 use glam::{EulerRot, Quat, Vec3};
 use map_domain::world::{
-    EntityId, LiveGateState, LiveObjectKind, ShipModuleAttachment, StationModulePlacement,
-    TradeOffer,
+    CargoItem, EntityHealthState, EntityId, LiveGateState, LiveObjectKind, ShipCargo,
+    ShipModuleAttachment, StationModuleHealth, StationModulePlacement, TradeOffer,
 };
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
@@ -67,6 +69,19 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
     // Active `<entry>` inside `<construction><sequence>` when capturing module
     // placements (macro + local position/rotation in metres) for a station.
     let mut pending_entry: Option<PendingConstructionEntry> = None;
+    // Direct-child `<shields>` scope `(entity_comp_depth, shields_xml_depth)` for
+    // the top entity on `stack` (ship main shield or station module shield groups).
+    let mut shields_scope: Option<(u32, u32)> = None;
+    // Open ship main-hull `<group>` (no `group=` attr) XML depth inside `shields_scope`,
+    // so child `<modification capacity="..."/>` scales main shield capacity.
+    let mut main_shield_group_xml_depth: Option<u32> = None;
+    // Direct `<component class="storage">` child of a ship `(ship_open_depth, storage_comp_depth)`.
+    let mut ship_storage_scope: Option<(u32, u32)> = None;
+    // Direct `<cargo>` XML depth inside `ship_storage_scope`.
+    let mut ship_cargo_xml_depth: Option<u32> = None;
+    // Active structural station module child (`comp_depth == station.open_depth + 1`)
+    // for capturing per-module `<hull value="..."/>` and installed shield generators.
+    let mut pending_station_mod: Option<PendingStationMod> = None;
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -147,11 +162,108 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                             .filter(|p| p.kind == LiveObjectKind::Station)
                         {
                             apply_station_subcomponent(station, class_ref, e);
+                            if comp_depth == station.open_depth + 1
+                                && pending_station_mod.is_none()
+                                && let Some(pm) = try_open_station_mod(
+                                    station.open_depth,
+                                    comp_depth,
+                                    xml_depth,
+                                    class_ref,
+                                    e,
+                                )
+                            {
+                                pending_station_mod = Some(pm);
+                            } else if let Some(ref mut pm) = pending_station_mod
+                                && pm.station_open_depth == station.open_depth
+                                && comp_depth == pm.mod_comp_depth + 1
+                                && class_ref
+                                    .is_some_and(|c| c.eq_ignore_ascii_case("shieldgenerator"))
+                                && let Some(mac) = attr_raw_str(e, "macro")
+                            {
+                                let mac_lc = mac.trim().to_ascii_lowercase();
+                                if !mac_lc.is_empty() {
+                                    pm.shield_macros.push(mac_lc);
+                                }
+                            }
                         } else if let Some(ship) = stack.last_mut().filter(|p| {
                             p.kind != LiveObjectKind::Station && comp_depth == p.open_depth + 1
                         }) {
                             let parent_conn = conn_stack.last().and_then(|c| c.as_deref());
                             apply_ship_subcomponent(ship, class_ref, parent_conn, e);
+                            apply_ship_shield_or_storage_start(
+                                ship,
+                                comp_depth,
+                                class_ref,
+                                e,
+                                &mut ship_storage_scope,
+                            );
+                        }
+                    }
+                    "hull" => {
+                        apply_hull_element(
+                            stack.last_mut(),
+                            &comp_stack,
+                            comp_depth,
+                            xml_depth,
+                            pending_station_mod.as_mut(),
+                            e,
+                        );
+                    }
+                    "shields" => {
+                        if shields_scope.is_none()
+                            && let Some(top) = stack.last()
+                            && comp_depth == top.open_depth
+                            && comp_stack
+                                .last()
+                                .is_some_and(|f| xml_depth == f.open_xml_depth + 1)
+                        {
+                            shields_scope = Some((comp_depth, xml_depth));
+                        }
+                    }
+                    "group" if shields_scope.is_some() => {
+                        if let Some((ent_cd, sh_xd)) = shields_scope
+                            && comp_depth == ent_cd
+                            && xml_depth == sh_xd + 1
+                            && let Some(top) = stack.last_mut()
+                            && top.open_depth == ent_cd
+                        {
+                            let is_ship_main = apply_shield_group(top, e);
+                            if is_ship_main {
+                                main_shield_group_xml_depth = Some(xml_depth);
+                            }
+                        }
+                    }
+                    "modification" if main_shield_group_xml_depth.is_some() => {
+                        if let Some(g_xd) = main_shield_group_xml_depth
+                            && xml_depth == g_xd + 1
+                            && let Some(top) = stack.last_mut()
+                            && top.kind != LiveObjectKind::Station
+                            && let Some(cap) = attr_raw_str(e, "capacity")
+                                .and_then(|s| s.trim().parse::<f32>().ok())
+                                .filter(|v| v.is_finite() && *v > 0.0)
+                        {
+                            top.shield_capacity_mult *= cap;
+                        }
+                    }
+                    "cargo" if ship_storage_scope.is_some() => {
+                        if ship_cargo_xml_depth.is_none()
+                            && let Some((ship_od, stor_cd)) = ship_storage_scope
+                            && comp_depth == stor_cd
+                            && stack.last().is_some_and(|p| {
+                                p.kind != LiveObjectKind::Station && p.open_depth == ship_od
+                            })
+                        {
+                            ship_cargo_xml_depth = Some(xml_depth);
+                        }
+                    }
+                    "ware" if ship_cargo_xml_depth.is_some() => {
+                        if let Some((ship_od, stor_cd)) = ship_storage_scope
+                            && comp_depth == stor_cd
+                            && let Some(ship) = stack.last_mut().filter(|p| {
+                                p.kind != LiveObjectKind::Station && p.open_depth == ship_od
+                            })
+                        {
+                            apply_ship_cargo_ware(ship, e);
                         }
                     }
                     "object" => {
@@ -296,11 +408,86 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                             .filter(|p| p.kind == LiveObjectKind::Station)
                         {
                             apply_station_subcomponent(station, class_ref, e);
+                            if comp_depth == station.open_depth
+                                && let Some(pm) = try_open_station_mod(
+                                    station.open_depth,
+                                    comp_depth + 1,
+                                    elem_depth,
+                                    class_ref,
+                                    e,
+                                )
+                            {
+                                station.station_module_healths.push((
+                                    pm.mod_id,
+                                    StationModuleHealth {
+                                        macro_name: pm.macro_name,
+                                        hull_value: pm.hull_value,
+                                        shield_macros: pm.shield_macros,
+                                        shield_groups_total: 0,
+                                        shield_groups_explicit: 0,
+                                        shield_explicit_sum: 0.0,
+                                    },
+                                ));
+                            } else if let Some(ref mut pm) = pending_station_mod
+                                && pm.station_open_depth == station.open_depth
+                                && comp_depth == pm.mod_comp_depth
+                                && class_ref
+                                    .is_some_and(|c| c.eq_ignore_ascii_case("shieldgenerator"))
+                                && let Some(mac) = attr_raw_str(e, "macro")
+                            {
+                                let mac_lc = mac.trim().to_ascii_lowercase();
+                                if !mac_lc.is_empty() {
+                                    pm.shield_macros.push(mac_lc);
+                                }
+                            }
                         } else if let Some(ship) = stack.last_mut().filter(|p| {
                             p.kind != LiveObjectKind::Station && comp_depth == p.open_depth
                         }) {
                             let parent_conn = conn_stack.last().and_then(|c| c.as_deref());
                             apply_ship_subcomponent(ship, class_ref, parent_conn, e);
+                            apply_ship_shield_or_storage_empty(ship, class_ref, e);
+                        }
+                    }
+                    "hull" => {
+                        apply_hull_element(
+                            stack.last_mut(),
+                            &comp_stack,
+                            comp_depth,
+                            elem_depth,
+                            pending_station_mod.as_mut(),
+                            e,
+                        );
+                    }
+                    "group" if shields_scope.is_some() => {
+                        if let Some((ent_cd, sh_xd)) = shields_scope
+                            && comp_depth == ent_cd
+                            && elem_depth == sh_xd + 1
+                            && let Some(top) = stack.last_mut()
+                            && top.open_depth == ent_cd
+                        {
+                            apply_shield_group(top, e);
+                        }
+                    }
+                    "modification" if main_shield_group_xml_depth.is_some() => {
+                        if let Some(g_xd) = main_shield_group_xml_depth
+                            && elem_depth == g_xd + 1
+                            && let Some(top) = stack.last_mut()
+                            && top.kind != LiveObjectKind::Station
+                            && let Some(cap) = attr_raw_str(e, "capacity")
+                                .and_then(|s| s.trim().parse::<f32>().ok())
+                                .filter(|v| v.is_finite() && *v > 0.0)
+                        {
+                            top.shield_capacity_mult *= cap;
+                        }
+                    }
+                    "ware" if ship_cargo_xml_depth.is_some() => {
+                        if let Some((ship_od, stor_cd)) = ship_storage_scope
+                            && comp_depth == stor_cd
+                            && let Some(ship) = stack.last_mut().filter(|p| {
+                                p.kind != LiveObjectKind::Station && p.open_depth == ship_od
+                            })
+                        {
+                            apply_ship_cargo_ware(ship, e);
                         }
                     }
                     "object" => {
@@ -403,6 +590,35 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                                 },
                             });
                         }
+                        if let Some(pm) = pending_station_mod.as_ref()
+                            && pm.mod_comp_depth == comp_depth
+                        {
+                            let pm = pending_station_mod.take().unwrap();
+                            if let Some(station) = stack.iter_mut().rev().find(|p| {
+                                p.kind == LiveObjectKind::Station
+                                    && p.open_depth == pm.station_open_depth
+                            }) {
+                                station.station_module_healths.push((
+                                    pm.mod_id,
+                                    StationModuleHealth {
+                                        macro_name: pm.macro_name,
+                                        hull_value: pm.hull_value,
+                                        shield_macros: pm.shield_macros,
+                                        shield_groups_total: 0,
+                                        shield_groups_explicit: 0,
+                                        shield_explicit_sum: 0.0,
+                                    },
+                                ));
+                            }
+                        }
+                        if ship_storage_scope.is_some_and(|(_, scd)| scd == comp_depth) {
+                            ship_storage_scope = None;
+                            ship_cargo_xml_depth = None;
+                        }
+                        if shields_scope.is_some_and(|(ecd, _)| ecd == comp_depth) {
+                            shields_scope = None;
+                            main_shield_group_xml_depth = None;
+                        }
                         if let Some(p) = stack.pop_if(|top| top.open_depth == comp_depth) {
                             let (position, zone_macro, zone_has_save_offset) =
                                 resolve_comp_position(&comp_stack);
@@ -416,6 +632,22 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                         }
                         comp_stack.pop();
                         comp_depth = comp_depth.saturating_sub(1);
+                    }
+                    "shields" => {
+                        if shields_scope.is_some_and(|(_, sxd)| sxd == xml_depth) {
+                            shields_scope = None;
+                            main_shield_group_xml_depth = None;
+                        }
+                    }
+                    "group" => {
+                        if main_shield_group_xml_depth == Some(xml_depth) {
+                            main_shield_group_xml_depth = None;
+                        }
+                    }
+                    "cargo" => {
+                        if ship_cargo_xml_depth == Some(xml_depth) {
+                            ship_cargo_xml_depth = None;
+                        }
                     }
                     "offset" => {
                         if offset_xml_depth == Some(xml_depth) {
@@ -537,6 +769,53 @@ fn pending_to_record(
     zone_macro: Option<String>,
     zone_has_save_offset: bool,
 ) -> EntityRecord {
+    let health_state = if p.kind == LiveObjectKind::Station {
+        if p.station_module_healths.is_empty() && p.hull_value.is_none() {
+            None
+        } else {
+            let station_modules = p
+                .station_module_healths
+                .into_iter()
+                .map(|(mod_id, mut mh)| {
+                    if let Some(mid) = mod_id
+                        && let Some(&(total, explicit, sum)) = p.station_shield_groups.get(&mid)
+                    {
+                        mh.shield_groups_total = total;
+                        mh.shield_groups_explicit = explicit;
+                        mh.shield_explicit_sum = sum;
+                    }
+                    mh
+                })
+                .collect();
+            Some(EntityHealthState {
+                hull_value: p.hull_value,
+                shield_value: None,
+                shield_capacity_mult: 1.0,
+                ship_shield_macros: Vec::new(),
+                station_modules,
+            })
+        }
+    } else {
+        let hs = EntityHealthState {
+            hull_value: p.hull_value,
+            shield_value: p.shield_value,
+            shield_capacity_mult: p.shield_capacity_mult,
+            ship_shield_macros: std::mem::take(&mut p.ship_shield_macros),
+            station_modules: Vec::new(),
+        };
+        (!hs.is_empty_for_ship()).then_some(hs)
+    };
+
+    let ship_cargo = if p.kind != LiveObjectKind::Station {
+        let cargo = ShipCargo {
+            storage_macros: std::mem::take(&mut p.ship_storage_macros),
+            items: std::mem::take(&mut p.ship_cargo_items),
+        };
+        (!cargo.is_empty()).then_some(cargo)
+    } else {
+        None
+    };
+
     EntityRecord {
         id: p.id,
         parent_id: p.parent_id,
@@ -560,6 +839,237 @@ fn pending_to_record(
         name_index: p.name_index,
         job: p.job.take(),
         is_wreck: p.is_wreck,
+        health_state,
+        ship_cargo,
+    }
+}
+
+fn is_ship_main_shield_macro(kind: &LiveObjectKind, macro_lc: &str) -> bool {
+    match kind {
+        LiveObjectKind::ShipExtraLarge => has_size_token(macro_lc, "xl"),
+        LiveObjectKind::ShipLarge => has_size_token(macro_lc, "l"),
+        LiveObjectKind::ShipMedium => has_size_token(macro_lc, "m"),
+        LiveObjectKind::ShipSmall => has_size_token(macro_lc, "s"),
+        LiveObjectKind::ShipExtraSmall => {
+            has_size_token(macro_lc, "xs") || has_size_token(macro_lc, "s")
+        }
+        LiveObjectKind::Station => false,
+    }
+}
+
+fn is_station_structural_module_class(class: &str) -> bool {
+    let lc = class.to_ascii_lowercase();
+    matches!(
+        lc.as_str(),
+        "production"
+            | "storage"
+            | "dockarea"
+            | "pier"
+            | "habitation"
+            | "defencemodule"
+            | "buildmodule"
+            | "connectionmodule"
+            | "ventureplatform"
+            | "processingmodule"
+            | "welfaremodule"
+            | "radarmodule"
+            | "headquarters"
+    ) || lc.ends_with("module")
+}
+
+fn try_open_station_mod(
+    station_open_depth: u32,
+    mod_comp_depth: u32,
+    mod_xml_depth: u32,
+    class_raw: Option<&str>,
+    e: &BytesStart<'_>,
+) -> Option<PendingStationMod> {
+    let class = class_raw?;
+    if !is_station_structural_module_class(class) {
+        return None;
+    }
+    let macro_name = attr_raw_str(e, "macro")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())?;
+    let mod_id = attr_raw_str(e, "id").and_then(|s| parse_entity_id(&s));
+    let is_wreck = attr_raw_str(e, "state")
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("wreck"));
+    Some(PendingStationMod {
+        station_open_depth,
+        mod_comp_depth,
+        mod_xml_depth,
+        mod_id,
+        macro_name,
+        hull_value: is_wreck.then_some(0.0),
+        shield_macros: Vec::new(),
+    })
+}
+
+fn apply_hull_element(
+    top: Option<&mut Pending>,
+    comp_stack: &[CompFrame],
+    comp_depth: u32,
+    elem_depth: u32,
+    pending_station_mod: Option<&mut PendingStationMod>,
+    e: &BytesStart<'_>,
+) {
+    let Some(val) = attr_raw_str(e, "value")
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+    else {
+        return;
+    };
+    let Some(top) = top else {
+        return;
+    };
+    if let Some(pm) = pending_station_mod
+        && top.kind == LiveObjectKind::Station
+        && top.open_depth == pm.station_open_depth
+        && comp_depth == pm.mod_comp_depth
+        && elem_depth == pm.mod_xml_depth + 1
+    {
+        pm.hull_value = Some(val);
+        return;
+    }
+    if comp_depth == top.open_depth
+        && comp_stack
+            .last()
+            .is_some_and(|f| elem_depth == f.open_xml_depth + 1)
+    {
+        top.hull_value = Some(val);
+    }
+}
+
+/// Apply a `<group .../>` directly inside an entity's `<shields>` block.
+/// Returns `true` if this element is a ship's main-hull `<group>` (no `group=`
+/// attribute), so callers can capture nested `<modification capacity="..."/>`.
+fn apply_shield_group(top: &mut Pending, e: &BytesStart<'_>) -> bool {
+    let group_attr = attr_raw_str(e, "group");
+    let value_attr = attr_raw_str(e, "value")
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    if top.kind == LiveObjectKind::Station {
+        if group_attr.as_deref().is_some_and(|g| !g.is_empty())
+            && let Some(ctx_id) = attr_raw_str(e, "context").and_then(|s| parse_entity_id(&s))
+        {
+            let entry = top
+                .station_shield_groups
+                .entry(ctx_id)
+                .or_insert((0, 0, 0.0));
+            entry.0 = entry.0.saturating_add(1);
+            if let Some(v) = value_attr {
+                entry.1 = entry.1.saturating_add(1);
+                entry.2 += v;
+            }
+        }
+        return false;
+    }
+
+    // Ship: `<group>` WITHOUT `group=` is the main hull shield; named groups are
+    // surface-element (turret/engine) shields.
+    if group_attr.is_none() {
+        if let Some(v) = value_attr {
+            top.shield_value = Some(v);
+        }
+        return true;
+    }
+    false
+}
+
+fn apply_ship_shield_or_storage_start(
+    ship: &mut Pending,
+    comp_depth: u32,
+    class_raw: Option<&str>,
+    e: &BytesStart<'_>,
+    ship_storage_scope: &mut Option<(u32, u32)>,
+) {
+    let Some(class) = class_raw else {
+        return;
+    };
+    if class.eq_ignore_ascii_case("shieldgenerator") {
+        if let Some(mac) = attr_raw_str(e, "macro") {
+            let mac_lc = mac.trim().to_ascii_lowercase();
+            if !mac_lc.is_empty() && is_ship_main_shield_macro(&ship.kind, &mac_lc) {
+                ship.ship_shield_macros.push(mac_lc);
+            }
+        }
+    } else if class.eq_ignore_ascii_case("storage") {
+        if let Some(mac) = attr_raw_str(e, "macro") {
+            let mac_lc = mac.trim().to_ascii_lowercase();
+            if !mac_lc.is_empty() {
+                ship.ship_storage_macros.push(mac_lc);
+            }
+        }
+        *ship_storage_scope = Some((ship.open_depth, comp_depth));
+    }
+}
+
+fn apply_ship_shield_or_storage_empty(
+    ship: &mut Pending,
+    class_raw: Option<&str>,
+    e: &BytesStart<'_>,
+) {
+    let Some(class) = class_raw else {
+        return;
+    };
+    if class.eq_ignore_ascii_case("shieldgenerator") {
+        if let Some(mac) = attr_raw_str(e, "macro") {
+            let mac_lc = mac.trim().to_ascii_lowercase();
+            if !mac_lc.is_empty() && is_ship_main_shield_macro(&ship.kind, &mac_lc) {
+                ship.ship_shield_macros.push(mac_lc);
+            }
+        }
+    } else if class.eq_ignore_ascii_case("storage")
+        && let Some(mac) = attr_raw_str(e, "macro")
+    {
+        let mac_lc = mac.trim().to_ascii_lowercase();
+        if !mac_lc.is_empty() {
+            ship.ship_storage_macros.push(mac_lc);
+        }
+    }
+}
+
+fn apply_ship_cargo_ware(ship: &mut Pending, e: &BytesStart<'_>) {
+    let Some(ware_raw) = attr_raw_str(e, "ware") else {
+        return;
+    };
+    let ware_lc = ware_raw.trim().to_ascii_lowercase();
+    if ware_lc.is_empty() {
+        return;
+    }
+    // X4 omits `amount` when `amount == 1`.
+    let amount = match attr_raw_str(e, "amount") {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            trimmed
+                .parse::<u64>()
+                .ok()
+                .or_else(|| {
+                    trimmed
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .map(|v| v.round() as u64)
+                })
+                .unwrap_or(0)
+        }
+        None => 1,
+    };
+    if amount == 0 {
+        return;
+    }
+    if let Some(existing) = ship
+        .ship_cargo_items
+        .iter_mut()
+        .find(|it| it.ware_id == ware_lc)
+    {
+        existing.amount = existing.amount.saturating_add(amount);
+    } else {
+        ship.ship_cargo_items.push(CargoItem {
+            ware_id: ware_lc,
+            amount,
+        });
     }
 }
 
@@ -807,6 +1317,16 @@ struct PendingGate {
     connected_id: Option<EntityId>,
 }
 
+struct PendingStationMod {
+    station_open_depth: u32,
+    mod_comp_depth: u32,
+    mod_xml_depth: u32,
+    mod_id: Option<EntityId>,
+    macro_name: String,
+    hull_value: Option<f32>,
+    shield_macros: Vec<String>,
+}
+
 struct Pending {
     open_depth: u32,
     id: EntityId,
@@ -827,6 +1347,14 @@ struct Pending {
     name_index: Option<u32>,
     job: Option<String>,
     is_wreck: bool,
+    hull_value: Option<f32>,
+    shield_value: Option<f32>,
+    shield_capacity_mult: f32,
+    ship_shield_macros: Vec<String>,
+    ship_storage_macros: Vec<String>,
+    ship_cargo_items: Vec<CargoItem>,
+    station_module_healths: Vec<(Option<EntityId>, StationModuleHealth)>,
+    station_shield_groups: HashMap<EntityId, (u16, u16, f32)>,
 }
 
 /// One open `<component>` while parsing. Tracks its XML element depth, its own
@@ -973,6 +1501,14 @@ fn build_pending_with_class(
         name_index,
         job: None,
         is_wreck,
+        hull_value: None,
+        shield_value: None,
+        shield_capacity_mult: 1.0,
+        ship_shield_macros: Vec::new(),
+        ship_storage_macros: Vec::new(),
+        ship_cargo_items: Vec::new(),
+        station_module_healths: Vec::new(),
+        station_shield_groups: HashMap::new(),
     })
 }
 
@@ -2100,6 +2636,152 @@ mod tests {
                 macro_name: "dockarea_arg_s_ship_03_macro".into(),
                 child_connection: "connection01".into(),
             }
+        );
+    }
+
+    #[test]
+    fn parses_ship_hull_shields_cargo_and_station_module_health_with_docked_isolation() {
+        let chunk: &[u8] = br#"<component class="sector" macro="sec_m">
+  <component class="zone">
+    <offset><position x="0" y="0" z="0"/></offset>
+    <component class="ship_xl" macro="ship_par_xl_builder_01_a_macro" owner="paranid" id="[0x100]">
+      <offset><position x="0" y="0" z="0"/></offset>
+      <hull value="116576.5"/>
+      <shields>
+        <group group="group_turret_01" value="500"/>
+        <group value="120000">
+          <modification ware="mod_shield_capacity_01_mk1" capacity="1.07"/>
+        </group>
+      </shields>
+      <connections>
+        <connection connection="con_shieldgen_m_001">
+          <component class="shieldgenerator" macro="shield_par_m_standard_02_mk1_macro" id="[0x101]"/>
+        </connection>
+        <connection connection="con_shieldgen_xl_01">
+          <component class="shieldgenerator" macro="shield_par_xl_standard_01_mk1_macro" id="[0x102]"/>
+        </connection>
+        <connection connection="con_shieldgen_xl_02">
+          <component class="shieldgenerator" macro="shield_par_xl_standard_01_mk1_macro" id="[0x103]">
+            <offset default="1"/>
+          </component>
+        </connection>
+        <connection connection="con_storage_01">
+          <component class="storage" macro="storage_par_xl_builder_01_a_macro" id="[0x104]">
+            <cargo>
+              <ware ware="HullParts" amount="300"/>
+              <ware ware="energycells"/>
+              <ware ware="emptyware" amount="0"/>
+            </cargo>
+          </component>
+        </connection>
+      </connections>
+    </component>
+    <component class="station" macro="station_gen_factory_base_01_macro" owner="argon" id="[0x200]">
+      <offset><position x="0" y="0" z="0"/></offset>
+      <shields>
+        <group context="[0x201]"/>
+        <group context="[0x201]" group="left_01" value="0"/>
+        <group context="[0x201]" group="right_01"/>
+      </shields>
+      <connections>
+        <connection connection="modules">
+          <component class="production" macro="prod_gen_hullparts_macro" id="[0x201]">
+            <hull value="117286.5"/>
+            <connections>
+              <connection connection="con_shieldgen_001">
+                <component class="shieldgenerator" macro="shield_arg_m_standard_02_mk1_macro" id="[0x211]"/>
+              </connection>
+              <connection connection="con_shieldgen_002">
+                <component class="shieldgenerator" macro="shield_arg_m_standard_02_mk1_macro" id="[0x212]">
+                  <offset default="1"/>
+                </component>
+              </connection>
+            </connections>
+          </component>
+        </connection>
+        <connection connection="modules">
+          <component class="dockarea" macro="dockarea_arg_m_station_01_macro" id="[0x202]">
+            <connections>
+              <connection connection="dockingbay">
+                <component class="ship_s" macro="ship_arg_s_fighter_01_a_macro" owner="argon" id="[0x300]">
+                  <hull value="400"/>
+                  <connections>
+                    <connection connection="con_shield_01">
+                      <component class="shieldgenerator" macro="shield_arg_s_standard_01_mk2_macro" id="[0x301]"/>
+                    </connection>
+                  </connections>
+                </component>
+              </connection>
+            </connections>
+          </component>
+        </connection>
+      </connections>
+    </component>
+  </component>
+</component>"#;
+
+        let out = parse_sector_chunk(chunk, "sec_m");
+        let xl = out.iter().find(|r| r.id == 0x100).expect("xl ship");
+        let xl_h = xl.health_state.as_ref().expect("xl health");
+        assert_eq!(xl_h.hull_value, Some(116576.5));
+        assert_eq!(xl_h.shield_value, Some(120000.0));
+        assert!((xl_h.shield_capacity_mult - 1.07).abs() < 1e-5);
+        assert_eq!(
+            xl_h.ship_shield_macros,
+            vec![
+                "shield_par_xl_standard_01_mk1_macro".to_string(),
+                "shield_par_xl_standard_01_mk1_macro".to_string()
+            ],
+            "XL ship must include only XL main shields, excluding M turret shields"
+        );
+        let xl_cargo = xl.ship_cargo.as_ref().expect("xl cargo");
+        assert_eq!(
+            xl_cargo.storage_macros,
+            vec!["storage_par_xl_builder_01_a_macro".to_string()]
+        );
+        assert_eq!(
+            xl_cargo.items,
+            vec![
+                CargoItem {
+                    ware_id: "hullparts".into(),
+                    amount: 300
+                },
+                CargoItem {
+                    ware_id: "energycells".into(),
+                    amount: 1
+                },
+            ]
+        );
+
+        let st = out.iter().find(|r| r.id == 0x200).expect("station");
+        assert!(st.ship_cargo.is_none());
+        let st_h = st.health_state.as_ref().expect("station health");
+        assert_eq!(st_h.station_modules.len(), 2);
+        let prod = &st_h.station_modules[0];
+        assert_eq!(prod.macro_name, "prod_gen_hullparts_macro");
+        assert_eq!(prod.hull_value, Some(117286.5));
+        assert_eq!(prod.shield_macros.len(), 2);
+        assert_eq!(prod.shield_groups_total, 2);
+        assert_eq!(prod.shield_groups_explicit, 1);
+        assert_eq!(prod.shield_explicit_sum, 0.0);
+
+        let dock = &st_h.station_modules[1];
+        assert_eq!(dock.macro_name, "dockarea_arg_m_station_01_macro");
+        assert_eq!(
+            dock.hull_value, None,
+            "docked fighter hull must not leak into station dockarea"
+        );
+        assert!(
+            dock.shield_macros.is_empty(),
+            "docked fighter shieldgenerator must not leak into station dockarea"
+        );
+
+        let docked = out.iter().find(|r| r.id == 0x300).expect("docked fighter");
+        let docked_h = docked.health_state.as_ref().expect("docked health");
+        assert_eq!(docked_h.hull_value, Some(400.0));
+        assert_eq!(
+            docked_h.ship_shield_macros,
+            vec!["shield_arg_s_standard_01_mk2_macro".to_string()]
         );
     }
 }

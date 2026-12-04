@@ -172,6 +172,12 @@ pub fn merge(
             if r.is_wreck {
                 world.wreck_entities.insert(entity_id);
             }
+            if let Some(hs) = r.health_state {
+                world.health_states.insert(entity_id, hs);
+            }
+            if let Some(cargo) = r.ship_cargo {
+                world.ship_cargo.insert(entity_id, cargo);
+            }
         }
     }
     if !unmapped_set.is_empty() {
@@ -217,6 +223,8 @@ mod tests {
                 name_index: None,
                 job: None,
                 is_wreck: false,
+                health_state: None,
+                ship_cargo: None,
             },
             EntityRecord {
                 id: 0x11,
@@ -241,6 +249,8 @@ mod tests {
                 name_index: None,
                 job: None,
                 is_wreck: false,
+                health_state: None,
+                ship_cargo: None,
             },
         ];
         let mut sm: HashMap<String, SectorId> = HashMap::new();
@@ -282,6 +292,8 @@ mod tests {
             name_index: None,
             job: None,
             is_wreck: false,
+            health_state: None,
+            ship_cargo: None,
         }];
         let sm: HashMap<String, SectorId> = HashMap::new();
         let mut fs = HashMap::new();
@@ -316,6 +328,8 @@ mod tests {
             name_index: None,
             job: None,
             is_wreck: false,
+            health_state: None,
+            ship_cargo: None,
         }];
         let mut fs = HashMap::new();
         let mut next = 1u32;
@@ -356,6 +370,8 @@ mod tests {
             name_index: None,
             job: None,
             is_wreck: false,
+            health_state: None,
+            ship_cargo: None,
         }];
         let mut sm: HashMap<String, SectorId> = HashMap::new();
         sm.insert("sa".into(), SectorId(1));
@@ -397,6 +413,8 @@ mod tests {
             name_index: None,
             job: None,
             is_wreck: false,
+            health_state: None,
+            ship_cargo: None,
         }];
         let mut sm: HashMap<String, SectorId> = HashMap::new();
         sm.insert("sa".into(), SectorId(1));
@@ -441,6 +459,8 @@ mod tests {
                 name_index: None,
                 job: None,
                 is_wreck: false,
+                health_state: None,
+                ship_cargo: None,
             },
             EntityRecord {
                 id: 0xA2,
@@ -465,6 +485,8 @@ mod tests {
                 name_index: None,
                 job: None,
                 is_wreck: false,
+                health_state: None,
+                ship_cargo: None,
             },
         ];
         let mut sm: HashMap<String, SectorId> = HashMap::new();
@@ -504,6 +526,8 @@ mod tests {
                 name_index: None,
                 job: None,
                 is_wreck: true,
+                health_state: None,
+                ship_cargo: None,
             },
             EntityRecord {
                 id: 0xA1,
@@ -528,6 +552,8 @@ mod tests {
                 name_index: None,
                 job: None,
                 is_wreck: false,
+                health_state: None,
+                ship_cargo: None,
             },
         ];
         let mut sm: HashMap<String, SectorId> = HashMap::new();
@@ -565,6 +591,8 @@ mod tests {
             name_index: None,
             job: None,
             is_wreck: false,
+            health_state: None,
+            ship_cargo: None,
         }];
         let mut sm: HashMap<String, SectorId> = HashMap::new();
         sm.insert("sa".into(), SectorId(1));
@@ -613,6 +641,8 @@ mod tests {
                 name_index: None,
                 job: None,
                 is_wreck: false,
+                health_state: None,
+                ship_cargo: None,
             },
             // Relocated zone with explicit save offset already folded into position -> do NOT add 100 km again!
             EntityRecord {
@@ -638,6 +668,8 @@ mod tests {
                 name_index: None,
                 job: None,
                 is_wreck: false,
+                health_state: None,
+                ship_cargo: None,
             },
         ];
 
@@ -683,6 +715,8 @@ mod tests {
                 name_index: None,
                 job: None,
                 is_wreck: true,
+                health_state: None,
+                ship_cargo: None,
             },
             EntityRecord {
                 id: 2,
@@ -707,6 +741,8 @@ mod tests {
                 name_index: None,
                 job: None,
                 is_wreck: false,
+                health_state: None,
+                ship_cargo: None,
             },
             EntityRecord {
                 id: 3,
@@ -731,6 +767,8 @@ mod tests {
                 name_index: None,
                 job: None,
                 is_wreck: false,
+                health_state: None,
+                ship_cargo: None,
             },
         ];
 
