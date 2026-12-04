@@ -67,9 +67,9 @@ if [ -n "${GEMINI_API_KEY:-}" ]; then
     MODELS=("$GEMINI_MODEL")
   else
     MODELS=(
-      "gemini-3.8-flash"
       "gemini-3.5-flash-lite"
       "gemini-flash-latest"
+      "gemini-3.8-flash"
       "gemini-2.5-flash"
     )
   fi
@@ -83,7 +83,8 @@ if [ -n "${GEMINI_API_KEY:-}" ]; then
       -X POST "https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent" \
       -H "Content-Type: application/json" \
       -H "X-goog-api-key: ${GEMINI_API_KEY}" \
-      -d "$PAYLOAD" || echo "000")"
+      -d "$PAYLOAD" || true)"
+    HTTP_CODE="${HTTP_CODE:-000}"
 
     if [ "$HTTP_CODE" = "200" ]; then
       SUMMARY="$(jq -r '[.candidates[0].content.parts[]? | select(.thought != true) | .text // empty] | join("") | gsub("^[ \t\r\n]+|[ \t\r\n]+$"; "")' "$TMP_RESP" 2>/dev/null || true)"
