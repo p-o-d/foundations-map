@@ -39,6 +39,184 @@ pub struct SectorViewResponse {
     pub fit_all_clicked: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SectorCacheKey {
+    sector_id: SectorId,
+    snapshot_revision: u64,
+    galaxy_revision: u64,
+    has_world: bool,
+    entity_count: usize,
+}
+
+#[derive(Debug, Clone)]
+struct CachedLiveEntity {
+    id: EntityId,
+    pos: Vec3,
+    kind: LiveObjectKind,
+    icon: IconId,
+    color: Color32,
+    is_wreck: bool,
+    docked_count: usize,
+}
+
+struct CachedSectorData {
+    key: SectorCacheKey,
+    sector_center: Vec3,
+    sector_radius: f32,
+    faction_tint: [f32; 3],
+    header_station_count: usize,
+    header_ship_count: usize,
+    has_anomalies: bool,
+    has_any_active_gates: bool,
+    live_entities: Vec<CachedLiveEntity>,
+    /// Index into `live_entities` by `EntityId` for O(1) hover-card lookup.
+    live_entity_index: HashMap<EntityId, usize>,
+    /// Pre-resolved gate/highway destination `(SectorId, name)` by static `ObjectId`.
+    gate_destinations: HashMap<ObjectId, (SectorId, String)>,
+    /// Pre-classified `ResourceZone` halo RGB colors by static `ObjectId`.
+    resource_halo_colors: HashMap<ObjectId, [f32; 3]>,
+}
+
+impl CachedSectorData {
+    fn build(
+        key: SectorCacheKey,
+        sector: &Sector,
+        world: Option<&World>,
+        universe: &Universe,
+    ) -> Self {
+        let frame_pts = sector_frame_positions(sector, world);
+        let (sector_center, sector_radius) = content_bounds(&frame_pts);
+
+        let faction_tint = sector
+            .faction
+            .map(|fid| {
+                let c = crate::colors::faction_color(universe, fid);
+                [
+                    c.r() as f32 / 255.0,
+                    c.g() as f32 / 255.0,
+                    c.b() as f32 / 255.0,
+                ]
+            })
+            .unwrap_or([0.22, 0.74, 0.97]);
+
+        let sector_resources = universe.sector_resources.get(&sector.id).map(Vec::as_slice);
+        let mut has_anomalies = false;
+        let mut has_any_active_gates = false;
+        let mut gate_destinations = HashMap::new();
+        let mut resource_halo_colors = HashMap::new();
+
+        for obj in &sector.static_objects {
+            match obj.kind {
+                StaticObjectKind::Anomaly => {
+                    has_anomalies = true;
+                }
+                StaticObjectKind::Gate | StaticObjectKind::Highway => {
+                    if !is_gate_inactive(obj) {
+                        has_any_active_gates = true;
+                    }
+                    if let Some(dest) = resolve_gate_destination(obj, sector, universe) {
+                        gate_destinations.insert(obj.id, dest);
+                    }
+                }
+                StaticObjectKind::ResourceZone => {
+                    let col = classify_resource_halo_color(obj, sector_resources);
+                    resource_halo_colors.insert(obj.id, col);
+                }
+                StaticObjectKind::Station => {}
+            }
+        }
+
+        let mut header_station_count = 0usize;
+        let mut header_ship_count = 0usize;
+        let mut live_entities = Vec::new();
+        let mut live_entity_index = HashMap::new();
+
+        if let Some(world) = world {
+            let mut fid_to_str: HashMap<FactionId, &str> =
+                HashMap::with_capacity(universe.faction_strings.len());
+            for (k, v) in &universe.faction_strings {
+                fid_to_str.insert(*v, k.as_str());
+            }
+
+            let eids = world.entities_in_sector(sector.id);
+            live_entities.reserve(eids.len());
+            live_entity_index.reserve(eids.len());
+
+            for &eid in eids {
+                if world.parent_of(eid).is_some() {
+                    continue;
+                }
+                let is_wreck = world.wreck_entities.contains(&eid);
+                let kind_opt = world.kinds.get(&eid);
+                if !is_wreck {
+                    match kind_opt {
+                        Some(LiveObjectKind::Station) => header_station_count += 1,
+                        Some(_) => header_ship_count += 1,
+                        None => {}
+                    }
+                }
+                let Some(&pos) = world.positions.get(&eid) else {
+                    continue;
+                };
+                let Some(kind) = kind_opt.cloned() else {
+                    continue;
+                };
+                let is_station = matches!(kind, LiveObjectKind::Station);
+                let macro_name = world.names.get(&eid).map(String::as_str).unwrap_or("");
+                let faction_id = world.factions.get(&eid).copied();
+                let owner_str = faction_id.and_then(|f| fid_to_str.get(&f).copied());
+                let docked_count = if !is_wreck
+                    && (is_station
+                        || matches!(
+                            kind,
+                            LiveObjectKind::ShipExtraLarge | LiveObjectKind::ShipLarge
+                        )) {
+                    world.children_of(eid).len()
+                } else {
+                    0
+                };
+                let icon = classify_live_entity(world, eid, kind.clone(), macro_name, owner_str);
+                let color = faction_id
+                    .map(|f| crate::colors::faction_color(universe, f))
+                    .unwrap_or(theme::TEXT_MUTED);
+
+                let idx = live_entities.len();
+                live_entity_index.insert(eid, idx);
+                live_entities.push(CachedLiveEntity {
+                    id: eid,
+                    pos,
+                    kind,
+                    icon,
+                    color,
+                    is_wreck,
+                    docked_count,
+                });
+            }
+        }
+
+        Self {
+            key,
+            sector_center,
+            sector_radius,
+            faction_tint,
+            header_station_count,
+            header_ship_count,
+            has_anomalies,
+            has_any_active_gates,
+            live_entities,
+            live_entity_index,
+            gate_destinations,
+            resource_halo_colors,
+        }
+    }
+
+    fn live_entity(&self, eid: EntityId) -> Option<&CachedLiveEntity> {
+        self.live_entity_index
+            .get(&eid)
+            .and_then(|&idx| self.live_entities.get(idx))
+    }
+}
+
 #[derive(Default)]
 pub struct SectorView3D {
     /// Cached screen rect of the floating bottom HUD toolbar from the previous
@@ -50,6 +228,14 @@ pub struct SectorView3D {
     /// pointer events never leak to the main 3D camera/picking and 2D labels
     /// route cleanly around the card.
     last_preview_rect: Option<Rect>,
+    /// Revision counter of the loaded savegame snapshot.
+    snapshot_revision: u64,
+    /// Revision counter of the static galaxy/universe layout.
+    galaxy_revision: u64,
+    /// Per-sector precomputed display table invalidated on cache-key mismatch.
+    cached_sector: Option<CachedSectorData>,
+    #[cfg(test)]
+    cache_build_count: usize,
 }
 
 /// Collect representative 3D positions for framing & sector boundary calculation:
@@ -202,6 +388,40 @@ fn project_point(vp: Mat4, view_rect: Rect, world: Vec3, margin: f32) -> Option<
 }
 
 impl SectorView3D {
+    /// Update the live snapshot and static galaxy revision counters used to
+    /// invalidate the per-sector cached display table.
+    pub fn set_revisions(&mut self, snapshot_revision: u64, galaxy_revision: u64) {
+        self.snapshot_revision = snapshot_revision;
+        self.galaxy_revision = galaxy_revision;
+    }
+
+    fn ensure_sector_cache(
+        &mut self,
+        sector: &Sector,
+        world: Option<&World>,
+        universe: &Universe,
+    ) -> &CachedSectorData {
+        let key = SectorCacheKey {
+            sector_id: sector.id,
+            snapshot_revision: self.snapshot_revision,
+            galaxy_revision: self.galaxy_revision,
+            has_world: world.is_some(),
+            entity_count: world.map_or(0, |w| w.entities_in_sector(sector.id).len()),
+        };
+        let hit = self
+            .cached_sector
+            .as_ref()
+            .is_some_and(|cached| cached.key == key);
+        if !hit {
+            self.cached_sector = Some(CachedSectorData::build(key, sector, world, universe));
+            #[cfg(test)]
+            {
+                self.cache_build_count += 1;
+            }
+        }
+        self.cached_sector.as_ref().expect("sector cache populated")
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
@@ -218,6 +438,15 @@ impl SectorView3D {
         let mut close_clicked = false;
         let mut fit_all_clicked = false;
         let mut jump_to_sector: Option<SectorId> = None;
+
+        if let Some(s) = sector {
+            self.ensure_sector_cache(s, world, universe);
+        }
+        let cached_sector = if sector.is_some() {
+            self.cached_sector.as_ref()
+        } else {
+            None
+        };
 
         let available = ui.available_rect_before_wrap();
         let header_h = 38.0;
@@ -259,22 +488,14 @@ impl SectorView3D {
             }
         }
 
-        // Smooth camera damping tick + gentle 50ms shimmer only when active portals or anomalies are present
-        let has_anomalies = sector.is_some_and(|s| {
-            s.static_objects
-                .iter()
-                .any(|o| matches!(o.kind, StaticObjectKind::Anomaly))
-        });
-        let has_active_gates = settings.show_3d_gates
-            && sector.is_some_and(|s| {
-                s.static_objects.iter().any(|o| {
-                    matches!(o.kind, StaticObjectKind::Gate | StaticObjectKind::Highway)
-                        && !is_gate_inactive(o)
-                })
-            });
+        // Smooth camera damping tick + gentle 50ms shimmer only when active portals or anomalies
+        // are present AND the window has OS focus (avoids 20Hz background wakeups while playing X4).
+        let has_anomalies = cached_sector.is_some_and(|c| c.has_anomalies);
+        let has_active_gates =
+            settings.show_3d_gates && cached_sector.is_some_and(|c| c.has_any_active_gates);
         if camera.tick(dt) {
             ui.ctx().request_repaint();
-        } else if has_anomalies || has_active_gates {
+        } else if (has_anomalies || has_active_gates) && ui.ctx().input(|i| i.focused) {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
@@ -370,18 +591,12 @@ impl SectorView3D {
                     close_clicked = true;
                 }
 
-                if show_header_counts && let Some(w) = world {
-                    let (mut stations, mut ships) = (0usize, 0usize);
-                    for &eid in w.entities_in_sector(s.id) {
-                        if w.parent_of(eid).is_some() || w.wreck_entities.contains(&eid) {
-                            continue;
-                        }
-                        match w.kinds.get(&eid) {
-                            Some(LiveObjectKind::Station) => stations += 1,
-                            Some(_) => ships += 1,
-                            None => {}
-                        }
-                    }
+                if show_header_counts
+                    && world.is_some()
+                    && let Some(cache) = cached_sector
+                {
+                    let stations = cache.header_station_count;
+                    let ships = cache.header_ship_count;
                     ui.add_space(8.0);
                     ui.label(
                         egui::RichText::new(format!("{stations} stations · {ships} ships"))
@@ -448,31 +663,15 @@ impl SectorView3D {
         let cam_eye = camera.eye();
         let (cam_right, cam_up, cam_forward) = camera.basis();
 
-        let frame_pts = sector
-            .map(|s| sector_frame_positions(s, world))
-            .unwrap_or_default();
-        let (sector_center, sector_radius) = content_bounds(&frame_pts);
+        let (sector_center, sector_radius) = cached_sector
+            .map(|c| (c.sector_center, c.sector_radius))
+            .unwrap_or_else(|| content_bounds(&[]));
         camera.set_sector_radius(sector_radius);
 
         // Sector owning faction tint for nebula & boundary hex
-        let faction_tint = sector
-            .and_then(|s| s.faction)
-            .map(|fid| {
-                let c = crate::colors::faction_color(universe, fid);
-                [
-                    c.r() as f32 / 255.0,
-                    c.g() as f32 / 255.0,
-                    c.b() as f32 / 255.0,
-                ]
-            })
+        let faction_tint = cached_sector
+            .map(|c| c.faction_tint)
             .unwrap_or([0.22, 0.74, 0.97]);
-
-        // Precompute faction_id -> lowercase string once per frame
-        let mut fid_to_str: HashMap<FactionId, &str> =
-            HashMap::with_capacity(universe.faction_strings.len());
-        for (k, v) in &universe.faction_strings {
-            fid_to_str.insert(*v, k.as_str());
-        }
 
         // Resolve selected world position (for 3D ecliptic holo-beacon ring)
         let selected_pos = selected_obj
@@ -490,36 +689,34 @@ impl SectorView3D {
 
         // ── 4. Hover Hit Testing (strictly excluding HUD & compass chrome)
         // Computed before GPU stem/gate upload so hovered elements illuminate on the same frame.
-        let hovered = canvas_resp
-            .hover_pos()
-            .filter(|pos| !in_prev_chrome(*pos))
-            .and_then(|pos| {
-                sector.and_then(|sec| {
-                    pick_target(
-                        pos,
-                        view_rect,
-                        vp,
-                        cam_eye,
-                        cam_forward,
-                        sector_radius,
-                        sec,
-                        world,
-                        selected_obj,
-                        selected_entity,
-                        settings,
-                    )
-                })
-            });
+        let hover_pick_pos = canvas_resp.hover_pos().filter(|pos| !in_prev_chrome(*pos));
+        let hovered = hover_pick_pos.and_then(|pos| {
+            sector.zip(cached_sector).and_then(|(sec, cache)| {
+                pick_target(
+                    pos,
+                    view_rect,
+                    vp,
+                    cam_eye,
+                    cam_forward,
+                    sector_radius,
+                    sec,
+                    cache,
+                    selected_obj,
+                    selected_entity,
+                    settings,
+                )
+            })
+        });
 
         if hovered.is_some() && !canvas_resp.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
         // ── 5. Build GPU Stems, Foot Anchors, Landmark Halos, & Real 3D Gates ─
-        let (stems, feet) = if let Some(sec) = sector {
+        let (stems, feet) = if let (Some(sec), Some(cache)) = (sector, cached_sector) {
             build_stems_and_feet(
                 sec,
-                world,
+                cache,
                 universe,
                 selected_obj,
                 selected_entity,
@@ -533,10 +730,11 @@ impl SectorView3D {
             (Vec::new(), Vec::new())
         };
         let halos = sector
-            .map(|sec| {
+            .zip(cached_sector)
+            .map(|(sec, cache)| {
                 build_halos(
                     sec,
-                    universe,
+                    cache,
                     sector_radius,
                     camera.distance,
                     view_rect.height(),
@@ -618,7 +816,7 @@ impl SectorView3D {
 
         // 2D Gate hover/selection reticles & anti-overlap destination pill tags
         if settings.show_3d_gates
-            && let Some(sec) = sector
+            && let (Some(sec), Some(cache)) = (sector, cached_sector)
         {
             draw_gate_overlays_2d(
                 &view_painter,
@@ -627,7 +825,7 @@ impl SectorView3D {
                 cam_eye,
                 sector_radius,
                 sec,
-                universe,
+                cache,
                 selected_obj,
                 hovered,
                 settings.show_3d_gate_labels,
@@ -638,7 +836,7 @@ impl SectorView3D {
         }
 
         // Depth-sorted Stations, Ships, and Static Objects (with anomaly pulse + docked pills)
-        if let Some(sec) = sector {
+        if let (Some(sec), Some(cache)) = (sector, cached_sector) {
             draw_icons_2d(
                 &view_painter,
                 view_rect,
@@ -646,9 +844,8 @@ impl SectorView3D {
                 cam_eye,
                 cam_forward,
                 sec,
-                world,
+                cache,
                 universe,
-                &fid_to_str,
                 selected_obj,
                 selected_entity,
                 hovered,
@@ -659,22 +856,23 @@ impl SectorView3D {
 
         // Hover Tooltip Card (clamped cleanly inside view_rect, above HUD bar & clear of preview).
         // Drawn before stem altitude pills so pills can flip cleanly away from it.
-        let hover_card_rect = if let (Some(target), Some(sec)) = (hovered, sector) {
-            draw_hover_card(
-                &view_painter,
-                view_rect,
-                vp,
-                sec,
-                world,
-                universe,
-                &fid_to_str,
-                target,
-                hud_guard_rect,
-                prev_preview_rect,
-            )
-        } else {
-            None
-        };
+        let hover_card_rect =
+            if let (Some(target), Some(sec), Some(cache)) = (hovered, sector, cached_sector) {
+                draw_hover_card(
+                    &view_painter,
+                    view_rect,
+                    vp,
+                    sec,
+                    cache,
+                    world,
+                    universe,
+                    target,
+                    hud_guard_rect,
+                    prev_preview_rect,
+                )
+            } else {
+                None
+            };
 
         // Stem-midpoint altitude callout pills for selected & hovered objects (when |Y| >= 1.0 km)
         if settings.show_3d_stems
@@ -824,14 +1022,11 @@ impl SectorView3D {
                 || self.last_hud_rect.is_some_and(|r| r.contains(p))
                 || self.last_preview_rect.is_some_and(|r| r.contains(p))
         };
-        let mut clicked: Option<ClickedTarget> = None;
-        let mut clicked_empty = false;
-        if !chrome_interacted {
-            if canvas_resp.double_clicked()
-                && let (Some(pos), Some(sec)) = (canvas_resp.interact_pointer_pos(), sector)
-                && !in_chrome_now(pos)
-            {
-                match pick_target(
+        let pick_at = |pos: Pos2, sec: &Sector, cache: &CachedSectorData| {
+            if hover_pick_pos == Some(pos) {
+                hovered
+            } else {
+                pick_target(
                     pos,
                     view_rect,
                     vp,
@@ -839,11 +1034,22 @@ impl SectorView3D {
                     cam_forward,
                     sector_radius,
                     sec,
-                    world,
+                    cache,
                     selected_obj,
                     selected_entity,
                     settings,
-                ) {
+                )
+            }
+        };
+        let mut clicked: Option<ClickedTarget> = None;
+        let mut clicked_empty = false;
+        if !chrome_interacted {
+            if canvas_resp.double_clicked()
+                && let (Some(pos), Some(sec), Some(cache)) =
+                    (canvas_resp.interact_pointer_pos(), sector, cached_sector)
+                && !in_chrome_now(pos)
+            {
+                match pick_at(pos, sec, cache) {
                     Some(ClickedTarget::Static(oid)) => {
                         if let Some(obj) = sec.static_objects.iter().find(|o| o.id == oid)
                             && matches!(
@@ -851,7 +1057,7 @@ impl SectorView3D {
                                 StaticObjectKind::Gate | StaticObjectKind::Highway
                             )
                             && !is_gate_inactive(obj)
-                            && let Some((dest_id, _)) = resolve_gate_destination(obj, sec, universe)
+                            && let Some(&(dest_id, _)) = cache.gate_destinations.get(&oid)
                         {
                             jump_to_sector = Some(dest_id);
                         }
@@ -863,22 +1069,11 @@ impl SectorView3D {
                     Some(ClickedTarget::Entity(_)) => {}
                 }
             } else if canvas_resp.clicked()
-                && let (Some(pos), Some(sec)) = (canvas_resp.interact_pointer_pos(), sector)
+                && let (Some(pos), Some(sec), Some(cache)) =
+                    (canvas_resp.interact_pointer_pos(), sector, cached_sector)
                 && !in_chrome_now(pos)
             {
-                clicked = pick_target(
-                    pos,
-                    view_rect,
-                    vp,
-                    cam_eye,
-                    cam_forward,
-                    sector_radius,
-                    sec,
-                    world,
-                    selected_obj,
-                    selected_entity,
-                    settings,
-                );
+                clicked = pick_at(pos, sec, cache);
                 if clicked.is_none() {
                     clicked_empty = true;
                 }
@@ -990,23 +1185,26 @@ fn draw_range_ring_labels(
 /// 56/26 km ceiling) so halos remain visible at 2,000+ km overview distances.
 fn build_halos(
     sector: &Sector,
-    universe: &Universe,
+    cached: &CachedSectorData,
     sector_radius: f32,
     cam_distance: f32,
     view_height_px: f32,
 ) -> Vec<HaloInstance> {
-    let mut halos = Vec::new();
+    let mut halos = Vec::with_capacity(sector.static_objects.len());
     let fov_factor = 2.0 * 30.0_f32.to_radians().tan();
     let world_per_px = cam_distance.max(10.0) * fov_factor / view_height_px.max(300.0);
     let res_radius = (sector_radius * 0.145).max(26.0 * world_per_px).max(14.0);
     let anom_radius = (sector_radius * 0.075).max(14.0 * world_per_px).max(7.0);
-    let sector_resources = universe.sector_resources.get(&sector.id).map(Vec::as_slice);
 
     for (idx, obj) in sector.static_objects.iter().enumerate() {
         let phase = (idx as f32 * 0.37) % 1.0;
         match obj.kind {
             StaticObjectKind::ResourceZone => {
-                let col = classify_resource_halo_color(obj, sector_resources);
+                let col = cached
+                    .resource_halo_colors
+                    .get(&obj.id)
+                    .copied()
+                    .unwrap_or([0.92, 0.68, 0.28]);
                 halos.push(HaloInstance {
                     pos: [obj.position.x, 0.0, obj.position.z],
                     radius: res_radius,
@@ -1213,7 +1411,7 @@ fn hud_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
 #[allow(clippy::too_many_arguments)]
 fn build_stems_and_feet(
     sector: &Sector,
-    world: Option<&World>,
+    cached: &CachedSectorData,
     universe: &Universe,
     selected_obj: Option<ObjectId>,
     selected_entity: Option<EntityId>,
@@ -1223,11 +1421,12 @@ fn build_stems_and_feet(
     view_height_px: f32,
     settings: &AppSettings,
 ) -> (Vec<StemInstance>, Vec<FootInstance>) {
-    let mut stems = Vec::new();
-    let mut feet = Vec::new();
     if !settings.show_3d_stems {
-        return (stems, feet);
+        return (Vec::new(), Vec::new());
     }
+    let est = sector.static_objects.len() + cached.live_entities.len();
+    let mut stems = Vec::with_capacity(est);
+    let mut feet = Vec::with_capacity(est);
 
     let fov_factor = 2.0 * 30.0_f32.to_radians().tan();
     let safe_vh = view_height_px.max(300.0);
@@ -1364,63 +1563,46 @@ fn build_stems_and_feet(
         );
     }
 
-    // Live entities
-    if let Some(world) = world {
-        for &eid in world.entities_in_sector(sector.id) {
-            if world.parent_of(eid).is_some() {
-                continue;
-            }
-            let Some(&pos) = world.positions.get(&eid) else {
-                continue;
-            };
-            let Some(kind) = world.kinds.get(&eid) else {
-                continue;
-            };
-            let is_wreck = world.wreck_entities.contains(&eid);
-            if is_wreck && !settings.show_3d_wrecks {
-                continue;
-            }
-            let is_station = matches!(kind, LiveObjectKind::Station);
-            if is_station && !settings.show_3d_stations {
-                continue;
-            }
-            if !is_station && !settings.show_3d_ships {
-                continue;
-            }
-            let is_sel = selected_entity == Some(eid);
-            let is_hov = hovered == Some(ClickedTarget::Entity(eid));
-            let col = if is_sel {
-                theme::SELECTION
-            } else if is_wreck {
-                theme::WRECK_SLATE
-            } else {
-                world
-                    .factions
-                    .get(&eid)
-                    .copied()
-                    .map(|f| crate::colors::faction_color(universe, f))
-                    .unwrap_or(theme::TEXT_MUTED)
-            };
-
-            let (style, is_major, a_top, a_bot, fr, half_w_px) = if is_sel {
-                (3.0, true, 0.92, 0.50, foot_r_major * 1.15, 2.35)
-            } else if is_station {
-                (2.0, true, 0.78, 0.36, foot_r_major, 2.1)
-            } else if !is_wreck
-                && matches!(
-                    kind,
-                    LiveObjectKind::ShipExtraLarge | LiveObjectKind::ShipLarge
-                )
-            {
-                (1.0, false, 0.64, 0.24, foot_r_minor * 1.18, 1.55)
-            } else {
-                (0.0, false, 0.44, 0.16, foot_r_minor * 0.88, 1.15)
-            };
-
-            push_stem_and_foot(
-                pos, col, style, is_major, is_sel, is_hov, a_top, a_bot, fr, half_w_px,
-            );
+    // Live entities (iterated directly from the pre-classified cache)
+    for ent in &cached.live_entities {
+        if ent.is_wreck && !settings.show_3d_wrecks {
+            continue;
         }
+        let is_station = matches!(ent.kind, LiveObjectKind::Station);
+        if is_station && !settings.show_3d_stations {
+            continue;
+        }
+        if !is_station && !settings.show_3d_ships {
+            continue;
+        }
+        let is_sel = selected_entity == Some(ent.id);
+        let is_hov = hovered == Some(ClickedTarget::Entity(ent.id));
+        let col = if is_sel {
+            theme::SELECTION
+        } else if ent.is_wreck {
+            theme::WRECK_SLATE
+        } else {
+            ent.color
+        };
+
+        let (style, is_major, a_top, a_bot, fr, half_w_px) = if is_sel {
+            (3.0, true, 0.92, 0.50, foot_r_major * 1.15, 2.35)
+        } else if is_station {
+            (2.0, true, 0.78, 0.36, foot_r_major, 2.1)
+        } else if !ent.is_wreck
+            && matches!(
+                ent.kind,
+                LiveObjectKind::ShipExtraLarge | LiveObjectKind::ShipLarge
+            )
+        {
+            (1.0, false, 0.64, 0.24, foot_r_minor * 1.18, 1.55)
+        } else {
+            (0.0, false, 0.44, 0.16, foot_r_minor * 0.88, 1.15)
+        };
+
+        push_stem_and_foot(
+            ent.pos, col, style, is_major, is_sel, is_hov, a_top, a_bot, fr, half_w_px,
+        );
     }
 
     // Layer minor stems beneath major stations/gates and render selected target cleanly on top.
@@ -1669,16 +1851,34 @@ fn draw_icons_2d(
     cam_eye: Vec3,
     cam_forward: Vec3,
     sector: &Sector,
-    world: Option<&World>,
+    cached: &CachedSectorData,
     universe: &Universe,
-    fid_to_str: &HashMap<FactionId, &str>,
     selected_obj: Option<ObjectId>,
     selected_entity: Option<EntityId>,
     hovered: Option<ClickedTarget>,
     settings: &AppSettings,
     time: f32,
 ) {
-    let mut items: Vec<ProjectedIcon> = Vec::with_capacity(256);
+    let mut normal_ships: Vec<ProjectedIcon> = Vec::with_capacity(cached.live_entities.len());
+    let mut normal_statics: Vec<ProjectedIcon> = Vec::with_capacity(sector.static_objects.len());
+    let mut normal_stations: Vec<ProjectedIcon> =
+        Vec::with_capacity(cached.header_station_count + 4);
+    let mut hovered_items: Vec<ProjectedIcon> = Vec::with_capacity(2);
+    let mut selected_items: Vec<ProjectedIcon> = Vec::with_capacity(2);
+
+    let mut push_item = |item: ProjectedIcon| {
+        if item.selected {
+            selected_items.push(item);
+        } else if item.hovered {
+            hovered_items.push(item);
+        } else {
+            match item.icon.super_category() {
+                SuperCategory::Ship => normal_ships.push(item),
+                SuperCategory::Static => normal_statics.push(item),
+                SuperCategory::Station => normal_stations.push(item),
+            }
+        }
+    };
 
     // Static objects (anomalies, resource zones, static stations)
     for obj in &sector.static_objects {
@@ -1693,7 +1893,7 @@ fn draw_icons_2d(
             .faction
             .map(|f| crate::colors::faction_color(universe, f))
             .unwrap_or(theme::TEXT_MUTED);
-        items.push(ProjectedIcon {
+        push_item(ProjectedIcon {
             screen,
             cam_depth,
             icon,
@@ -1705,90 +1905,89 @@ fn draw_icons_2d(
         });
     }
 
-    // Live entities (top-level only)
-    if let Some(world) = world {
-        for &eid in world.entities_in_sector(sector.id) {
-            if world.parent_of(eid).is_some() {
-                continue;
-            }
-            let Some(&pos) = world.positions.get(&eid) else {
-                continue;
-            };
-            let Some(kind) = world.kinds.get(&eid).cloned() else {
-                continue;
-            };
-            let wreck = world.wreck_entities.contains(&eid);
-            if wreck && !settings.show_3d_wrecks {
-                continue;
-            }
-            let is_station = matches!(kind, LiveObjectKind::Station);
-            if is_station && !settings.show_3d_stations {
-                continue;
-            }
-            if !is_station && !settings.show_3d_ships {
-                continue;
-            }
-            let Some(screen) = project_point(vp, view_rect, pos, 1.35) else {
-                continue;
-            };
-            let cam_depth = (pos - cam_eye).dot(cam_forward);
-            let macro_name = world.names.get(&eid).map(String::as_str).unwrap_or("");
-            let owner_str = world
-                .factions
-                .get(&eid)
-                .and_then(|f| fid_to_str.get(f).copied());
-            let docked_count = if !wreck
-                && (is_station
-                    || matches!(
-                        kind,
-                        LiveObjectKind::ShipExtraLarge | LiveObjectKind::ShipLarge
-                    )) {
-                world.children_of(eid).len()
-            } else {
-                0
-            };
-            let icon = classify_live_entity(world, eid, kind, macro_name, owner_str);
-            let color = world
-                .factions
-                .get(&eid)
-                .copied()
-                .map(|f| crate::colors::faction_color(universe, f))
-                .unwrap_or(theme::TEXT_MUTED);
-            items.push(ProjectedIcon {
-                screen,
-                cam_depth,
-                icon,
-                color,
-                selected: selected_entity == Some(eid),
-                hovered: hovered == Some(ClickedTarget::Entity(eid)),
-                wreck,
-                docked_count,
-            });
+    // Live entities (pre-classified top-level cache; settings applied cheaply here)
+    for ent in &cached.live_entities {
+        if ent.is_wreck && !settings.show_3d_wrecks {
+            continue;
         }
+        let is_station = matches!(ent.kind, LiveObjectKind::Station);
+        if is_station && !settings.show_3d_stations {
+            continue;
+        }
+        if !is_station && !settings.show_3d_ships {
+            continue;
+        }
+        let Some(screen) = project_point(vp, view_rect, ent.pos, 1.35) else {
+            continue;
+        };
+        let cam_depth = (ent.pos - cam_eye).dot(cam_forward);
+        push_item(ProjectedIcon {
+            screen,
+            cam_depth,
+            icon: ent.icon,
+            color: ent.color,
+            selected: selected_entity == Some(ent.id),
+            hovered: hovered == Some(ClickedTarget::Entity(ent.id)),
+            wreck: ent.is_wreck,
+            docked_count: ent.docked_count,
+        });
     }
 
-    // Depth sort: far → near, stations above small ships at similar depth,
-    // hovered above normal, and selected ALWAYS on top.
-    items.sort_by(|a, b| {
-        let rank = |it: &ProjectedIcon| -> u8 {
-            if it.selected {
-                3
-            } else if it.hovered {
-                2
-            } else if it.icon.super_category() == SuperCategory::Station {
-                1
-            } else {
-                0
-            }
-        };
-        rank(a).cmp(&rank(b)).then_with(|| {
+    let sort_far_to_near = |list: &mut [ProjectedIcon]| {
+        list.sort_by(|a, b| {
             b.cam_depth
                 .partial_cmp(&a.cam_depth)
                 .unwrap_or(std::cmp::Ordering::Equal)
-        })
-    });
+        });
+    };
+    sort_far_to_near(&mut normal_ships);
+    sort_far_to_near(&mut normal_statics);
+    sort_far_to_near(&mut normal_stations);
+    sort_far_to_near(&mut hovered_items);
+    sort_far_to_near(&mut selected_items);
 
-    for item in &items {
+    // 1. Batched normal ships: merge all pretriangulated hull/glow/highlight fills
+    //    into a single `egui::Mesh` (1 draw call), then draw contour strokes & badges.
+    if !normal_ships.is_empty() {
+        let mut ship_fill_mesh = egui::Mesh::default();
+        ship_fill_mesh.vertices.reserve(normal_ships.len() * 36);
+        ship_fill_mesh.indices.reserve(normal_ships.len() * 84);
+        for item in &normal_ships {
+            icons::append_ship_fills(
+                &mut ship_fill_mesh,
+                item.icon,
+                item.screen,
+                icons::HALF_NORMAL,
+                item.color,
+                item.wreck,
+            );
+        }
+        if !ship_fill_mesh.is_empty() {
+            painter.add(egui::Shape::mesh(ship_fill_mesh));
+        }
+        for item in &normal_ships {
+            icons::draw_ship_strokes(
+                painter,
+                item.icon,
+                item.screen,
+                icons::HALF_NORMAL,
+                item.color,
+                item.wreck,
+            );
+            if item.docked_count > 0 {
+                icons::draw_docked_badge(
+                    painter,
+                    item.screen,
+                    icons::HALF_NORMAL,
+                    item.docked_count,
+                    item.color,
+                    false,
+                );
+            }
+        }
+    }
+
+    let draw_single = |item: &ProjectedIcon| {
         let (half, stroke) = if item.selected {
             (icons::HALF_SELECTED, icons::STROKE_SELECTED)
         } else if item.hovered {
@@ -1843,7 +2042,29 @@ fn draw_icons_2d(
                 item.selected,
             );
         }
+    };
+
+    // 2. Normal static landmarks, then 3. Normal stations, then 4. Hovered, then 5. Selected on top.
+    for item in &normal_statics {
+        draw_single(item);
     }
+    for item in &normal_stations {
+        draw_single(item);
+    }
+    for item in &hovered_items {
+        draw_single(item);
+    }
+    for item in &selected_items {
+        draw_single(item);
+    }
+}
+
+/// Exact squared-distance equivalent of `|sqrt(d_sq) - sqrt(b_sq)| <= band`
+/// (zero `sqrt`/`hypot` calls).
+#[inline]
+fn within_overlap_band_sq(d_sq: f32, b_sq: f32, band: f32) -> bool {
+    let lhs = d_sq + b_sq - band * band;
+    lhs <= 0.0 || lhs * lhs <= 4.0 * d_sq * b_sq
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1855,13 +2076,13 @@ fn pick_target(
     cam_forward: Vec3,
     sector_radius: f32,
     sector: &Sector,
-    world: Option<&World>,
+    cached: &CachedSectorData,
     selected_obj: Option<ObjectId>,
     selected_entity: Option<EntityId>,
     settings: &AppSettings,
 ) -> Option<ClickedTarget> {
     struct HitCandidate {
-        dist_px: f32,
+        dist_sq: f32,
         rank: u8,
         cam_depth: f32,
         target: ClickedTarget,
@@ -1869,33 +2090,37 @@ fn pick_target(
     let mut best: Option<HitCandidate> = None;
     let fov_factor = 2.0 * 30.0_f32.to_radians().tan();
     let safe_vh = rect.height().max(1.0);
+    const OVERLAP_BAND_PX: f32 = 7.0;
+    const DEFAULT_HIT_R_SQ: f32 = 22.0 * 22.0;
 
     let consider = |sp: Pos2,
-                    hit_radius_px: f32,
+                    hit_radius_sq: f32,
                     rank: u8,
                     cam_depth: f32,
                     target: ClickedTarget,
                     best: &mut Option<HitCandidate>| {
-        let d = sp.distance(ptr);
-        if d >= hit_radius_px {
+        let dx = sp.x - ptr.x;
+        let dy = sp.y - ptr.y;
+        let dist_sq = dx * dx + dy * dy;
+        if dist_sq > hit_radius_sq {
             return;
         }
         let wins = best.as_ref().is_none_or(|b| {
             // When two icons overlap closely on screen (within 7px), match
             // `draw_icons_2d` layering priority (selected > station/gate > ship, then nearer).
-            if (d - b.dist_px).abs() <= 7.0 {
+            if within_overlap_band_sq(dist_sq, b.dist_sq, OVERLAP_BAND_PX) {
                 if rank != b.rank {
                     rank > b.rank
                 } else {
                     cam_depth < b.cam_depth
                 }
             } else {
-                d < b.dist_px
+                dist_sq < b.dist_sq
             }
         });
         if wins {
             *best = Some(HitCandidate {
-                dist_px: d,
+                dist_sq,
                 rank,
                 cam_depth,
                 target,
@@ -1917,18 +2142,19 @@ fn pick_target(
             } else {
                 0
             };
-            let hit_r = if is_gate {
+            let hit_r_sq = if is_gate {
                 let dist = (obj.position - cam_eye).length().max(1.0);
                 let world_per_px = dist * fov_factor / safe_vh;
                 let gate_px = gate_world_radius(obj.position, cam_eye, safe_vh, sector_radius)
                     / world_per_px.max(1e-4);
-                (gate_px * 1.40).clamp(26.0, 78.0)
+                let hit_r = (gate_px * 1.40).clamp(26.0, 78.0);
+                hit_r * hit_r
             } else {
-                22.0
+                DEFAULT_HIT_R_SQ
             };
             consider(
                 sp,
-                hit_r,
+                hit_r_sq,
                 rank,
                 depth,
                 ClickedTarget::Static(obj.id),
@@ -1936,39 +2162,34 @@ fn pick_target(
             );
         }
     }
-    if let Some(world) = world {
-        for &eid in world.entities_in_sector(sector.id) {
-            if world.parent_of(eid).is_some() {
-                continue;
-            }
-            let Some(&pos) = world.positions.get(&eid) else {
-                continue;
+    for ent in &cached.live_entities {
+        if ent.is_wreck && !settings.show_3d_wrecks {
+            continue;
+        }
+        let is_station = matches!(ent.kind, LiveObjectKind::Station);
+        if is_station && !settings.show_3d_stations {
+            continue;
+        }
+        if !is_station && !settings.show_3d_ships {
+            continue;
+        }
+        if let Some(sp) = project_point(vp, rect, ent.pos, 1.2) {
+            let depth = (ent.pos - cam_eye).dot(cam_forward);
+            let rank = if selected_entity == Some(ent.id) {
+                3
+            } else if is_station {
+                1
+            } else {
+                0
             };
-            let Some(kind) = world.kinds.get(&eid) else {
-                continue;
-            };
-            let is_wreck = world.wreck_entities.contains(&eid);
-            if is_wreck && !settings.show_3d_wrecks {
-                continue;
-            }
-            let is_station = matches!(kind, LiveObjectKind::Station);
-            if is_station && !settings.show_3d_stations {
-                continue;
-            }
-            if !is_station && !settings.show_3d_ships {
-                continue;
-            }
-            if let Some(sp) = project_point(vp, rect, pos, 1.2) {
-                let depth = (pos - cam_eye).dot(cam_forward);
-                let rank = if selected_entity == Some(eid) {
-                    3
-                } else if is_station {
-                    1
-                } else {
-                    0
-                };
-                consider(sp, 22.0, rank, depth, ClickedTarget::Entity(eid), &mut best);
-            }
+            consider(
+                sp,
+                DEFAULT_HIT_R_SQ,
+                rank,
+                depth,
+                ClickedTarget::Entity(ent.id),
+                &mut best,
+            );
         }
     }
     best.map(|b| b.target)
@@ -2136,9 +2357,9 @@ fn draw_hover_card(
     view_rect: Rect,
     vp: Mat4,
     sector: &Sector,
+    cached: &CachedSectorData,
     world: Option<&World>,
     universe: &Universe,
-    fid_to_str: &HashMap<FactionId, &str>,
     target: ClickedTarget,
     hud_guard_rect: Rect,
     preview_guard_rect: Option<Rect>,
@@ -2152,14 +2373,13 @@ fn draw_hover_card(
                 let elev = format!(" · Y {:+.1} km", obj.position.y);
                 lines.push((format!("{kind_str}{elev}"), theme::TEXT_SECONDARY, false));
                 if matches!(obj.kind, StaticObjectKind::Gate | StaticObjectKind::Highway) {
+                    let dest = cached.gate_destinations.get(&obj.id);
                     if is_gate_inactive(obj) {
-                        let status_line = resolve_gate_destination(obj, sector, universe)
+                        let status_line = dest
                             .map(|(_, dest_name)| format!("⊘ Inactive · {dest_name}"))
                             .unwrap_or_else(|| "⊘ Inactive Gate (Dormant)".to_string());
                         lines.push((status_line, theme::TEXT_MUTED, false));
-                    } else if let Some((_, dest_name)) =
-                        resolve_gate_destination(obj, sector, universe)
-                    {
+                    } else if let Some((_, dest_name)) = dest {
                         lines.push((
                             format!("→ {dest_name} (Double-click to jump)"),
                             theme::ACCENT,
@@ -2179,29 +2399,23 @@ fn draw_hover_card(
                     lines.push((name, theme::TEXT_PRIMARY, true));
                 }
                 let code_part = world.codes.get(&eid).cloned().unwrap_or_default();
-                let kind_part = world
-                    .kinds
-                    .get(&eid)
-                    .map(|k| {
-                        let macro_name = world.names.get(&eid).map(String::as_str).unwrap_or("");
-                        let owner_str = world
-                            .factions
-                            .get(&eid)
-                            .and_then(|f| fid_to_str.get(f).copied());
-                        let icon =
-                            classify_live_entity(world, eid, k.clone(), macro_name, owner_str);
-                        if matches!(k, LiveObjectKind::Station) {
-                            icon.role_label()
-                        } else {
-                            live_kind_label(k)
-                        }
-                    })
-                    .unwrap_or("Object");
-                let wreck_tag = if world.wreck_entities.contains(&eid) {
-                    " · WRECK"
+                let cached_ent = cached.live_entity(eid);
+                let kind_part = if let Some(ent) = cached_ent {
+                    if matches!(ent.kind, LiveObjectKind::Station) {
+                        ent.icon.role_label()
+                    } else {
+                        live_kind_label(&ent.kind)
+                    }
                 } else {
-                    ""
+                    world
+                        .kinds
+                        .get(&eid)
+                        .map(live_kind_label)
+                        .unwrap_or("Object")
                 };
+                let is_wreck =
+                    cached_ent.map_or_else(|| world.wreck_entities.contains(&eid), |e| e.is_wreck);
+                let wreck_tag = if is_wreck { " · WRECK" } else { "" };
                 let sub = if code_part.is_empty() {
                     format!("{kind_part}{wreck_tag}")
                 } else {
@@ -2209,7 +2423,7 @@ fn draw_hover_card(
                 };
                 lines.push((
                     sub,
-                    if world.wreck_entities.contains(&eid) {
+                    if is_wreck {
                         theme::DANGER_RED
                     } else {
                         theme::TEXT_SECONDARY
@@ -2220,9 +2434,9 @@ fn draw_hover_card(
                 if let Some(&fid) = world.factions.get(&eid) {
                     let f_name = crate::colors::faction_name(universe, fid);
                     let f_color = crate::colors::faction_color(universe, fid);
-                    let alt = world
-                        .positions
-                        .get(&eid)
+                    let alt = cached_ent
+                        .map(|e| e.pos)
+                        .or_else(|| world.positions.get(&eid).copied())
                         .map(|p| format!("  ·  Y {:+.1} km", p.y))
                         .unwrap_or_default();
                     lines.push((format!("● {f_name}{alt}"), f_color, false));
@@ -2242,10 +2456,9 @@ fn draw_hover_card(
                     lines.push((parts.join(" · "), theme::TEXT_MUTED, false));
                 }
 
-                world
-                    .positions
-                    .get(&eid)
-                    .copied()
+                cached_ent
+                    .map(|e| e.pos)
+                    .or_else(|| world.positions.get(&eid).copied())
                     .and_then(|p| project_point(vp, view_rect, p, 1.3))
             } else {
                 None
@@ -2720,7 +2933,7 @@ fn draw_gate_overlays_2d(
     cam_eye: Vec3,
     sector_radius: f32,
     sector: &Sector,
-    universe: &Universe,
+    cached: &CachedSectorData,
     selected_obj: Option<ObjectId>,
     hovered: Option<ClickedTarget>,
     show_labels: bool,
@@ -2731,8 +2944,11 @@ fn draw_gate_overlays_2d(
     let fov_factor = 2.0 * 30.0_f32.to_radians().tan();
     let safe_vh = view_rect.height().max(1.0);
 
-    let mut pending_tags: Vec<GateTagPlacement> = Vec::new();
-    let mut obstacles: Vec<Rect> = vec![compass_rect.expand(6.0), hud_guard_rect.expand(6.0)];
+    let mut pending_tags: Vec<GateTagPlacement> =
+        Vec::with_capacity(cached.gate_destinations.len());
+    let mut obstacles: Vec<Rect> = Vec::with_capacity(sector.static_objects.len() + 3);
+    obstacles.push(compass_rect.expand(6.0));
+    obstacles.push(hud_guard_rect.expand(6.0));
     if let Some(pr) = preview_guard_rect {
         obstacles.push(pr.expand(6.0));
     }
@@ -2802,24 +3018,23 @@ fn draw_gate_overlays_2d(
 
         // Queue destination tag for anti-overlap layout
         if show_labels {
+            let dest = cached.gate_destinations.get(&obj.id);
             let label = if is_inactive {
-                resolve_gate_destination(obj, sector, universe)
-                    .map(|(_, name)| format!("⊘ {name}"))
+                dest.map(|(_, name)| format!("⊘ {name}"))
                     .unwrap_or_else(|| "⊘ Inactive Gate".to_string())
             } else {
-                resolve_gate_destination(obj, sector, universe)
-                    .map(|(_, name)| {
-                        if is_superhighway {
-                            if is_outbound {
-                                format!("⇒ {name}")
-                            } else {
-                                format!("⇐ {name}")
-                            }
+                dest.map(|(_, name)| {
+                    if is_superhighway {
+                        if is_outbound {
+                            format!("⇒ {name}")
                         } else {
-                            format!("→ {name}")
+                            format!("⇐ {name}")
                         }
-                    })
-                    .unwrap_or_else(|| obj.name.clone())
+                    } else {
+                        format!("→ {name}")
+                    }
+                })
+                .unwrap_or_else(|| obj.name.clone())
             };
             if !label.is_empty() && view_rect.contains(s_center) {
                 let font = FontId::proportional(10.0);
@@ -2971,9 +3186,21 @@ mod tests {
         };
         let universe = Universe::default();
         let settings = AppSettings::default();
-        let (stems, feet) = build_stems_and_feet(
+        let cached = CachedSectorData::build(
+            SectorCacheKey {
+                sector_id: sector.id,
+                snapshot_revision: 0,
+                galaxy_revision: 0,
+                has_world: false,
+                entity_count: 0,
+            },
             &sector,
             None,
+            &universe,
+        );
+        let (stems, feet) = build_stems_and_feet(
+            &sector,
+            &cached,
             &universe,
             Some(ObjectId(1)),
             None,
@@ -3063,7 +3290,19 @@ mod tests {
             ],
         };
         let universe = Universe::default();
-        let halos = build_halos(&sector, &universe, 150.0, 240.0, 800.0);
+        let cached = CachedSectorData::build(
+            SectorCacheKey {
+                sector_id: sector.id,
+                snapshot_revision: 0,
+                galaxy_revision: 0,
+                has_world: false,
+                entity_count: 0,
+            },
+            &sector,
+            None,
+            &universe,
+        );
+        let halos = build_halos(&sector, &cached, 150.0, 240.0, 800.0);
         // 1 resource field on ecliptic + 1 anomaly ring at pos.y + 1 ecliptic shadow echo
         assert_eq!(halos.len(), 3);
         assert_eq!(halos[0].kind, 0.0);
@@ -3445,6 +3684,405 @@ mod tests {
         assert!(
             gas_col[1] > gas_col[0],
             "expected emerald-teal for dominant helium ware ID, got {gas_col:?}"
+        );
+    }
+
+    #[test]
+    fn cached_sector_data_hits_on_same_key_and_invalidates_on_any_key_change() {
+        let mut universe = Universe::default();
+        let sector_a = Sector {
+            id: SectorId(1),
+            name: "Argon Prime".into(),
+            faction: None,
+            map_position: glam::Vec2::ZERO,
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+            static_objects: vec![
+                StaticObject {
+                    id: ObjectId(10),
+                    kind: StaticObjectKind::Gate,
+                    position: Vec3::new(100.0, 0.0, 0.0),
+                    faction: None,
+                    name: "Gate to Second Contact".into(),
+                    rotation: None,
+                    is_inactive: false,
+                    details: vec![("Destination".into(), "Second Contact".into())],
+                },
+                StaticObject {
+                    id: ObjectId(11),
+                    kind: StaticObjectKind::ResourceZone,
+                    position: Vec3::new(-40.0, 0.0, 20.0),
+                    faction: None,
+                    name: "Ice Field".into(),
+                    rotation: None,
+                    is_inactive: false,
+                    details: vec![("Ware".into(), "ice".into())],
+                },
+            ],
+        };
+        let sector_b = Sector {
+            id: SectorId(2),
+            name: "Second Contact".into(),
+            faction: None,
+            map_position: glam::Vec2::new(100.0, 0.0),
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+            static_objects: vec![],
+        };
+        universe.sectors.push(sector_a.clone());
+        universe.sectors.push(sector_b.clone());
+
+        let mut world = World::new();
+        world.insert_entity(
+            100,
+            "station_arg_wharf_01_macro".into(),
+            LiveObjectKind::Station,
+            None,
+            Vec3::new(10.0, 5.0, 15.0),
+            SectorId(1),
+            None,
+            None,
+        );
+        world.insert_entity(
+            101,
+            "ship_arg_s_fighter_01_a_macro".into(),
+            LiveObjectKind::ShipSmall,
+            None,
+            Vec3::new(20.0, -3.0, 12.0),
+            SectorId(1),
+            None,
+            None,
+        );
+        // Docked ship under station 100
+        world.insert_entity(
+            102,
+            "ship_arg_s_scout_01_a_macro".into(),
+            LiveObjectKind::ShipSmall,
+            None,
+            Vec3::new(10.0, 5.0, 15.0),
+            SectorId(1),
+            Some(100),
+            None,
+        );
+
+        let mut view = SectorView3D::default();
+        assert_eq!(view.cache_build_count, 0);
+
+        // 1. Initial miss builds cache with expected counts, gate destination, & halo color.
+        {
+            let c = view.ensure_sector_cache(&sector_a, Some(&world), &universe);
+            assert_eq!(c.header_station_count, 1);
+            assert_eq!(c.header_ship_count, 1);
+            assert_eq!(c.live_entities.len(), 2);
+            assert_eq!(c.live_entity(100).unwrap().docked_count, 1);
+            assert_eq!(
+                c.gate_destinations.get(&ObjectId(10)),
+                Some(&(SectorId(2), "Second Contact".to_string()))
+            );
+            assert!(c.resource_halo_colors.get(&ObjectId(11)).unwrap()[2] > 0.9);
+            assert!(c.has_any_active_gates);
+            assert!(!c.has_anomalies);
+        }
+        assert_eq!(view.cache_build_count, 1);
+
+        // 2. Repeated access with identical key hits cache without rebuilding.
+        let _ = view.ensure_sector_cache(&sector_a, Some(&world), &universe);
+        assert_eq!(view.cache_build_count, 1);
+
+        // 3. snapshot_revision bump invalidates cache.
+        view.set_revisions(1, 0);
+        let _ = view.ensure_sector_cache(&sector_a, Some(&world), &universe);
+        assert_eq!(view.cache_build_count, 2);
+
+        // 4. galaxy_revision bump invalidates cache.
+        view.set_revisions(1, 1);
+        let _ = view.ensure_sector_cache(&sector_a, Some(&world), &universe);
+        assert_eq!(view.cache_build_count, 3);
+
+        // 5. entity_count change invalidates even without revision bump.
+        world.insert_entity(
+            103,
+            "ship_arg_l_destroyer_01_a_macro".into(),
+            LiveObjectKind::ShipLarge,
+            None,
+            Vec3::new(-30.0, 0.0, 0.0),
+            SectorId(1),
+            None,
+            None,
+        );
+        {
+            let c = view.ensure_sector_cache(&sector_a, Some(&world), &universe);
+            assert_eq!(c.header_ship_count, 2);
+            assert_eq!(c.live_entities.len(), 3);
+        }
+        assert_eq!(view.cache_build_count, 4);
+
+        // 6. has_world flip (Some -> None) invalidates.
+        {
+            let c = view.ensure_sector_cache(&sector_a, None, &universe);
+            assert_eq!(c.header_station_count, 0);
+            assert_eq!(c.header_ship_count, 0);
+            assert!(c.live_entities.is_empty());
+        }
+        assert_eq!(view.cache_build_count, 5);
+
+        // 7. sector_id change invalidates.
+        let _ = view.ensure_sector_cache(&sector_b, None, &universe);
+        assert_eq!(view.cache_build_count, 6);
+    }
+
+    #[test]
+    fn squared_distance_picking_matches_exact_distance_and_overlap_priority() {
+        // Verify exact mathematical equivalence of `within_overlap_band_sq` across grid.
+        for d_i in 0..=80 {
+            for b_i in 0..=80 {
+                let d = d_i as f32 * 0.5;
+                let b = b_i as f32 * 0.5;
+                let exact = (d - b).abs() <= 7.0;
+                let sq = within_overlap_band_sq(d * d, b * b, 7.0);
+                // Guard only far from the floating-point equality boundary 7.0 +/- 1e-4
+                if ((d - b).abs() - 7.0).abs() > 1e-3 {
+                    assert_eq!(sq, exact, "mismatch for d={d}, b={b}");
+                }
+            }
+        }
+
+        let sector = Sector {
+            id: SectorId(1),
+            name: "Pick Test".into(),
+            faction: None,
+            map_position: glam::Vec2::ZERO,
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+            static_objects: vec![],
+        };
+        let universe = Universe::default();
+        let mut world = World::new();
+        // Station at origin, ship very slightly offset (projects within ~3px on screen),
+        // and a far ship well outside the 22px hit radius.
+        world.insert_entity(
+            1,
+            "station_generic".into(),
+            LiveObjectKind::Station,
+            None,
+            Vec3::new(0.0, 0.0, 0.0),
+            SectorId(1),
+            None,
+            None,
+        );
+        world.insert_entity(
+            2,
+            "ship_small".into(),
+            LiveObjectKind::ShipSmall,
+            None,
+            Vec3::new(0.2, 0.0, 0.0),
+            SectorId(1),
+            None,
+            None,
+        );
+        world.insert_entity(
+            3,
+            "ship_far".into(),
+            LiveObjectKind::ShipSmall,
+            None,
+            Vec3::new(80.0, 0.0, 0.0),
+            SectorId(1),
+            None,
+            None,
+        );
+
+        let cached = CachedSectorData::build(
+            SectorCacheKey {
+                sector_id: SectorId(1),
+                snapshot_revision: 0,
+                galaxy_revision: 0,
+                has_world: true,
+                entity_count: 3,
+            },
+            &sector,
+            Some(&world),
+            &universe,
+        );
+        let mut camera = OrbitCamera::default();
+        camera.fit_all(&[Vec3::ZERO, Vec3::new(80.0, 0.0, 0.0)]);
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 800.0));
+        let aspect = rect.width() / rect.height();
+        let vp = camera.proj_matrix(aspect) * camera.view_matrix();
+        let cam_eye = camera.eye();
+        let (_, _, cam_forward) = camera.basis();
+        let settings = AppSettings::default();
+
+        let sp_station = project_point(vp, rect, Vec3::ZERO, 1.2).unwrap();
+        let sp_ship = project_point(vp, rect, Vec3::new(0.2, 0.0, 0.0), 1.2).unwrap();
+        assert!(
+            sp_station.distance(sp_ship) < 7.0,
+            "test setup expects station and ship within 7px overlap band"
+        );
+
+        // Station wins over ship within the 7px overlap band even when clicking directly on ship.
+        assert_eq!(
+            pick_target(
+                sp_ship,
+                rect,
+                vp,
+                cam_eye,
+                cam_forward,
+                cached.sector_radius,
+                &sector,
+                &cached,
+                None,
+                None,
+                &settings,
+            ),
+            Some(ClickedTarget::Entity(1))
+        );
+
+        // Selected ship (rank 3) wins over station (rank 1) within the overlap band.
+        assert_eq!(
+            pick_target(
+                sp_station,
+                rect,
+                vp,
+                cam_eye,
+                cam_forward,
+                cached.sector_radius,
+                &sector,
+                &cached,
+                None,
+                Some(2),
+                &settings,
+            ),
+            Some(ClickedTarget::Entity(2))
+        );
+
+        // Clicking well outside hit radius (> 22px from every icon) returns None.
+        let empty_pt = sp_station + Vec2::new(0.0, 60.0);
+        assert_eq!(
+            pick_target(
+                empty_pt,
+                rect,
+                vp,
+                cam_eye,
+                cam_forward,
+                cached.sector_radius,
+                &sector,
+                &cached,
+                None,
+                None,
+                &settings,
+            ),
+            None
+        );
+
+        // Hiding stations dynamically filters out entity 1 without rebuilding cache.
+        let hidden_stations = AppSettings {
+            show_3d_stations: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            pick_target(
+                sp_station,
+                rect,
+                vp,
+                cam_eye,
+                cam_forward,
+                cached.sector_radius,
+                &sector,
+                &cached,
+                None,
+                None,
+                &hidden_stations,
+            ),
+            Some(ClickedTarget::Entity(2))
+        );
+    }
+
+    #[test]
+    fn decorative_shimmer_repaint_is_gated_on_window_focus() {
+        let sector = Sector {
+            id: SectorId(1),
+            name: "Gate Sector".into(),
+            faction: None,
+            map_position: glam::Vec2::ZERO,
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+            static_objects: vec![StaticObject {
+                id: ObjectId(1),
+                kind: StaticObjectKind::Gate,
+                position: Vec3::new(80.0, 0.0, 0.0),
+                faction: None,
+                name: "Active Gate".into(),
+                rotation: None,
+                is_inactive: false,
+                details: vec![],
+            }],
+        };
+        let universe = Universe::default();
+        let mut settings = AppSettings::default();
+        let mut preview = crate::model_preview::ModelPreviewManager::new(None, None);
+        let mut camera = OrbitCamera::default();
+        // Settle any initial camera smoothing so only decorative shimmer could request repaint.
+        for _ in 0..120 {
+            camera.tick(0.05);
+        }
+        assert!(!camera.tick(0.016));
+
+        let mut view = SectorView3D::default();
+        let ctx = egui::Context::default();
+
+        let run_frame =
+            |focused: bool,
+             view: &mut SectorView3D,
+             camera: &mut OrbitCamera,
+             settings: &mut AppSettings,
+             preview: &mut crate::model_preview::ModelPreviewManager| {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                    focused,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    view.show(
+                        ui,
+                        Some(&sector),
+                        camera,
+                        None,
+                        None,
+                        None,
+                        &universe,
+                        settings,
+                        preview,
+                    );
+                });
+                out.textures_delta.clear();
+                out.viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .map(|o| o.repaint_delay)
+                    .unwrap_or(std::time::Duration::MAX)
+            };
+
+        // Warm up initial egui layout-settlement frames (egui requests an immediate
+        // second pass on first-frame widget sizing before becoming idle).
+        for _ in 0..3 {
+            let _ = run_frame(false, &mut view, &mut camera, &mut settings, &mut preview);
+        }
+
+        // Unfocused window: no 50ms decorative shimmer repaint scheduled.
+        let unfocused_delay = run_frame(false, &mut view, &mut camera, &mut settings, &mut preview);
+        assert!(
+            unfocused_delay > std::time::Duration::from_millis(100),
+            "unfocused window must not schedule 50ms shimmer repaint, got {unfocused_delay:?}"
+        );
+
+        // Focused window: schedules the ~50ms decorative shimmer repaint.
+        let focused_delay = run_frame(true, &mut view, &mut camera, &mut settings, &mut preview);
+        assert!(
+            focused_delay <= std::time::Duration::from_millis(60),
+            "focused window with active gate should schedule 50ms shimmer repaint, got {focused_delay:?}"
         );
     }
 }

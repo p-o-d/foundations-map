@@ -31,33 +31,109 @@ const GLYPH_WHITE: Color32 = Color32::from_rgb(242, 247, 255);
 /// Chamfered octagonal tactical badge with ambient glow, dark glass interior,
 /// subtle inner faction wash, crisp rim, and luminous bevel highlight ticks.
 pub fn draw_station_frame(painter: &Painter, center: Pos2, half: f32, stroke: f32, color: Color32) {
-    let is_mini = half < 7.0;
+    // 1-3. Filled chamfered octagon layers (ambient glow, dark glass interior, tint wash).
+    let mut mesh = Mesh::default();
+    append_station_frame_fills(&mut mesh, center, half, color, false, false);
+    painter.add(Shape::mesh(mesh));
 
-    // 1. Soft outer ambient glow so stations lift cleanly off the dark holotable.
+    // 4-5. Inner bezel rim, outer stroke, and corner highlight ticks.
+    draw_station_frame_strokes(painter, center, half, stroke, color, false, false);
+}
+
+/// Append a station frame's filled chamfered-octagon layers (ambient glow,
+/// dark glass interior, inner faction wash, and optional wreck dim fill) into
+/// a shared `egui::Mesh` so multiple stations can share one draw call.
+pub fn append_station_frame_fills(
+    mesh: &mut Mesh,
+    center: Pos2,
+    half: f32,
+    color: Color32,
+    selected: bool,
+    wreck: bool,
+) {
+    let rim = if wreck && !selected {
+        theme::lerp_color(color, theme::WRECK_SLATE, 0.55)
+    } else {
+        color
+    };
+    append_station_frame_fills_tinted(mesh, center, half, rim, wreck);
+}
+
+fn append_station_frame_fills_tinted(
+    mesh: &mut Mesh,
+    center: Pos2,
+    half: f32,
+    color: Color32,
+    wreck_inner_dim: bool,
+) {
+    let is_mini = half < 7.0;
     let glow_pad = if is_mini { 1.0 } else { 2.2 };
     let glow_alpha = if is_mini { 18 } else { 26 };
-    let glow_pts = chamfered_octagon(center, half + glow_pad, 0.30);
-    painter.add(Shape::convex_polygon(
-        glow_pts,
+
+    // 1. Soft outer ambient glow so stations lift cleanly off the dark holotable.
+    append_chamfered_octagon(
+        mesh,
+        center,
+        half + glow_pad,
+        0.30,
         theme::with_alpha(color, glow_alpha),
-        Stroke::NONE,
-    ));
-
+    );
     // 2. Deep dark glass interior fill.
-    let outer_pts = chamfered_octagon(center, half, STATION_BEVEL_RATIO);
-    painter.add(Shape::convex_polygon(
-        outer_pts.clone(),
+    append_chamfered_octagon(
+        mesh,
+        center,
+        half,
+        STATION_BEVEL_RATIO,
         theme::with_alpha(theme::BG_VOID, 225),
-        Stroke::NONE,
-    ));
-
-    // 3. Subtle inner faction tint wash + delicate inner bezel highlight.
-    let inner_pts = chamfered_octagon(center, (half - 0.45).max(1.0), STATION_BEVEL_RATIO);
-    painter.add(Shape::convex_polygon(
-        inner_pts,
+    );
+    // 3. Subtle inner faction tint wash.
+    append_chamfered_octagon(
+        mesh,
+        center,
+        (half - 0.45).max(1.0),
+        STATION_BEVEL_RATIO,
         theme::with_alpha(color, 22),
-        Stroke::NONE,
-    ));
+    );
+    if wreck_inner_dim {
+        append_chamfered_octagon(
+            mesh,
+            center,
+            half * 0.87,
+            STATION_BEVEL_RATIO,
+            theme::with_alpha(theme::BG_VOID, 130),
+        );
+    }
+}
+
+/// Draw the non-filled stroke details of a station frame (inner bezel rim,
+/// crisp chamfered outer stroke, and luminous corner highlight ticks).
+pub fn draw_station_frame_strokes(
+    painter: &Painter,
+    center: Pos2,
+    half: f32,
+    stroke: f32,
+    color: Color32,
+    selected: bool,
+    wreck: bool,
+) {
+    let rim = if wreck && !selected {
+        theme::lerp_color(color, theme::WRECK_SLATE, 0.55)
+    } else {
+        color
+    };
+    draw_station_frame_strokes_tinted(painter, center, half, stroke, rim, half < 7.0);
+}
+
+fn draw_station_frame_strokes_tinted(
+    painter: &Painter,
+    center: Pos2,
+    half: f32,
+    stroke: f32,
+    color: Color32,
+    is_mini: bool,
+) {
+    let outer_pts = chamfered_octagon(center, half, STATION_BEVEL_RATIO);
+
     if !is_mini {
         let rim_pts =
             chamfered_octagon(center, (half - stroke * 0.85).max(1.0), STATION_BEVEL_RATIO);
@@ -387,10 +463,9 @@ pub fn draw_glyph(
             glyph_generic_station(painter, center, s, GLYPH_WHITE, frame_color)
         }
 
-        IconId::Capital => glyph_capital(painter, center, s, frame_color, wreck),
-        IconId::Medium => glyph_medium(painter, center, s, frame_color, wreck),
-        IconId::Small => glyph_small(painter, center, s, frame_color, wreck),
-        IconId::Transport => glyph_transport(painter, center, s, frame_color, wreck),
+        IconId::Capital | IconId::Medium | IconId::Small | IconId::Transport => {
+            draw_single_ship_icon(painter, icon, center, half, frame_color, wreck);
+        }
 
         IconId::Anomaly => glyph_anomaly(painter, center, s, frame_color),
         IconId::ResourceZone => glyph_resource_zone(painter, center, s, frame_color),
@@ -915,6 +990,27 @@ static MEDIUM_HULL_TRIS: OnceLock<Vec<[u32; 3]>> = OnceLock::new();
 static SMALL_HULL_TRIS: OnceLock<Vec<[u32; 3]>> = OnceLock::new();
 static TRANSPORT_HULL_TRIS: OnceLock<Vec<[u32; 3]>> = OnceLock::new();
 
+static WRECK_STATION_HATCH: OnceLock<Vec<[Pos2; 2]>> = OnceLock::new();
+static CAPITAL_HULL_HATCH: OnceLock<Vec<[Pos2; 2]>> = OnceLock::new();
+static MEDIUM_HULL_HATCH: OnceLock<Vec<[Pos2; 2]>> = OnceLock::new();
+static SMALL_HULL_HATCH: OnceLock<Vec<[Pos2; 2]>> = OnceLock::new();
+static TRANSPORT_HULL_HATCH: OnceLock<Vec<[Pos2; 2]>> = OnceLock::new();
+
+const CAPITAL_SPINE: &[(f32, f32)] = &[
+    (0.0, -6.3),
+    (1.15, -1.5),
+    (1.25, 2.3),
+    (0.0, 4.15),
+    (-1.25, 2.3),
+    (-1.15, -1.5),
+];
+
+const CAPITAL_BRIDGE: &[(f32, f32)] = &[(-2.55, 0.2), (2.55, 0.2), (1.95, 1.55), (-1.95, 1.55)];
+
+const MEDIUM_COCKPIT: &[(f32, f32)] = &[(0.0, -5.6), (1.05, -2.05), (0.0, 0.55), (-1.05, -2.05)];
+
+const SMALL_NOSE: &[(f32, f32)] = &[(0.0, -5.0), (0.92, -0.75), (0.0, 0.65), (-0.92, -0.75)];
+
 /// Compute ear-clipping indices for a static hull polygon once and reuse them
 /// across all frames and all ship instances (eliminating O(n²) per-ship work).
 fn cached_hull_triangles<'a>(
@@ -929,163 +1025,256 @@ fn cached_hull_triangles<'a>(
         .as_slice()
 }
 
-/// Commanding wide delta dreadnought/destroyer hull with twin rear engine pods,
-/// ambient outer glow, dark contour rim, and bright spine ridge + bridge highlight.
-fn glyph_capital(p: &Painter, c: Pos2, s: f32, col: Color32, wreck: bool) {
-    let tris = cached_hull_triangles(CAPITAL_HULL, &CAPITAL_HULL_TRIS);
-    ship_hull(p, c, s, col, wreck, CAPITAL_HULL, tris, 26);
-    if wreck {
-        return;
-    }
-
-    let spine_col = theme::lerp_color(col, Color32::WHITE, 0.55);
-    let bridge_col = theme::lerp_color(col, Color32::WHITE, 0.78);
-
-    // Bright luminous central spine ridge.
-    path_convex(
-        p,
-        c,
-        s,
-        spine_col,
-        &[
-            (0.0, -6.3),
-            (1.15, -1.5),
-            (1.25, 2.3),
-            (0.0, 4.15),
-            (-1.25, 2.3),
-            (-1.15, -1.5),
-        ],
-    );
-
-    // Elevated tactical bridge bar across superstructure.
-    path_convex(
-        p,
-        c,
-        s,
-        bridge_col,
-        &[(-2.55, 0.2), (2.55, 0.2), (1.95, 1.55), (-1.95, 1.55)],
-    );
-
-    // Subtle twin engine pod exhaust glints.
-    let pod_glint = theme::with_alpha(bridge_col, 195);
-    rect_fill(p, c, s, pod_glint, -4.75, 4.95, 1.45, 0.85);
-    rect_fill(p, c, s, pod_glint, 3.3, 4.95, 1.45, 0.85);
+/// Compute diagonal wreck hatch segments in normalized unit space once per
+/// icon shape and reuse them via fast scale + translate at draw time.
+fn cached_unit_hatch<'a>(
+    pts: &[(f32, f32)],
+    spacing: f32,
+    cache: &'a OnceLock<Vec<[Pos2; 2]>>,
+) -> &'a [[Pos2; 2]] {
+    cache
+        .get_or_init(|| {
+            let unit_pts: Vec<Pos2> = pts.iter().map(|&(x, y)| Pos2::new(x, y)).collect();
+            hatch_segments(&unit_pts, spacing)
+        })
+        .as_slice()
 }
 
-/// Sleek swept-wing corvette/frigate chevron with twin tail fins and a crisp
-/// luminous nose/cockpit highlight.
-fn glyph_medium(p: &Painter, c: Pos2, s: f32, col: Color32, wreck: bool) {
-    let tris = cached_hull_triangles(MEDIUM_HULL, &MEDIUM_HULL_TRIS);
-    ship_hull(p, c, s, col, wreck, MEDIUM_HULL, tris, 22);
-    if wreck {
-        return;
+fn cached_station_wreck_hatch() -> &'static [[Pos2; 2]] {
+    WRECK_STATION_HATCH
+        .get_or_init(|| {
+            let unit_oct = chamfered_octagon(Pos2::ZERO, 0.87, STATION_BEVEL_RATIO);
+            hatch_segments(&unit_oct, 0.31)
+        })
+        .as_slice()
+}
+
+struct ShipHullSpec {
+    pts: &'static [(f32, f32)],
+    tris: &'static [[u32; 3]],
+    unit_hatch: &'static [[Pos2; 2]],
+    glow_alpha: u8,
+}
+
+fn ship_hull_spec(icon: IconId) -> Option<ShipHullSpec> {
+    match icon {
+        IconId::Capital => Some(ShipHullSpec {
+            pts: CAPITAL_HULL,
+            tris: cached_hull_triangles(CAPITAL_HULL, &CAPITAL_HULL_TRIS),
+            unit_hatch: cached_unit_hatch(CAPITAL_HULL, 2.25, &CAPITAL_HULL_HATCH),
+            glow_alpha: 26,
+        }),
+        IconId::Medium => Some(ShipHullSpec {
+            pts: MEDIUM_HULL,
+            tris: cached_hull_triangles(MEDIUM_HULL, &MEDIUM_HULL_TRIS),
+            unit_hatch: cached_unit_hatch(MEDIUM_HULL, 2.25, &MEDIUM_HULL_HATCH),
+            glow_alpha: 22,
+        }),
+        IconId::Small => Some(ShipHullSpec {
+            pts: SMALL_HULL,
+            tris: cached_hull_triangles(SMALL_HULL, &SMALL_HULL_TRIS),
+            unit_hatch: cached_unit_hatch(SMALL_HULL, 2.25, &SMALL_HULL_HATCH),
+            glow_alpha: 18,
+        }),
+        IconId::Transport => Some(ShipHullSpec {
+            pts: TRANSPORT_HULL,
+            tris: cached_hull_triangles(TRANSPORT_HULL, &TRANSPORT_HULL_TRIS),
+            unit_hatch: cached_unit_hatch(TRANSPORT_HULL, 2.25, &TRANSPORT_HULL_HATCH),
+            glow_alpha: 22,
+        }),
+        _ => None,
     }
+}
 
-    let cockpit_col = theme::lerp_color(col, Color32::WHITE, 0.60);
-    let wing_hi = theme::with_alpha(theme::lerp_color(col, Color32::WHITE, 0.52), 155);
+/// Append all filled triangle geometry for a ship icon (ambient glow, solid
+/// hull silhouette, and inner luminous highlights — or hollow dark glass fill
+/// for wrecks) into a shared `egui::Mesh`.
+pub fn append_ship_fills(
+    mesh: &mut Mesh,
+    icon: IconId,
+    center: Pos2,
+    half: f32,
+    col: Color32,
+    wreck: bool,
+) {
+    let Some(spec) = ship_hull_spec(icon) else {
+        return;
+    };
+    let s = half / 8.0;
 
-    // Crisp luminous nose/cockpit canopy diamond.
-    path_convex(
-        p,
-        c,
-        s,
-        cockpit_col,
-        &[(0.0, -5.6), (1.05, -2.05), (0.0, 0.55), (-1.05, -2.05)],
-    );
-
-    // Subtle specular leading-edge wing glints.
-    if s >= 0.9 {
-        let glint_stroke = Stroke::new((0.72 * s).max(0.75), wing_hi);
-        p.line_segment(
-            [
-                Pos2::new(c.x + 1.75 * s, c.y - 2.95 * s),
-                Pos2::new(c.x + 4.8 * s, c.y + 0.65 * s),
-            ],
-            glint_stroke,
+    if wreck {
+        // Subtle dark hollow glass fill so the wireframe wreck separates over bright grids.
+        append_scaled_pretriangulated(
+            mesh,
+            center,
+            s,
+            spec.pts,
+            spec.tris,
+            theme::with_alpha(theme::BG_VOID, 150),
         );
-        p.line_segment(
-            [
-                Pos2::new(c.x - 1.75 * s, c.y - 2.95 * s),
-                Pos2::new(c.x - 4.8 * s, c.y + 0.65 * s),
-            ],
-            glint_stroke,
+        return;
+    }
+
+    // 1. Subtle soft ambient outer glow behind active ships.
+    let glow_scale = if s < 0.9 { 1.12 } else { 1.18 };
+    let ga = if s < 0.9 {
+        spec.glow_alpha.saturating_sub(6)
+    } else {
+        spec.glow_alpha
+    };
+    append_scaled_pretriangulated(
+        mesh,
+        center,
+        s * glow_scale,
+        spec.pts,
+        spec.tris,
+        theme::with_alpha(col, ga),
+    );
+
+    // 2. Solid exact pre-triangulated ship silhouette fill.
+    append_scaled_pretriangulated(mesh, center, s, spec.pts, spec.tris, col);
+
+    // 3. Inner luminous highlights strictly within the ship hull silhouette.
+    match icon {
+        IconId::Capital => {
+            let spine_col = theme::lerp_color(col, Color32::WHITE, 0.55);
+            let bridge_col = theme::lerp_color(col, Color32::WHITE, 0.78);
+            let pod_glint = theme::with_alpha(bridge_col, 195);
+            append_scaled_convex(mesh, center, s, CAPITAL_SPINE, spine_col);
+            append_scaled_convex(mesh, center, s, CAPITAL_BRIDGE, bridge_col);
+            append_scaled_rect(mesh, center, s, pod_glint, -4.75, 4.95, 1.45, 0.85);
+            append_scaled_rect(mesh, center, s, pod_glint, 3.3, 4.95, 1.45, 0.85);
+        }
+        IconId::Medium => {
+            let cockpit_col = theme::lerp_color(col, Color32::WHITE, 0.60);
+            append_scaled_convex(mesh, center, s, MEDIUM_COCKPIT, cockpit_col);
+        }
+        IconId::Small => {
+            let nose_col = theme::lerp_color(col, Color32::WHITE, 0.66);
+            append_scaled_convex(mesh, center, s, SMALL_NOSE, nose_col);
+        }
+        IconId::Transport => {
+            let bridge_col = theme::lerp_color(col, Color32::WHITE, 0.68);
+            let spine_col = theme::lerp_color(col, Color32::WHITE, 0.36);
+            append_scaled_rect(mesh, center, s, spine_col, -0.72, -3.0, 1.44, 7.6);
+            append_scaled_rect(mesh, center, s, bridge_col, -2.0, -5.7, 4.0, 1.25);
+        }
+        _ => {}
+    }
+}
+
+/// Draw the non-filled stroke details for a ship icon (crisp contour rim,
+/// leading-edge wing glints / freighter bay seams, or cached wreck diagonal
+/// hatching + wireframe outline). Pair with [`append_ship_fills`] for batched
+/// rendering.
+pub fn draw_ship_strokes(p: &Painter, icon: IconId, c: Pos2, half: f32, col: Color32, wreck: bool) {
+    let Some(spec) = ship_hull_spec(icon) else {
+        return;
+    };
+    let s = half / 8.0;
+    let points = scale_pts(c, s, spec.pts);
+
+    if wreck {
+        let wreck_col = if col == SELECTION_COLOR {
+            theme::lerp_color(SELECTION_COLOR, theme::WRECK_SLATE, 0.28)
+        } else {
+            theme::lerp_color(col, theme::WRECK_SLATE, 0.70)
+        };
+        let hatch_stroke = Stroke::new(
+            (0.78 * s).clamp(0.8, 1.3),
+            theme::with_alpha(wreck_col, 165),
         );
-    }
-}
+        draw_scaled_hatch(p, c, s, spec.unit_hatch, hatch_stroke);
 
-/// Crisp, airy, razor-sharp interceptor dart with subtle bright nose glint.
-fn glyph_small(p: &Painter, c: Pos2, s: f32, col: Color32, wreck: bool) {
-    let tris = cached_hull_triangles(SMALL_HULL, &SMALL_HULL_TRIS);
-    ship_hull(p, c, s, col, wreck, SMALL_HULL, tris, 18);
-    if wreck {
+        p.add(Shape::Path(egui::epaint::PathShape {
+            points,
+            closed: true,
+            fill: Color32::TRANSPARENT,
+            stroke: egui::epaint::PathStroke::new((0.92 * s).clamp(0.95, 1.65), wreck_col),
+        }));
         return;
     }
 
-    let nose_col = theme::lerp_color(col, Color32::WHITE, 0.66);
-    path_convex(
-        p,
-        c,
-        s,
-        nose_col,
-        &[(0.0, -5.0), (0.92, -0.75), (0.0, 0.65), (-0.92, -0.75)],
-    );
-}
+    // Dark crisp contour rim so overlapping fleet icons separate cleanly.
+    p.add(Shape::Path(egui::epaint::PathShape {
+        points,
+        closed: true,
+        fill: Color32::TRANSPARENT,
+        stroke: egui::epaint::PathStroke::new(
+            (0.78 * s).clamp(0.75, 1.35),
+            theme::with_alpha(theme::BG_VOID, 225),
+        ),
+    }));
 
-/// Armored bulk-freighter silhouette with unmistakable twin rectangular cargo-bay
-/// pods flanking a central spine + bright bridge bar.
-fn glyph_transport(p: &Painter, c: Pos2, s: f32, col: Color32, wreck: bool) {
-    let tris = cached_hull_triangles(TRANSPORT_HULL, &TRANSPORT_HULL_TRIS);
-    ship_hull(p, c, s, col, wreck, TRANSPORT_HULL, tris, 22);
-    if wreck {
-        return;
-    }
-
-    let seam_col = theme::with_alpha(theme::BG_VOID, 180);
-    let rib_col = theme::with_alpha(theme::BG_VOID, 125);
-    let bridge_col = theme::lerp_color(col, Color32::WHITE, 0.68);
-    let spine_col = theme::lerp_color(col, Color32::WHITE, 0.36);
-
-    // Dark recessed structural channels separating the central spine from the twin cargo pods.
-    let chan_stroke = Stroke::new((0.88 * s).max(0.85), seam_col);
-    p.line_segment(
-        [
-            Pos2::new(c.x - 2.3 * s, c.y - 3.3 * s),
-            Pos2::new(c.x - 2.3 * s, c.y + 4.9 * s),
-        ],
-        chan_stroke,
-    );
-    p.line_segment(
-        [
-            Pos2::new(c.x + 2.3 * s, c.y - 3.3 * s),
-            Pos2::new(c.x + 2.3 * s, c.y + 4.9 * s),
-        ],
-        chan_stroke,
-    );
-
-    // Modular cargo-bay container dividers across left & right pods.
-    if s >= 0.9 {
-        let rib_stroke = Stroke::new((0.72 * s).max(0.7), rib_col);
-        for y in [-0.7_f32, 2.0_f32] {
+    match icon {
+        IconId::Medium if s >= 0.9 => {
+            let wing_hi = theme::with_alpha(theme::lerp_color(col, Color32::WHITE, 0.52), 155);
+            let glint_stroke = Stroke::new((0.72 * s).max(0.75), wing_hi);
             p.line_segment(
                 [
-                    Pos2::new(c.x - 6.0 * s, c.y + y * s),
-                    Pos2::new(c.x - 2.65 * s, c.y + y * s),
+                    Pos2::new(c.x + 1.75 * s, c.y - 2.95 * s),
+                    Pos2::new(c.x + 4.8 * s, c.y + 0.65 * s),
                 ],
-                rib_stroke,
+                glint_stroke,
             );
             p.line_segment(
                 [
-                    Pos2::new(c.x + 2.65 * s, c.y + y * s),
-                    Pos2::new(c.x + 6.0 * s, c.y + y * s),
+                    Pos2::new(c.x - 1.75 * s, c.y - 2.95 * s),
+                    Pos2::new(c.x - 4.8 * s, c.y + 0.65 * s),
                 ],
-                rib_stroke,
+                glint_stroke,
             );
         }
-    }
+        IconId::Transport => {
+            let seam_col = theme::with_alpha(theme::BG_VOID, 180);
+            let chan_stroke = Stroke::new((0.88 * s).max(0.85), seam_col);
+            p.line_segment(
+                [
+                    Pos2::new(c.x - 2.3 * s, c.y - 3.3 * s),
+                    Pos2::new(c.x - 2.3 * s, c.y + 4.9 * s),
+                ],
+                chan_stroke,
+            );
+            p.line_segment(
+                [
+                    Pos2::new(c.x + 2.3 * s, c.y - 3.3 * s),
+                    Pos2::new(c.x + 2.3 * s, c.y + 4.9 * s),
+                ],
+                chan_stroke,
+            );
 
-    // Central luminous spine bar + bright armored bow bridge bar.
-    rect_fill(p, c, s, spine_col, -0.72, -3.0, 1.44, 7.6);
-    rect_fill(p, c, s, bridge_col, -2.0, -5.7, 4.0, 1.25);
+            if s >= 0.9 {
+                let rib_col = theme::with_alpha(theme::BG_VOID, 125);
+                let rib_stroke = Stroke::new((0.72 * s).max(0.7), rib_col);
+                for y in [-0.7_f32, 2.0_f32] {
+                    p.line_segment(
+                        [
+                            Pos2::new(c.x - 6.0 * s, c.y + y * s),
+                            Pos2::new(c.x - 2.65 * s, c.y + y * s),
+                        ],
+                        rib_stroke,
+                    );
+                    p.line_segment(
+                        [
+                            Pos2::new(c.x + 2.65 * s, c.y + y * s),
+                            Pos2::new(c.x + 6.0 * s, c.y + y * s),
+                        ],
+                        rib_stroke,
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn draw_single_ship_icon(p: &Painter, icon: IconId, c: Pos2, half: f32, col: Color32, wreck: bool) {
+    let mut mesh = Mesh::default();
+    append_ship_fills(&mut mesh, icon, c, half, col, wreck);
+    if !mesh.is_empty() {
+        p.add(Shape::mesh(mesh));
+    }
+    draw_ship_strokes(p, icon, c, half, col, wreck);
 }
 
 // -------------------------------------------------------------------------
@@ -1430,12 +1619,13 @@ fn triangulate_polygon(points: &[Pos2]) -> Vec<[u32; 3]> {
     triangles
 }
 
-/// Fill a polygon using pre-computed triangle indices in O(n) with zero per-frame ear-clipping.
-fn fill_pretriangulated(p: &Painter, points: &[Pos2], tris: &[[u32; 3]], col: Color32) {
+/// Append a pre-triangulated polygon into an existing `egui::Mesh` with
+/// vertex-index offsetting so many icons can share a single draw call.
+fn append_pretriangulated(mesh: &mut Mesh, points: &[Pos2], tris: &[[u32; 3]], col: Color32) {
     if tris.is_empty() {
         return;
     }
-    let mut mesh = Mesh::default();
+    let base = mesh.vertices.len() as u32;
     mesh.vertices.reserve(points.len());
     mesh.indices.reserve(tris.len() * 3);
     mesh.vertices
@@ -1445,11 +1635,162 @@ fn fill_pretriangulated(p: &Painter, points: &[Pos2], tris: &[[u32; 3]], col: Co
             color: col,
         }));
     for &[i0, i1, i2] in tris {
-        mesh.indices.push(i0);
-        mesh.indices.push(i1);
-        mesh.indices.push(i2);
+        mesh.indices.push(base + i0);
+        mesh.indices.push(base + i1);
+        mesh.indices.push(base + i2);
     }
+}
+
+/// Append a scaled & translated pre-triangulated polygon directly into `mesh`
+/// without allocating a temporary `Vec<Pos2>`.
+fn append_scaled_pretriangulated(
+    mesh: &mut Mesh,
+    c: Pos2,
+    s: f32,
+    pts: &[(f32, f32)],
+    tris: &[[u32; 3]],
+    col: Color32,
+) {
+    if tris.is_empty() {
+        return;
+    }
+    let base = mesh.vertices.len() as u32;
+    mesh.vertices.reserve(pts.len());
+    mesh.indices.reserve(tris.len() * 3);
+    mesh.vertices
+        .extend(pts.iter().map(|&(x, y)| egui::epaint::Vertex {
+            pos: Pos2::new(c.x + x * s, c.y + y * s),
+            uv: egui::epaint::WHITE_UV,
+            color: col,
+        }));
+    for &[i0, i1, i2] in tris {
+        mesh.indices.push(base + i0);
+        mesh.indices.push(base + i1);
+        mesh.indices.push(base + i2);
+    }
+}
+
+/// Append a scaled & translated convex polygon (triangle fan) directly into `mesh`.
+fn append_scaled_convex(mesh: &mut Mesh, c: Pos2, s: f32, pts: &[(f32, f32)], col: Color32) {
+    let n = pts.len();
+    if n < 3 {
+        return;
+    }
+    let base = mesh.vertices.len() as u32;
+    mesh.vertices.reserve(n);
+    mesh.indices.reserve((n - 2) * 3);
+    mesh.vertices
+        .extend(pts.iter().map(|&(x, y)| egui::epaint::Vertex {
+            pos: Pos2::new(c.x + x * s, c.y + y * s),
+            uv: egui::epaint::WHITE_UV,
+            color: col,
+        }));
+    for i in 1..(n as u32 - 1) {
+        mesh.indices.push(base);
+        mesh.indices.push(base + i);
+        mesh.indices.push(base + i + 1);
+    }
+}
+
+/// Append a scaled & translated axis-aligned rectangle (2 triangles) directly into `mesh`.
+#[allow(clippy::too_many_arguments)]
+fn append_scaled_rect(
+    mesh: &mut Mesh,
+    c: Pos2,
+    s: f32,
+    col: Color32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) {
+    let x0 = c.x + x * s;
+    let y0 = c.y + y * s;
+    let x1 = x0 + w * s;
+    let y1 = y0 + h * s;
+    let base = mesh.vertices.len() as u32;
+    mesh.vertices.reserve(4);
+    mesh.indices.reserve(6);
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: Pos2::new(x0, y0),
+        uv: egui::epaint::WHITE_UV,
+        color: col,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: Pos2::new(x1, y0),
+        uv: egui::epaint::WHITE_UV,
+        color: col,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: Pos2::new(x1, y1),
+        uv: egui::epaint::WHITE_UV,
+        color: col,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: Pos2::new(x0, y1),
+        uv: egui::epaint::WHITE_UV,
+        color: col,
+    });
+    mesh.indices
+        .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+/// Append a chamfered octagon (8 vertices, 6 triangles) directly into `mesh`.
+fn append_chamfered_octagon(
+    mesh: &mut Mesh,
+    center: Pos2,
+    half: f32,
+    bevel_ratio: f32,
+    col: Color32,
+) {
+    let e = half * (1.0 - bevel_ratio);
+    let verts = [
+        Pos2::new(center.x - e, center.y - half),
+        Pos2::new(center.x + e, center.y - half),
+        Pos2::new(center.x + half, center.y - e),
+        Pos2::new(center.x + half, center.y + e),
+        Pos2::new(center.x + e, center.y + half),
+        Pos2::new(center.x - e, center.y + half),
+        Pos2::new(center.x - half, center.y + e),
+        Pos2::new(center.x - half, center.y - e),
+    ];
+    let base = mesh.vertices.len() as u32;
+    mesh.vertices.reserve(8);
+    mesh.indices.reserve(18);
+    for pos in verts {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos,
+            uv: egui::epaint::WHITE_UV,
+            color: col,
+        });
+    }
+    for i in 1..7u32 {
+        mesh.indices.push(base);
+        mesh.indices.push(base + i);
+        mesh.indices.push(base + i + 1);
+    }
+}
+
+/// Fill a polygon using pre-computed triangle indices in O(n) with zero per-frame ear-clipping.
+fn fill_pretriangulated(p: &Painter, points: &[Pos2], tris: &[[u32; 3]], col: Color32) {
+    if tris.is_empty() {
+        return;
+    }
+    let mut mesh = Mesh::default();
+    append_pretriangulated(&mut mesh, points, tris, col);
     p.add(Shape::mesh(mesh));
+}
+
+fn draw_scaled_hatch(p: &Painter, c: Pos2, scale: f32, unit_segs: &[[Pos2; 2]], stroke: Stroke) {
+    for &[a, b] in unit_segs {
+        p.line_segment(
+            [
+                Pos2::new(c.x + a.x * scale, c.y + a.y * scale),
+                Pos2::new(c.x + b.x * scale, c.y + b.y * scale),
+            ],
+            stroke,
+        );
+    }
 }
 
 fn hatch_segments(points: &[Pos2], spacing: f32) -> Vec<[Pos2; 2]> {
@@ -1498,19 +1839,18 @@ fn hatched_wreck_station(p: &Painter, c: Pos2, half: f32, frame_color: Color32) 
 
     // Dim the station interior tint wash so derelict stations feel cold & dormant.
     p.add(Shape::convex_polygon(
-        inner_oct.clone(),
+        inner_oct,
         theme::with_alpha(theme::BG_VOID, 130),
         Stroke::NONE,
     ));
 
-    // Diagonal hazard hatching strictly clipped to the chamfered octagon interior.
+    // Diagonal hazard hatching strictly clipped to the chamfered octagon interior
+    // using precomputed unit-space segments (zero per-frame scanline clipping).
     let hatch_stroke = Stroke::new(
         (0.105 * half).clamp(0.85, 1.5),
         theme::with_alpha(wreck_col, 172),
     );
-    for seg in hatch_segments(&inner_oct, (0.31 * half).max(1.6)) {
-        p.line_segment(seg, hatch_stroke);
-    }
+    draw_scaled_hatch(p, c, half, cached_station_wreck_hatch(), hatch_stroke);
 
     // Subtle hairline jagged fracture slash across the derelict badge.
     let crack_pts = [
@@ -1537,85 +1877,6 @@ fn hatched_wreck_station(p: &Painter, c: Pos2, half: f32, frame_color: Color32) 
             theme::with_alpha(theme::lerp_color(wreck_col, Color32::WHITE, 0.42), 215),
         ),
     ));
-}
-
-/// Desaturated slate-tinted diagonal hatched hull + crisp hollow wireframe
-/// outline for ship wrecks.
-fn path_hatched_ship(
-    p: &Painter,
-    c: Pos2,
-    s: f32,
-    col: Color32,
-    pts: &[(f32, f32)],
-    tris: &[[u32; 3]],
-) {
-    let points = scale_pts(c, s, pts);
-    let wreck_col = if col == SELECTION_COLOR {
-        theme::lerp_color(SELECTION_COLOR, theme::WRECK_SLATE, 0.28)
-    } else {
-        theme::lerp_color(col, theme::WRECK_SLATE, 0.70)
-    };
-
-    // Subtle dark hollow glass fill so the wireframe wreck separates over bright grids.
-    fill_pretriangulated(p, &points, tris, theme::with_alpha(theme::BG_VOID, 150));
-
-    let hatch_stroke = Stroke::new(
-        (0.78 * s).clamp(0.8, 1.3),
-        theme::with_alpha(wreck_col, 165),
-    );
-    for seg in hatch_segments(&points, (2.25 * s).max(1.6)) {
-        p.line_segment(seg, hatch_stroke);
-    }
-
-    p.add(Shape::Path(egui::epaint::PathShape {
-        points,
-        closed: true,
-        fill: Color32::TRANSPARENT,
-        stroke: egui::epaint::PathStroke::new((0.92 * s).clamp(0.95, 1.65), wreck_col),
-    }));
-}
-
-#[allow(clippy::too_many_arguments)]
-fn ship_hull(
-    p: &Painter,
-    c: Pos2,
-    s: f32,
-    col: Color32,
-    wreck: bool,
-    pts: &[(f32, f32)],
-    tris: &[[u32; 3]],
-    glow_alpha: u8,
-) {
-    if wreck {
-        path_hatched_ship(p, c, s, col, pts, tris);
-        return;
-    }
-
-    let points = scale_pts(c, s, pts);
-
-    // 1. Subtle soft ambient outer glow behind active ships.
-    let glow_scale = if s < 0.9 { 1.12 } else { 1.18 };
-    let glow_pts = scale_pts(c, s * glow_scale, pts);
-    let ga = if s < 0.9 {
-        glow_alpha.saturating_sub(6)
-    } else {
-        glow_alpha
-    };
-    fill_pretriangulated(p, &glow_pts, tris, theme::with_alpha(col, ga));
-
-    // 2. Solid exact pre-triangulated ship silhouette fill.
-    fill_pretriangulated(p, &points, tris, col);
-
-    // 3. Dark crisp contour rim so overlapping fleet icons separate cleanly.
-    p.add(Shape::Path(egui::epaint::PathShape {
-        points,
-        closed: true,
-        fill: Color32::TRANSPARENT,
-        stroke: egui::epaint::PathStroke::new(
-            (0.78 * s).clamp(0.75, 1.35),
-            theme::with_alpha(theme::BG_VOID, 225),
-        ),
-    }));
 }
 
 #[cfg(test)]
@@ -1883,5 +2144,161 @@ mod tests {
             total_tris > 400,
             "expected rich tessellated geometry, got {total_tris} triangles"
         );
+    }
+
+    #[test]
+    fn batched_ship_fill_mesh_matches_individual_fills_with_offset_indices() {
+        let ships = [
+            (
+                IconId::Capital,
+                Pos2::new(40.0, 50.0),
+                HALF_NORMAL,
+                Color32::from_rgb(56, 189, 248),
+                false,
+            ),
+            (
+                IconId::Medium,
+                Pos2::new(120.0, 80.0),
+                HALF_NORMAL,
+                Color32::from_rgb(52, 211, 153),
+                false,
+            ),
+            (
+                IconId::Small,
+                Pos2::new(200.0, 110.0),
+                HALF_NORMAL,
+                Color32::from_rgb(248, 113, 113),
+                false,
+            ),
+            (
+                IconId::Transport,
+                Pos2::new(280.0, 140.0),
+                HALF_NORMAL,
+                Color32::from_rgb(245, 158, 11),
+                false,
+            ),
+            (
+                IconId::Capital,
+                Pos2::new(360.0, 170.0),
+                HALF_NORMAL,
+                Color32::from_rgb(148, 163, 184),
+                true,
+            ),
+        ];
+
+        let mut batched = Mesh::default();
+        let mut expected_verts = Vec::new();
+        let mut expected_indices = Vec::new();
+
+        for &(icon, center, half, color, wreck) in &ships {
+            append_ship_fills(&mut batched, icon, center, half, color, wreck);
+
+            let mut single = Mesh::default();
+            append_ship_fills(&mut single, icon, center, half, color, wreck);
+            assert!(
+                !single.is_empty(),
+                "single ship fill mesh should be non-empty"
+            );
+
+            let base = expected_verts.len() as u32;
+            expected_verts.extend_from_slice(&single.vertices);
+            expected_indices.extend(single.indices.iter().map(|&idx| idx + base));
+        }
+
+        assert_eq!(batched.vertices, expected_verts);
+        assert_eq!(batched.indices, expected_indices);
+        assert_eq!(batched.indices.len() % 3, 0);
+        for &idx in &batched.indices {
+            assert!((idx as usize) < batched.vertices.len());
+        }
+        for v in &batched.vertices {
+            assert!(v.pos.x.is_finite() && v.pos.y.is_finite());
+            assert!(v.color.r() <= v.color.a());
+            assert!(v.color.g() <= v.color.a());
+            assert!(v.color.b() <= v.color.a());
+        }
+
+        // Also verify batched station frame fills produce valid premultiplied triangles.
+        let mut station_mesh = Mesh::default();
+        append_station_frame_fills(
+            &mut station_mesh,
+            Pos2::new(50.0, 60.0),
+            HALF_NORMAL,
+            Color32::from_rgb(56, 189, 248),
+            false,
+            false,
+        );
+        append_station_frame_fills(
+            &mut station_mesh,
+            Pos2::new(150.0, 60.0),
+            HALF_NORMAL,
+            Color32::from_rgb(56, 189, 248),
+            false,
+            true,
+        );
+        // 3 octagons (24 verts, 18 tris) + 4 octagons for wreck (32 verts, 24 tris) = 56 verts, 42 tris
+        assert_eq!(station_mesh.vertices.len(), 56);
+        assert_eq!(station_mesh.indices.len(), 42 * 3);
+    }
+
+    #[test]
+    fn cached_unit_wreck_hatch_segments_match_direct_scanline_clipping() {
+        let center = Pos2::new(137.5, -42.25);
+
+        // 1. Station wreck chamfered octagon hatch (cached pointer is reused across calls)
+        let st_a = cached_station_wreck_hatch();
+        let st_b = cached_station_wreck_hatch();
+        assert!(std::ptr::eq(st_a.as_ptr(), st_b.as_ptr()));
+        assert!(!st_a.is_empty());
+
+        let half = HALF_NORMAL;
+        let direct_oct = chamfered_octagon(center, half * 0.87, STATION_BEVEL_RATIO);
+        let direct_st = hatch_segments(&direct_oct, 0.31 * half);
+        assert_eq!(st_a.len(), direct_st.len());
+        for (&[ua, ub], &[da, db]) in st_a.iter().zip(&direct_st) {
+            let sa = Pos2::new(center.x + ua.x * half, center.y + ua.y * half);
+            let sb = Pos2::new(center.x + ub.x * half, center.y + ub.y * half);
+            assert!(
+                sa.distance(da) < 1e-3,
+                "station hatch start mismatch: {sa:?} vs {da:?}"
+            );
+            assert!(
+                sb.distance(db) < 1e-3,
+                "station hatch end mismatch: {sb:?} vs {db:?}"
+            );
+        }
+
+        // 2. All four ship hull shapes
+        let s = HALF_NORMAL / 8.0;
+        for icon in [
+            IconId::Capital,
+            IconId::Medium,
+            IconId::Small,
+            IconId::Transport,
+        ] {
+            let spec_a = ship_hull_spec(icon).expect("ship hull spec");
+            let spec_b = ship_hull_spec(icon).expect("ship hull spec");
+            assert!(std::ptr::eq(
+                spec_a.unit_hatch.as_ptr(),
+                spec_b.unit_hatch.as_ptr()
+            ));
+            assert!(!spec_a.unit_hatch.is_empty());
+
+            let scaled_pts = scale_pts(center, s, spec_a.pts);
+            let direct = hatch_segments(&scaled_pts, 2.25 * s);
+            assert_eq!(
+                spec_a.unit_hatch.len(),
+                direct.len(),
+                "hatch segment count mismatch for {icon:?}"
+            );
+            for (&[ua, ub], &[da, db]) in spec_a.unit_hatch.iter().zip(&direct) {
+                let sa = Pos2::new(center.x + ua.x * s, center.y + ua.y * s);
+                let sb = Pos2::new(center.x + ub.x * s, center.y + ub.y * s);
+                assert!(
+                    sa.distance(da) < 1e-3 && sb.distance(db) < 1e-3,
+                    "ship hatch mismatch for {icon:?}: [{sa:?},{sb:?}] vs [{da:?},{db:?}]"
+                );
+            }
+        }
     }
 }
