@@ -64,16 +64,22 @@ pub struct WatcherParseState {
     pub zone_positions: HashMap<String, (f32, f32, f32)>,
     pub faction_strings: HashMap<String, FactionId>,
     pub next_faction_id: u32,
+    pub egui_ctx: Option<egui::Context>,
 }
 
 impl WatcherParseState {
-    pub fn from_universe(universe: &Universe, generation: u64) -> Self {
+    pub fn from_universe(
+        universe: &Universe,
+        generation: u64,
+        egui_ctx: Option<egui::Context>,
+    ) -> Self {
         Self {
             generation,
             sector_macros: universe.sector_macros.clone(),
             zone_positions: universe.zone_positions.clone(),
             faction_strings: universe.faction_strings.clone(),
             next_faction_id: next_faction_id(universe),
+            egui_ctx,
         }
     }
 }
@@ -166,6 +172,7 @@ fn main() -> eframe::Result<()> {
     let watcher_state = Arc::new(Mutex::new(WatcherParseState::from_universe(
         &universe,
         initial_generation,
+        None,
     )));
     let mut initial_loading = false;
     let watcher = if !universe.sectors.is_empty() {
@@ -179,6 +186,7 @@ fn main() -> eframe::Result<()> {
                 universe.zone_positions.clone(),
                 universe.faction_strings.clone(),
                 next_faction_id(&universe),
+                None,
             );
             start_save_watcher(
                 &save_res.path,
@@ -359,6 +367,7 @@ pub fn start_save_watcher(
                                 state.zone_positions,
                                 state.faction_strings,
                                 state.next_faction_id,
+                                state.egui_ctx,
                             );
                         }
                     }
@@ -458,7 +467,19 @@ pub fn apply_faction_overrides(universe: &mut Universe, overrides: &FactionOverr
     factions_changed
 }
 
-/// Spawn a fresh background save-parse, sending its generation-tagged result down `tx`.
+fn send_snapshot_message(
+    tx: &mpsc::Sender<SnapshotMessage>,
+    msg: SnapshotMessage,
+    egui_ctx: Option<&egui::Context>,
+) {
+    let _ = tx.send(msg);
+    if let Some(ctx) = egui_ctx {
+        ctx.request_repaint();
+    }
+}
+
+/// Spawn a fresh background save-parse, sending its generation-tagged result down `tx`
+/// and waking `egui_ctx` immediately on both `Loading` and completion (`Loaded`/`None`/`Error`).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_save_parse(
     tx: mpsc::Sender<SnapshotMessage>,
@@ -468,8 +489,13 @@ pub fn spawn_save_parse(
     zone_positions: HashMap<String, (f32, f32, f32)>,
     mut faction_strings: HashMap<String, FactionId>,
     mut next_faction_id: u32,
+    egui_ctx: Option<egui::Context>,
 ) {
-    let _ = tx.send(SnapshotMessage::Loading { generation });
+    send_snapshot_message(
+        &tx,
+        SnapshotMessage::Loading { generation },
+        egui_ctx.as_ref(),
+    );
     std::thread::spawn(move || {
         let msg = parse_latest_save(
             generation,
@@ -480,7 +506,7 @@ pub fn spawn_save_parse(
             &mut next_faction_id,
         )
         .unwrap_or(SnapshotMessage::None { generation });
-        let _ = tx.send(msg);
+        send_snapshot_message(&tx, msg, egui_ctx.as_ref());
     });
 }
 
@@ -580,5 +606,130 @@ mod tests {
                 .map(|m| m.display_name.as_str()),
             Some("Galactic Empire")
         );
+    }
+
+    #[test]
+    fn watcher_state_and_spawn_save_parse_request_immediate_repaint() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let ctx = egui::Context::default();
+        let repaint_calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&repaint_calls);
+        ctx.set_request_repaint_callback(move |info| {
+            if info.delay.is_zero() {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let u = Universe::default();
+        let state = WatcherParseState::from_universe(&u, 7, Some(ctx.clone()));
+        assert_eq!(state.generation, 7);
+        assert!(state.egui_ctx.is_some());
+
+        // Helper: settle egui until it is genuinely idle (`repaint_delay > 0`)
+        // so we verify each background message wakes an idle unfocused context.
+        let mut sim_time = 0.0_f64;
+        let mut settle_idle = || {
+            for _ in 0..4 {
+                sim_time += 0.5;
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        focused: false,
+                        time: Some(sim_time),
+                        ..Default::default()
+                    },
+                    |_ui| {},
+                );
+                out.textures_delta.clear();
+                let delay = out
+                    .viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .expect("root viewport output")
+                    .repaint_delay;
+                if !delay.is_zero() {
+                    break;
+                }
+            }
+        };
+
+        // Use a dedicated empty temp directory so `spawn_save_parse` sends
+        // `Loading` immediately and `None` on the worker thread without touching
+        // any real user save directory.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let empty_dir = std::env::temp_dir().join(format!(
+            "foundations-map-empty-save-{}-{}",
+            std::process::id(),
+            stamp
+        ));
+        std::fs::create_dir_all(&empty_dir).expect("create temp empty save dir");
+
+        let (tx, rx) = mpsc::channel();
+        settle_idle();
+        let before_spawn = repaint_calls.load(Ordering::SeqCst);
+        spawn_save_parse(
+            tx.clone(),
+            state.generation,
+            Some(empty_dir.clone()),
+            state.sector_macros,
+            state.zone_positions,
+            state.faction_strings,
+            state.next_faction_id,
+            state.egui_ctx.clone(),
+        );
+
+        let first = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("should receive Loading");
+        assert!(matches!(first, SnapshotMessage::Loading { generation: 7 }));
+
+        let second = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("should receive completion message");
+        assert!(matches!(second, SnapshotMessage::None { generation: 7 }));
+        // egui coalesces back-to-back zero-delay repaints within the same frame,
+        // so at least one immediate wakeup must have fired.
+        assert!(
+            repaint_calls.load(Ordering::SeqCst) > before_spawn,
+            "spawn_save_parse should request an immediate repaint"
+        );
+
+        // Verify every SnapshotMessage variant wakes an idle unfocused context.
+        let variants = [
+            SnapshotMessage::Loading { generation: 7 },
+            SnapshotMessage::None { generation: 7 },
+            SnapshotMessage::Error {
+                generation: 7,
+                message: "boom".into(),
+            },
+            SnapshotMessage::Loaded {
+                generation: 7,
+                meta: SnapshotMeta {
+                    path: empty_dir.join("save.xml.gz"),
+                    mtime: std::time::UNIX_EPOCH,
+                    game_time_seconds: 1.0,
+                    player_money: 0,
+                    player_location_name: String::new(),
+                    game_version: String::new(),
+                    patches: vec![],
+                    is_modified: false,
+                    galaxy_macro: None,
+                },
+                world: World::default(),
+                faction_overrides: FactionOverrides::new(),
+            },
+        ];
+        for msg in variants {
+            settle_idle();
+            let before = repaint_calls.load(Ordering::SeqCst);
+            send_snapshot_message(&tx, msg, Some(&ctx));
+            assert!(
+                repaint_calls.load(Ordering::SeqCst) > before,
+                "send_snapshot_message must trigger immediate repaint for every variant"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&empty_dir);
     }
 }

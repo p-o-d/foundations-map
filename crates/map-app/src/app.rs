@@ -66,6 +66,9 @@ pub struct App {
     sector_panel: SectorPanel,
     sector_view: SectorView3D,
     model_preview: ModelPreviewManager,
+    /// Handle to the egui context so background save parses & the save watcher
+    /// can wake unfocused windows immediately on new autosaves.
+    egui_ctx: egui::Context,
     /// Shared parse context read by the background watcher thread.
     watcher_state: Arc<Mutex<WatcherParseState>>,
     /// Keeps the save-dir watcher alive; dropping it stops monitoring.
@@ -89,6 +92,13 @@ impl App {
         save_watcher: Option<map_io::save_watcher::RecommendedWatcher>,
     ) -> Self {
         crate::theme::apply(&cc.egui_ctx);
+
+        // Populate the shared watcher state with egui_ctx immediately so background
+        // autosave watcher events can wake an unfocused window without delay.
+        match watcher_state.lock() {
+            Ok(mut guard) => guard.egui_ctx = Some(cc.egui_ctx.clone()),
+            Err(poisoned) => poisoned.into_inner().egui_ctx = Some(cc.egui_ctx.clone()),
+        }
 
         if let Some(rs) = &cc.wgpu_render_state {
             let msaa_samples =
@@ -189,13 +199,18 @@ impl App {
             #[allow(clippy::default_constructed_unit_structs)]
             sector_view: SectorView3D::default(),
             model_preview,
+            egui_ctx: cc.egui_ctx.clone(),
             watcher_state,
             save_watcher,
         }
     }
 
     fn sync_watcher_state(&self) {
-        let next = WatcherParseState::from_universe(&self.universe, self.snapshot_generation);
+        let next = WatcherParseState::from_universe(
+            &self.universe,
+            self.snapshot_generation,
+            Some(self.egui_ctx.clone()),
+        );
         match self.watcher_state.lock() {
             Ok(mut guard) => *guard = next,
             Err(poisoned) => *poisoned.into_inner() = next,
@@ -331,6 +346,7 @@ impl App {
                 self.universe.zone_positions.clone(),
                 self.universe.faction_strings.clone(),
                 crate::next_faction_id(&self.universe),
+                Some(self.egui_ctx.clone()),
             );
             true
         } else {
@@ -454,6 +470,7 @@ impl App {
                         self.universe.zone_positions.clone(),
                         self.universe.faction_strings.clone(),
                         crate::next_faction_id(&self.universe),
+                        Some(self.egui_ctx.clone()),
                     );
                 } else {
                     self.snapshot_loading = false;
@@ -507,6 +524,7 @@ impl App {
                 self.universe.zone_positions.clone(),
                 self.universe.faction_strings.clone(),
                 crate::next_faction_id(&self.universe),
+                Some(self.egui_ctx.clone()),
             );
         } else {
             self.snapshot_loading = false;
@@ -561,6 +579,7 @@ impl App {
                 self.universe.zone_positions.clone(),
                 self.universe.faction_strings.clone(),
                 crate::next_faction_id(&self.universe),
+                Some(self.egui_ctx.clone()),
             );
         } else {
             self.snapshot_loading = false;
@@ -592,6 +611,7 @@ impl App {
             self.universe.zone_positions.clone(),
             self.universe.faction_strings.clone(),
             crate::next_faction_id(&self.universe),
+            Some(self.egui_ctx.clone()),
         );
     }
 
@@ -1375,14 +1395,17 @@ impl eframe::App for App {
                             rendered_sector_3d = true;
                             rendered_preview_3d = self.model_preview.is_preview_visible();
                         }
+                        let mut post_render_mutated = false;
                         if sv_resp.close_clicked {
                             self.view_mode = self.view_mode.clone().close_sector_3d();
-                            ui.ctx().request_repaint();
+                            post_render_mutated = true;
                         } else if let Some(dest_sid) = sv_resp.jump_to_sector {
                             self.enter_sector_3d(dest_sid);
+                            post_render_mutated = true;
                         } else if sv_resp.fit_all_clicked {
                             let pts = self.framing_points(sector);
                             self.camera.animate_fit_all(&pts, true);
+                            post_render_mutated = true;
                         } else {
                             match sv_resp.clicked {
                                 Some(ClickedTarget::Static(obj_id)) => {
@@ -1397,6 +1420,7 @@ impl eframe::App for App {
                                     {
                                         self.camera.animate_focus_on(pos);
                                     }
+                                    post_render_mutated = true;
                                 }
                                 Some(ClickedTarget::Entity(eid)) => {
                                     self.view_mode = self.view_mode.clone().select_entity(eid);
@@ -1405,13 +1429,18 @@ impl eframe::App for App {
                                     {
                                         self.camera.animate_focus_on(pos);
                                     }
+                                    post_render_mutated = true;
                                 }
                                 None => {}
                             }
                             if sv_resp.clicked_empty && !top_resp.dismissed_popover {
                                 // Non-destructive deselect: keep camera orbit angle intact!
                                 self.view_mode = self.view_mode.clone().deselect_all_in_sector();
+                                post_render_mutated = true;
                             }
+                        }
+                        if post_render_mutated {
+                            ui.ctx().request_repaint();
                         }
                     }
                     ViewMode::UniverseMap { .. } => {
@@ -1430,15 +1459,23 @@ impl eframe::App for App {
                             active_filter,
                             &self.settings,
                         );
+                        let mut post_render_mutated = false;
                         if mvr.clear_filter_clicked {
                             self.filter_mode = MapFilterMode::Normal;
+                            post_render_mutated = true;
                         }
                         if let Some(sector_id) = mvr.double_clicked_sector {
                             self.enter_sector_3d(sector_id);
+                            post_render_mutated = true;
                         } else if let Some(sector_id) = mvr.clicked_sector {
                             self.view_mode = self.view_mode.clone().select_sector(sector_id);
+                            post_render_mutated = true;
                         } else if mvr.clicked_empty && !top_resp.dismissed_popover {
                             self.view_mode = self.view_mode.clone().deselect_sector();
+                            post_render_mutated = true;
+                        }
+                        if post_render_mutated {
+                            ui.ctx().request_repaint();
                         }
 
                         // Non-blocking notice when static galaxy is loaded but no savegame was found.

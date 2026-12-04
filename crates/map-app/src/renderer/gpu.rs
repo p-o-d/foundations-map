@@ -42,6 +42,21 @@ fn normalize_msaa_samples(sample_count: u32) -> u32 {
     if sample_count >= 4 { 4 } else { 1 }
 }
 
+fn msaa_samples_from_format_flags(
+    color_flags: wgpu::TextureFormatFeatureFlags,
+    depth_flags: wgpu::TextureFormatFeatureFlags,
+) -> u32 {
+    if color_flags.contains(
+        wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4
+            | wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE,
+    ) && depth_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4)
+    {
+        4
+    } else {
+        1
+    }
+}
+
 fn bucket_offscreen_dim(dim: u32, max_dim: u32) -> u32 {
     let cap = max_dim.max(1);
     let clamped = dim.clamp(1, cap);
@@ -1914,19 +1929,16 @@ pub struct GpuScene {
 }
 
 impl GpuScene {
-    /// Query the adapter for 4× MSAA support on `target_format`, falling back
-    /// to 1× single-sample rendering on hardware/drivers without 4× MSAA.
+    /// Query the adapter for 4× MSAA support on both `target_format` (including
+    /// resolve) and `Depth32Float`, falling back to 1× single-sample rendering
+    /// on hardware/drivers without full 4× MSAA support.
     #[allow(dead_code)]
     pub fn choose_msaa_samples(adapter: &wgpu::Adapter, target_format: wgpu::TextureFormat) -> u32 {
-        let flags = adapter.get_texture_format_features(target_format).flags;
-        if flags.contains(
-            wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4
-                | wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE,
-        ) {
-            4
-        } else {
-            1
-        }
+        let color_flags = adapter.get_texture_format_features(target_format).flags;
+        let depth_flags = adapter
+            .get_texture_format_features(wgpu::TextureFormat::Depth32Float)
+            .flags;
+        msaa_samples_from_format_flags(color_flags, depth_flags)
     }
 
     #[allow(dead_code)]
@@ -3256,6 +3268,26 @@ mod tests {
         assert_ne!(base_k, compute_scene_render_key(&p1, [640, 480], false));
         p1.show_grid = false;
         assert_ne!(base_k, compute_scene_render_key(&p1, [640, 480], true));
+    }
+
+    #[test]
+    fn msaa_samples_requires_color_x4_resolve_and_depth_x4() {
+        use wgpu::TextureFormatFeatureFlags as F;
+
+        let full_color = F::MULTISAMPLE_X4 | F::MULTISAMPLE_RESOLVE;
+        let full_depth = F::MULTISAMPLE_X4;
+
+        assert_eq!(msaa_samples_from_format_flags(full_color, full_depth), 4);
+        assert_eq!(msaa_samples_from_format_flags(full_color, F::empty()), 1);
+        assert_eq!(
+            msaa_samples_from_format_flags(F::MULTISAMPLE_X4, full_depth),
+            1
+        );
+        assert_eq!(
+            msaa_samples_from_format_flags(F::MULTISAMPLE_RESOLVE, full_depth),
+            1
+        );
+        assert_eq!(msaa_samples_from_format_flags(F::empty(), F::empty()), 1);
     }
 
     #[test]

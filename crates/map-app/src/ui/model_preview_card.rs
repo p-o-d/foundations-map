@@ -231,6 +231,7 @@ pub fn show(
                             if draw_header_icon_btn(ui, collapse_glyph, collapse_tip).clicked() {
                                 manager.collapsed = !manager.collapsed;
                                 interacted = true;
+                                ctx.request_repaint();
                             }
 
                             if show_size_toggle {
@@ -1143,6 +1144,160 @@ mod tests {
         assert!(
             paused_delay > Duration::from_secs(1),
             "paused preview must not schedule 33ms idle repaints, got {paused_delay:?}"
+        );
+    }
+
+    #[test]
+    fn collapse_and_expand_toggle_requests_immediate_repaint_when_paused() {
+        let ctx = egui::Context::default();
+        let sector = test_sector();
+        let universe = Universe::default();
+        let mut manager = ModelPreviewManager::new(None, None);
+        manager.spin_paused = true;
+        let view_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0));
+
+        // Settle layout and discover the rendered card rect.
+        let mut sim_time = 0.0_f64;
+        let mut card_rect = Rect::NOTHING;
+        for _ in 0..4 {
+            sim_time += 0.5;
+            let raw = egui::RawInput {
+                focused: true,
+                time: Some(sim_time),
+                screen_rect: Some(view_rect),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                card_rect = show(
+                    ui.ctx(),
+                    view_rect,
+                    Some(&sector),
+                    None,
+                    &universe,
+                    Some(ObjectId(7)),
+                    None,
+                    &mut manager,
+                )
+                .rect
+                .expect("preview card should render");
+            });
+            out.textures_delta.clear();
+        }
+        assert!(!manager.collapsed);
+
+        // The collapse/expand toggle button is the rightmost 20×20 icon inside the
+        // top header row (inner margin = 8 px, so center is ~18 px from right & top).
+        let collapse_btn_pos = Pos2::new(card_rect.right() - 18.0, card_rect.top() + 18.0);
+
+        let click_at =
+            |pos: Pos2, sim_time: &mut f64, manager: &mut ModelPreviewManager| -> Duration {
+                // Press frame
+                *sim_time += 0.05;
+                let press = egui::RawInput {
+                    focused: true,
+                    time: Some(*sim_time),
+                    screen_rect: Some(view_rect),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                };
+                let mut out_press = ctx.run_ui(press, |ui| {
+                    show(
+                        ui.ctx(),
+                        view_rect,
+                        Some(&sector),
+                        None,
+                        &universe,
+                        Some(ObjectId(7)),
+                        None,
+                        manager,
+                    );
+                });
+                out_press.textures_delta.clear();
+
+                // Release frame (triggers `.clicked()`)
+                *sim_time += 0.05;
+                let release = egui::RawInput {
+                    focused: true,
+                    time: Some(*sim_time),
+                    screen_rect: Some(view_rect),
+                    events: vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                };
+                let mut out_release = ctx.run_ui(release, |ui| {
+                    show(
+                        ui.ctx(),
+                        view_rect,
+                        Some(&sector),
+                        None,
+                        &universe,
+                        Some(ObjectId(7)),
+                        None,
+                        manager,
+                    );
+                });
+                out_release.textures_delta.clear();
+                out_release
+                    .viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .expect("root viewport output")
+                    .repaint_delay
+            };
+
+        // Clicking collapse must flip state AND request immediate repaint (delay == 0).
+        let collapse_delay = click_at(collapse_btn_pos, &mut sim_time, &mut manager);
+        assert!(manager.collapsed, "click should collapse preview card");
+        assert_eq!(
+            collapse_delay,
+            Duration::ZERO,
+            "collapsing preview card must request immediate repaint"
+        );
+
+        // Settle the collapsed layout before clicking expand.
+        for _ in 0..3 {
+            sim_time += 0.5;
+            let raw = egui::RawInput {
+                focused: true,
+                time: Some(sim_time),
+                screen_rect: Some(view_rect),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                card_rect = show(
+                    ui.ctx(),
+                    view_rect,
+                    Some(&sector),
+                    None,
+                    &universe,
+                    Some(ObjectId(7)),
+                    None,
+                    &mut manager,
+                )
+                .rect
+                .expect("collapsed preview card should render");
+            });
+            out.textures_delta.clear();
+        }
+
+        let expand_btn_pos = Pos2::new(card_rect.right() - 18.0, card_rect.top() + 18.0);
+        let expand_delay = click_at(expand_btn_pos, &mut sim_time, &mut manager);
+        assert!(!manager.collapsed, "click should expand preview card");
+        assert_eq!(
+            expand_delay,
+            Duration::ZERO,
+            "expanding preview card must request immediate repaint"
         );
     }
 }
