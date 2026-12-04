@@ -2475,21 +2475,17 @@ fn draw_hover_card(
     let pad_y = 7.0;
     let line_h = 15.5;
     let max_text_w = (view_rect.width() * 0.42).clamp(180.0, 340.0);
-    let fitted_lines: Vec<(String, Color32, bool, f32)> = lines
+    let fitted_lines: Vec<(std::sync::Arc<egui::Galley>, Color32)> = lines
         .into_iter()
         .map(|(t, col, bold)| {
             let font = FontId::proportional(if bold { 12.0 } else { 11.0 });
-            let truncated = theme::truncate_text_to_width(painter, &t, font.clone(), max_text_w);
-            let w = painter
-                .layout_no_wrap(truncated.clone(), font, Color32::WHITE)
-                .rect
-                .width();
-            (truncated, col, bold, w)
+            let galley = theme::layout_truncated_text(painter, &t, font, col, max_text_w);
+            (galley, col)
         })
         .collect();
     let max_w = fitted_lines
         .iter()
-        .map(|(_, _, _, w)| *w)
+        .map(|(g, _)| g.rect.width())
         .fold(0.0_f32, f32::max);
     let card_w = max_w + pad_x * 2.0;
     let card_h = pad_y * 2.0 + line_h * fitted_lines.len() as f32;
@@ -2541,10 +2537,9 @@ fn draw_hover_card(
         egui::StrokeKind::Inside,
     );
 
-    for (i, (text, color, bold, _)) in fitted_lines.iter().enumerate() {
-        let font = FontId::proportional(if *bold { 12.0 } else { 11.0 });
+    for (i, (galley, color)) in fitted_lines.into_iter().enumerate() {
         let p = card_rect.min + Vec2::new(pad_x, pad_y + i as f32 * line_h);
-        painter.text(p, egui::Align2::LEFT_TOP, text, font, *color);
+        painter.galley(p, galley, color);
     }
     Some(card_rect)
 }
@@ -3039,9 +3034,8 @@ fn draw_gate_overlays_2d(
             if !label.is_empty() && view_rect.contains(s_center) {
                 let font = FontId::proportional(10.0);
                 let max_pill_text_w = (view_rect.width() * 0.28).clamp(110.0, 190.0);
-                let fitted_label =
-                    theme::truncate_text_to_width(painter, &label, font.clone(), max_pill_text_w);
-                let galley = painter.layout_no_wrap(fitted_label, font, tag_col);
+                let galley =
+                    theme::layout_truncated_text(painter, &label, font, tag_col, max_pill_text_w);
                 let sz = galley.rect.size() + Vec2::new(10.0, 4.0);
                 let priority = if is_selected {
                     2

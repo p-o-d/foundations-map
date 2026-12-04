@@ -33,6 +33,7 @@ pub struct App {
     pub snapshot_loading: bool,
     pub snapshot_generation: u64,
     pub snapshot_revision: u64,
+    pub galaxy_revision: u64,
     pub snapshot_tx: mpsc::Sender<SnapshotMessage>,
     pub snapshot_rx: mpsc::Receiver<SnapshotMessage>,
     pub settings: AppSettings,
@@ -42,14 +43,23 @@ pub struct App {
     game_load_error: Option<String>,
     setup_game_input: String,
     setup_save_input: String,
+    setup_validation_cache: SetupValidationCache,
     save_banner_dismissed: bool,
     mod_warning_dismissed: bool,
+    mod_warning_cache: ModWarningBannerCache,
     /// Last normalized `(sorted_patch_ids, galaxy_macro)` profile we reloaded
     /// the static `Universe` for, preventing infinite reload loops.
     applied_mod_profile: Option<(Vec<String>, Option<String>)>,
     /// Cached `filter::matched_sectors` keyed by `(filter_mode, snapshot_revision)`.
     filter_cache_key: Option<(MapFilterMode, u64)>,
     cached_filter_matches: HashMap<SectorId, Vec<FilterHit>>,
+    /// Cached `player_sector_id` keyed by `(snapshot_revision, galaxy_revision)`.
+    player_sector_cache: PlayerSectorCache,
+    /// Tracks whether `GpuScene` / `PreviewGpuScene` offscreen render targets
+    /// were active on the previous frame so we only acquire a renderer write
+    /// lock once on the active -> inactive transition.
+    sector_targets_live: bool,
+    preview_targets_live: bool,
     folder_picker_rx: Option<(FolderTarget, mpsc::Receiver<Option<PathBuf>>)>,
     top_bar: TopBar,
     map_view: MapView,
@@ -81,9 +91,18 @@ impl App {
         crate::theme::apply(&cc.egui_ctx);
 
         if let Some(rs) = &cc.wgpu_render_state {
-            let scene = crate::renderer::gpu::GpuScene::new(&rs.device, rs.target_format);
-            let preview_scene =
-                crate::renderer::preview_gpu::PreviewGpuScene::new(&rs.device, rs.target_format);
+            let msaa_samples =
+                crate::renderer::gpu::GpuScene::choose_msaa_samples(&rs.adapter, rs.target_format);
+            let scene = crate::renderer::gpu::GpuScene::new_with_samples(
+                &rs.device,
+                rs.target_format,
+                msaa_samples,
+            );
+            let preview_scene = crate::renderer::preview_gpu::PreviewGpuScene::new_with_samples(
+                &rs.device,
+                rs.target_format,
+                msaa_samples,
+            );
             let mut renderer = rs.renderer.write();
             renderer.callback_resources.insert(scene);
             renderer.callback_resources.insert(preview_scene);
@@ -143,6 +162,7 @@ impl App {
             snapshot_loading: initial_loading,
             snapshot_generation: initial_generation,
             snapshot_revision: 1,
+            galaxy_revision: 1,
             snapshot_tx,
             snapshot_rx,
             settings,
@@ -152,11 +172,16 @@ impl App {
             game_load_error,
             setup_game_input,
             setup_save_input,
+            setup_validation_cache: SetupValidationCache::default(),
             save_banner_dismissed: false,
             mod_warning_dismissed: false,
+            mod_warning_cache: ModWarningBannerCache::default(),
             applied_mod_profile: None,
             filter_cache_key: None,
             cached_filter_matches: HashMap::new(),
+            player_sector_cache: PlayerSectorCache::default(),
+            sector_targets_live: false,
+            preview_targets_live: false,
             folder_picker_rx: None,
             top_bar,
             map_view: MapView::default(),
@@ -186,6 +211,10 @@ impl App {
     fn bump_data_revision(&mut self) {
         self.snapshot_revision = self.snapshot_revision.wrapping_add(1).max(1);
         self.filter_cache_key = None;
+    }
+
+    fn bump_galaxy_revision(&mut self) {
+        self.galaxy_revision = self.galaxy_revision.wrapping_add(1).max(1);
     }
 
     fn current_profile_dir(&self) -> Option<PathBuf> {
@@ -285,7 +314,8 @@ impl App {
         self.game_load_error = None;
         self.mod_warning_dismissed = false;
         self.validate_view_mode();
-        self.map_view.request_fit();
+        self.map_view.invalidate_universe_caches();
+        self.bump_galaxy_revision();
         self.bump_data_revision();
         let generation = self.bump_generation();
         self.model_preview.set_config(self.current_preview_config());
@@ -325,6 +355,7 @@ impl App {
         self.setup_save_input = s
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
+        self.setup_validation_cache.invalidate();
         self.top_bar.sync_path_drafts(g, s);
     }
 
@@ -408,7 +439,8 @@ impl App {
                 self.view_mode = ViewMode::initial();
                 self.snapshot = None;
                 self.snapshot_error = None;
-                self.map_view.request_fit();
+                self.map_view.invalidate_universe_caches();
+                self.bump_galaxy_revision();
                 self.bump_data_revision();
                 let generation = self.bump_generation();
                 self.restart_save_watcher();
@@ -433,6 +465,8 @@ impl App {
                 self.snapshot = None;
                 self.snapshot_loading = false;
                 self.save_watcher = None;
+                self.map_view.invalidate_universe_caches();
+                self.bump_galaxy_revision();
                 self.bump_data_revision();
                 self.bump_generation();
                 self.game_load_error = manual_dir.map(|p| {
@@ -512,7 +546,8 @@ impl App {
         self.snapshot_error = None;
         self.mod_warning_dismissed = false;
         self.validate_view_mode();
-        self.map_view.request_fit();
+        self.map_view.invalidate_universe_caches();
+        self.bump_galaxy_revision();
         self.bump_data_revision();
         let generation = self.bump_generation();
         self.restart_save_watcher();
@@ -563,6 +598,8 @@ impl App {
     /// Guided onboarding / recovery card shown in the central viewport when no
     /// valid X4 Foundations installation directory has been found yet.
     fn show_missing_game_setup(&mut self, ui: &mut egui::Ui) {
+        self.setup_validation_cache
+            .ensure(&self.setup_game_input, &self.setup_save_input);
         let picker_busy = self.folder_picker_rx.is_some();
         let avail = ui.available_size();
         let card_w = 540.0_f32.min((avail.x - 40.0).max(320.0));
@@ -626,20 +663,20 @@ impl App {
                             theme::section_label(ui, "X4 GAME DIRECTORY (REQUIRED)");
                             ui.add_space(4.0);
 
-                            let game_trimmed = self.setup_game_input.trim();
-                            let game_nonempty = !game_trimmed.is_empty();
-                            let game_path_buf = PathBuf::from(game_trimmed);
-                            let game_valid =
-                                game_nonempty && game_path::is_valid_game_dir(&game_path_buf);
+                            let game_nonempty = self.setup_validation_cache.result.game_nonempty;
+                            let game_valid = self.setup_validation_cache.result.game_valid;
 
                             ui.horizontal(|ui| {
                                 let edit_w = (ui.available_width() - 84.0).max(160.0);
-                                ui.add_sized(
+                                let game_edit = ui.add_sized(
                                     [edit_w, 28.0],
                                     egui::TextEdit::singleline(&mut self.setup_game_input)
                                         .hint_text("e.g. /path/to/Steam/steamapps/common/X4 Foundations")
                                         .font(egui::TextStyle::Monospace),
                                 );
+                                if game_edit.changed() {
+                                    self.setup_validation_cache.invalidate();
+                                }
                                 if ui
                                     .add_enabled(
                                         !picker_busy,
@@ -672,24 +709,20 @@ impl App {
                             theme::section_label(ui, "X4 SAVE DIRECTORY (OPTIONAL)");
                             ui.add_space(4.0);
 
-                            let save_trimmed = self.setup_save_input.trim();
-                            let save_nonempty = !save_trimmed.is_empty();
-                            let save_path_buf = PathBuf::from(save_trimmed);
-                            let save_resolved = save_nonempty
-                                .then(|| game_path::resolve_save_dir(&save_path_buf))
-                                .flatten();
-                            let save_found_file = save_resolved
-                                .as_deref()
-                                .and_then(game_path::find_latest_save_in_dir);
+                            let save_nonempty = self.setup_validation_cache.result.save_nonempty;
+                            let save_dir_exists = self.setup_validation_cache.result.save_dir_exists;
 
                             ui.horizontal(|ui| {
                                 let edit_w = (ui.available_width() - 84.0).max(160.0);
-                                ui.add_sized(
+                                let save_edit = ui.add_sized(
                                     [edit_w, 28.0],
                                     egui::TextEdit::singleline(&mut self.setup_save_input)
                                         .hint_text("Auto-detected if left empty (Egosoft/X4/<id>/save)")
                                         .font(egui::TextStyle::Monospace),
                                 );
+                                if save_edit.changed() {
+                                    self.setup_validation_cache.invalidate();
+                                }
                                 if ui
                                     .add_enabled(
                                         !picker_busy,
@@ -704,17 +737,15 @@ impl App {
                                 }
                             });
                             ui.add_space(3.0);
-                            if let Some(file) = save_found_file {
-                                let fname = file
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("save");
+                            if let Some(ref found_label) =
+                                self.setup_validation_cache.result.save_found_label
+                            {
                                 ui.label(
-                                    egui::RichText::new(format!("● Found savegame: {fname}"))
+                                    egui::RichText::new(found_label)
                                         .size(11.0)
                                         .color(theme::SUCCESS_GREEN),
                                 );
-                            } else if save_nonempty && save_resolved.is_none() {
+                            } else if save_nonempty && !save_dir_exists {
                                 ui.label(
                                     egui::RichText::new("Folder does not exist")
                                         .size(11.0)
@@ -771,6 +802,8 @@ impl App {
                                             .min_size(Vec2::new(124.0, 30.0)),
                                         );
                                         if load_btn.clicked() {
+                                            let game_path_buf =
+                                                PathBuf::from(self.setup_game_input.trim());
                                             let chosen_save = (!self.setup_save_input.trim().is_empty())
                                                 .then(|| PathBuf::from(self.setup_save_input.trim()));
                                             if chosen_save.is_some() {
@@ -802,14 +835,15 @@ impl App {
         });
     }
 
-    /// Resolve the player's current sector from `SnapshotMeta.player_location_name`.
-    fn player_sector_id(&self) -> Option<SectorId> {
-        let loc = self
-            .snapshot
-            .as_ref()
-            .map(|(m, _)| m.player_location_name.as_str())
-            .filter(|s| !s.is_empty())?;
-        find_player_sector_id(loc, &self.universe)
+    /// Resolve the player's current sector from `SnapshotMeta.player_location_name`,
+    /// cached by `(snapshot_revision, galaxy_revision)`.
+    fn player_sector_id(&mut self) -> Option<SectorId> {
+        self.player_sector_cache.get_or_compute(
+            self.snapshot_revision,
+            self.galaxy_revision,
+            self.snapshot.as_ref(),
+            &self.universe,
+        )
     }
 
     /// Collect framing points for `sector_id` (static objects + live stations).
@@ -870,7 +904,7 @@ impl eframe::App for App {
         self.persist_settings_if_changed();
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         #[cfg(feature = "profiling")]
         puffin::GlobalProfiler::lock().new_frame();
         #[cfg(feature = "profiling")]
@@ -890,6 +924,7 @@ impl eframe::App for App {
                                 FolderTarget::GameDir => self.setup_game_input = s,
                                 FolderTarget::SaveDir => self.setup_save_input = s,
                             }
+                            self.setup_validation_cache.invalidate();
                         } else {
                             match target {
                                 FolderTarget::GameDir => self.apply_game_dir(Some(path)),
@@ -1139,7 +1174,7 @@ impl eframe::App for App {
                         self.camera.animate_fit_all(&pts, true);
                     }
                     ViewMode::UniverseMap { .. } => {
-                        self.map_view.request_fit();
+                        self.map_view.reset_camera_fit();
                     }
                 }
             }
@@ -1303,6 +1338,8 @@ impl eframe::App for App {
         }
 
         // ── 4. Central Viewport (Guided Setup OR 2D Map / 3D Sector Holotable) ──
+        let mut rendered_sector_3d = false;
+        let mut rendered_preview_3d = false;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::BG_VOID))
             .show(ui, |ui| {
@@ -1318,6 +1355,10 @@ impl eframe::App for App {
                     ViewMode::SectorView { sector, .. } => {
                         #[cfg(feature = "profiling")]
                         puffin::profile_scope!("sector_view_3d");
+                        self.sector_view
+                            .set_revisions(self.snapshot_revision, self.galaxy_revision);
+                        self.model_preview
+                            .set_snapshot_revision(self.snapshot_revision);
                         let sec = self.universe.sector(sector);
                         let sv_resp = self.sector_view.show(
                             ui,
@@ -1330,8 +1371,13 @@ impl eframe::App for App {
                             &mut self.settings,
                             &mut self.model_preview,
                         );
+                        if sec.is_some() {
+                            rendered_sector_3d = true;
+                            rendered_preview_3d = self.model_preview.is_preview_visible();
+                        }
                         if sv_resp.close_clicked {
                             self.view_mode = self.view_mode.clone().close_sector_3d();
+                            ui.ctx().request_repaint();
                         } else if let Some(dest_sid) = sv_resp.jump_to_sector {
                             self.enter_sector_3d(dest_sid);
                         } else if sv_resp.fit_all_clicked {
@@ -1488,67 +1534,15 @@ impl eframe::App for App {
                 }
 
                 // Non-blocking dismissible mod-extension / unmapped-sector warning banner.
-                let unmapped_entities = self
-                    .snapshot
-                    .as_ref()
-                    .map(|(_, w)| w.unmapped_sector_entities)
-                    .unwrap_or(0);
-                let has_missing_exts = !self.universe.missing_extensions.is_empty();
-                if !self.mod_warning_dismissed && (has_missing_exts || unmapped_entities > 0) {
-                    let mut parts: Vec<String> = Vec::new();
-                    let mut hover_lines: Vec<String> = Vec::new();
-                    if has_missing_exts {
-                        let preview: Vec<&str> = self
-                            .universe
-                            .missing_extensions
-                            .iter()
-                            .take(3)
-                            .map(String::as_str)
-                            .collect();
-                        let suffix = if self.universe.missing_extensions.len() > 3 {
-                            format!(" (+{} more)", self.universe.missing_extensions.len() - 3)
-                        } else {
-                            String::new()
-                        };
-                        parts.push(format!(
-                            "Missing mod extensions: {}{}",
-                            preview.join(", "),
-                            suffix
-                        ));
-                        hover_lines.push(format!(
-                            "Save references extensions not found on disk:\n{}",
-                            self.universe.missing_extensions.join(", ")
-                        ));
-                    }
-                    if unmapped_entities > 0 {
-                        let sector_cnt = self
-                            .snapshot
-                            .as_ref()
-                            .map(|(_, w)| w.unmapped_sector_macros.len())
-                            .unwrap_or(0);
-                        parts.push(format!(
-                            "{} entities in {} unmapped sector(s) skipped",
-                            theme::fmt_thousands(unmapped_entities as u64),
-                            sector_cnt
-                        ));
-                        if let Some((_, w)) = &self.snapshot
-                            && !w.unmapped_sector_macros.is_empty()
-                        {
-                            let sample: Vec<&str> = w
-                                .unmapped_sector_macros
-                                .iter()
-                                .take(8)
-                                .map(String::as_str)
-                                .collect();
-                            hover_lines.push(format!(
-                                "Unmapped sector macros:\n{}",
-                                sample.join(", ")
-                            ));
-                        }
-                    }
-                    let summary = theme::truncate_chars(&parts.join(" · "), 96);
-                    let hover_tip = hover_lines.join("\n\n");
-                    let banner_top = if in_3d {
+                if !self.mod_warning_dismissed
+                    && let Some(banner) = self.mod_warning_cache.get_or_compute(
+                        self.snapshot_revision,
+                        self.galaxy_revision,
+                        &self.universe,
+                        self.snapshot.as_ref(),
+                    )
+                {
+                    let banner_top = if rendered_sector_3d {
                         viewport_rect.top() + 48.0
                     } else if filter_active {
                         viewport_rect.top() + 52.0
@@ -1581,12 +1575,12 @@ impl eframe::App for App {
                                                 .color(theme::WARN_AMBER),
                                         );
                                         let lbl = ui.label(
-                                            egui::RichText::new(&summary)
+                                            egui::RichText::new(&banner.summary)
                                                 .size(11.5)
                                                 .color(theme::TEXT_SECONDARY),
                                         );
-                                        if !hover_tip.is_empty() {
-                                            lbl.on_hover_text(&hover_tip);
+                                        if !banner.hover_tip.is_empty() {
+                                            lbl.on_hover_text(&banner.hover_tip);
                                         }
                                         if ui
                                             .add(
@@ -1613,9 +1607,239 @@ impl eframe::App for App {
                 }
             });
 
+        // Release offscreen 3D VRAM targets once on the active -> inactive transition
+        // (zero write-lock overhead on steady 2D or 3D frames).
+        if !rendered_sector_3d {
+            self.model_preview.set_rendered_last_frame(false);
+        }
+        let release_sector = self.sector_targets_live && !rendered_sector_3d;
+        let release_preview = self.preview_targets_live && !rendered_preview_3d;
+        if (release_sector || release_preview)
+            && let Some(rs) = frame.wgpu_render_state()
+        {
+            let mut renderer = rs.renderer.write();
+            if release_sector
+                && let Some(scene) = renderer
+                    .callback_resources
+                    .get_mut::<crate::renderer::gpu::GpuScene>()
+            {
+                scene.release_targets();
+            }
+            if release_preview
+                && let Some(preview_scene) = renderer
+                    .callback_resources
+                    .get_mut::<crate::renderer::preview_gpu::PreviewGpuScene>(
+                )
+            {
+                preview_scene.release_targets();
+            }
+        }
+        self.sector_targets_live = rendered_sector_3d;
+        self.preview_targets_live = rendered_preview_3d;
+
         // Persist any setting change immediately to the native settings.json file.
         self.persist_settings_if_changed();
     }
+}
+
+/// Cached `player_sector_id` lookup keyed by `(snapshot_revision, galaxy_revision)`.
+#[derive(Default)]
+struct PlayerSectorCache {
+    key: Option<(u64, u64)>,
+    sector: Option<SectorId>,
+    #[cfg(test)]
+    compute_count: usize,
+}
+
+impl PlayerSectorCache {
+    fn get_or_compute(
+        &mut self,
+        snapshot_revision: u64,
+        galaxy_revision: u64,
+        snapshot: Option<&(SnapshotMeta, World)>,
+        universe: &Universe,
+    ) -> Option<SectorId> {
+        let key = (snapshot_revision, galaxy_revision);
+        if self.key != Some(key) {
+            self.sector = snapshot
+                .map(|(m, _)| m.player_location_name.as_str())
+                .filter(|s| !s.is_empty())
+                .and_then(|loc| find_player_sector_id(loc, universe));
+            self.key = Some(key);
+            #[cfg(test)]
+            {
+                self.compute_count += 1;
+            }
+        }
+        self.sector
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SetupValidationResult {
+    game_nonempty: bool,
+    game_valid: bool,
+    save_nonempty: bool,
+    save_dir_exists: bool,
+    save_found_label: Option<String>,
+}
+
+/// Cached filesystem validation for the missing-game setup screen, keyed by
+/// `(setup_game_input, setup_save_input)` to avoid per-frame `stat`/`read_dir` syscalls.
+#[derive(Default)]
+struct SetupValidationCache {
+    key: Option<(String, String)>,
+    result: SetupValidationResult,
+    #[cfg(test)]
+    compute_count: usize,
+}
+
+impl SetupValidationCache {
+    fn invalidate(&mut self) {
+        self.key = None;
+    }
+
+    fn ensure(&mut self, game_input: &str, save_input: &str) -> &SetupValidationResult {
+        let hit = self
+            .key
+            .as_ref()
+            .is_some_and(|(g, s)| g == game_input && s == save_input);
+        if !hit {
+            let game_trimmed = game_input.trim();
+            let game_nonempty = !game_trimmed.is_empty();
+            let game_valid =
+                game_nonempty && game_path::is_valid_game_dir(std::path::Path::new(game_trimmed));
+
+            let save_trimmed = save_input.trim();
+            let save_nonempty = !save_trimmed.is_empty();
+            let save_resolved = save_nonempty
+                .then(|| game_path::resolve_save_dir(std::path::Path::new(save_trimmed)))
+                .flatten();
+            let save_dir_exists = save_resolved.is_some();
+            let save_found_label = save_resolved
+                .as_deref()
+                .and_then(game_path::find_latest_save_in_dir)
+                .map(|file| {
+                    let fname = file.file_name().and_then(|n| n.to_str()).unwrap_or("save");
+                    format!("● Found savegame: {fname}")
+                });
+
+            self.result = SetupValidationResult {
+                game_nonempty,
+                game_valid,
+                save_nonempty,
+                save_dir_exists,
+                save_found_label,
+            };
+            self.key = Some((game_input.to_owned(), save_input.to_owned()));
+            #[cfg(test)]
+            {
+                self.compute_count += 1;
+            }
+        }
+        &self.result
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ModWarningBannerText {
+    summary: String,
+    hover_tip: String,
+}
+
+/// Cached mod-extension / unmapped-sector warning banner strings keyed by
+/// `(snapshot_revision, galaxy_revision)`.
+#[derive(Default)]
+struct ModWarningBannerCache {
+    key: Option<(u64, u64)>,
+    banner: Option<ModWarningBannerText>,
+    #[cfg(test)]
+    compute_count: usize,
+}
+
+impl ModWarningBannerCache {
+    fn get_or_compute(
+        &mut self,
+        snapshot_revision: u64,
+        galaxy_revision: u64,
+        universe: &Universe,
+        snapshot: Option<&(SnapshotMeta, World)>,
+    ) -> Option<&ModWarningBannerText> {
+        let key = (snapshot_revision, galaxy_revision);
+        if self.key != Some(key) {
+            self.banner = format_mod_warning_banner(universe, snapshot);
+            self.key = Some(key);
+            #[cfg(test)]
+            {
+                self.compute_count += 1;
+            }
+        }
+        self.banner.as_ref()
+    }
+}
+
+fn format_mod_warning_banner(
+    universe: &Universe,
+    snapshot: Option<&(SnapshotMeta, World)>,
+) -> Option<ModWarningBannerText> {
+    let unmapped_entities = snapshot
+        .map(|(_, w)| w.unmapped_sector_entities)
+        .unwrap_or(0);
+    let has_missing_exts = !universe.missing_extensions.is_empty();
+    if !has_missing_exts && unmapped_entities == 0 {
+        return None;
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    let mut hover_lines: Vec<String> = Vec::new();
+    if has_missing_exts {
+        let preview: Vec<&str> = universe
+            .missing_extensions
+            .iter()
+            .take(3)
+            .map(String::as_str)
+            .collect();
+        let suffix = if universe.missing_extensions.len() > 3 {
+            format!(" (+{} more)", universe.missing_extensions.len() - 3)
+        } else {
+            String::new()
+        };
+        parts.push(format!(
+            "Missing mod extensions: {}{}",
+            preview.join(", "),
+            suffix
+        ));
+        hover_lines.push(format!(
+            "Save references extensions not found on disk:\n{}",
+            universe.missing_extensions.join(", ")
+        ));
+    }
+    if unmapped_entities > 0 {
+        let sector_cnt = snapshot
+            .map(|(_, w)| w.unmapped_sector_macros.len())
+            .unwrap_or(0);
+        parts.push(format!(
+            "{} entities in {} unmapped sector(s) skipped",
+            theme::fmt_thousands(unmapped_entities as u64),
+            sector_cnt
+        ));
+        if let Some((_, w)) = snapshot
+            && !w.unmapped_sector_macros.is_empty()
+        {
+            let sample: Vec<&str> = w
+                .unmapped_sector_macros
+                .iter()
+                .take(8)
+                .map(String::as_str)
+                .collect();
+            hover_lines.push(format!("Unmapped sector macros:\n{}", sample.join(", ")));
+        }
+    }
+
+    Some(ModWarningBannerText {
+        summary: theme::truncate_chars(&parts.join(" · "), 96),
+        hover_tip: hover_lines.join("\n\n"),
+    })
 }
 
 /// Determine whether a newly loaded save specifies extensions or a `galaxy_macro`
@@ -1811,5 +2035,190 @@ mod tests {
         assert_eq!(key.1.as_deref(), Some("swi_galaxy_macro"));
         // Calling again with `last_attempted = Some(&key)` must NOT loop.
         assert_eq!(save_mod_profile_reload_key(&u, &meta_swi, Some(&key)), None);
+    }
+
+    fn make_test_meta(player_location_name: &str) -> SnapshotMeta {
+        SnapshotMeta {
+            path: "/tmp/save.xml.gz".into(),
+            mtime: std::time::UNIX_EPOCH,
+            game_time_seconds: 100.0,
+            player_money: 1000,
+            player_location_name: player_location_name.into(),
+            game_version: "800".into(),
+            patches: vec![],
+            is_modified: false,
+            galaxy_macro: None,
+        }
+    }
+
+    fn make_test_sector(id: u32, name: &str) -> Sector {
+        Sector {
+            id: SectorId(id),
+            name: name.into(),
+            faction: None,
+            map_position: glam::Vec2::ZERO,
+            static_objects: vec![],
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+        }
+    }
+
+    #[test]
+    fn player_sector_cache_hits_and_invalidates_on_revision_bump() {
+        let mut universe = Universe::default();
+        universe.sectors.push(make_test_sector(10, "Argon Prime"));
+        universe
+            .sectors
+            .push(make_test_sector(20, "Grand Exchange I"));
+
+        let mut snap = Some((make_test_meta("Argon Prime"), World::default()));
+        let mut cache = PlayerSectorCache::default();
+
+        assert_eq!(
+            cache.get_or_compute(1, 1, snap.as_ref(), &universe),
+            Some(SectorId(10))
+        );
+        assert_eq!(cache.compute_count, 1);
+
+        // Steady frame with unchanged revisions hits cache without rescanning.
+        assert_eq!(
+            cache.get_or_compute(1, 1, snap.as_ref(), &universe),
+            Some(SectorId(10))
+        );
+        assert_eq!(cache.compute_count, 1);
+
+        // Bumping snapshot_revision recomputes for the new player location.
+        snap = Some((make_test_meta("Grand Exchange I"), World::default()));
+        assert_eq!(
+            cache.get_or_compute(2, 1, snap.as_ref(), &universe),
+            Some(SectorId(20))
+        );
+        assert_eq!(cache.compute_count, 2);
+
+        // Bumping galaxy_revision recomputes against the reloaded universe.
+        universe.sectors[1].id = SectorId(99);
+        assert_eq!(
+            cache.get_or_compute(2, 2, snap.as_ref(), &universe),
+            Some(SectorId(99))
+        );
+        assert_eq!(cache.compute_count, 3);
+    }
+
+    #[test]
+    fn setup_validation_cache_hits_and_invalidates_on_input_change() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "foundations-map-setup-cache-{}-{}",
+            std::process::id(),
+            stamp
+        ));
+        let game_dir = root.join("x4-game");
+        let save_dir = root.join("x4-save");
+        std::fs::create_dir_all(&game_dir).expect("create temp game dir");
+        std::fs::create_dir_all(&save_dir).expect("create temp save dir");
+        std::fs::write(game_dir.join("01.cat"), b"").expect("write 01.cat");
+        std::fs::write(game_dir.join("01.dat"), b"").expect("write 01.dat");
+        std::fs::write(save_dir.join("save_001.xml.gz"), b"").expect("write save");
+
+        let game_str = game_dir.to_string_lossy().into_owned();
+        let save_str = save_dir.to_string_lossy().into_owned();
+        let missing_str = root.join("does-not-exist").to_string_lossy().into_owned();
+
+        let mut cache = SetupValidationCache::default();
+
+        // Initial empty inputs.
+        let r0 = cache.ensure("", "").clone();
+        assert!(!r0.game_nonempty && !r0.game_valid);
+        assert!(!r0.save_nonempty && !r0.save_dir_exists && r0.save_found_label.is_none());
+        assert_eq!(cache.compute_count, 1);
+
+        // Steady frame with identical inputs hits cache (zero filesystem syscalls).
+        let _ = cache.ensure("", "");
+        assert_eq!(cache.compute_count, 1);
+
+        // Changing game input invalidates cache and detects 01.cat + 01.dat.
+        let r1 = cache.ensure(&game_str, &missing_str).clone();
+        assert!(r1.game_nonempty && r1.game_valid);
+        assert!(r1.save_nonempty && !r1.save_dir_exists && r1.save_found_label.is_none());
+        assert_eq!(cache.compute_count, 2);
+
+        // Repeating same inputs hits cache.
+        let _ = cache.ensure(&game_str, &missing_str);
+        assert_eq!(cache.compute_count, 2);
+
+        // Changing save input invalidates cache and finds save_001.xml.gz.
+        let r2 = cache.ensure(&game_str, &save_str).clone();
+        assert!(r2.game_valid && r2.save_dir_exists);
+        assert_eq!(
+            r2.save_found_label.as_deref(),
+            Some("● Found savegame: save_001.xml.gz")
+        );
+        assert_eq!(cache.compute_count, 3);
+
+        // Explicit invalidation forces re-check even when strings match.
+        cache.invalidate();
+        let _ = cache.ensure(&game_str, &save_str);
+        assert_eq!(cache.compute_count, 4);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mod_warning_banner_cache_hits_and_invalidates_on_revision_bump() {
+        let mut universe = Universe::default();
+        let mut world = World::default();
+        let meta = make_test_meta("");
+        let mut cache = ModWarningBannerCache::default();
+
+        // Clean universe and snapshot produce no banner and cache the negative result.
+        let snap_clean = (meta.clone(), World::default());
+        assert_eq!(
+            cache.get_or_compute(1, 1, &universe, Some(&snap_clean)),
+            None
+        );
+        assert_eq!(cache.compute_count, 1);
+
+        // Same revision hits cache.
+        assert_eq!(
+            cache.get_or_compute(1, 1, &universe, Some(&snap_clean)),
+            None
+        );
+        assert_eq!(cache.compute_count, 1);
+
+        // Galaxy revision bump rebuilds banner for missing extensions.
+        universe.missing_extensions = vec!["swi".into(), "vro".into()];
+        let banner1 = cache
+            .get_or_compute(1, 2, &universe, Some(&snap_clean))
+            .expect("missing extensions should produce banner")
+            .clone();
+        assert!(banner1.summary.contains("Missing mod extensions: swi, vro"));
+        assert!(banner1.hover_tip.contains("swi, vro"));
+        assert_eq!(cache.compute_count, 2);
+
+        // Repeat frame with same revisions hits cache.
+        assert_eq!(
+            cache.get_or_compute(1, 2, &universe, Some(&snap_clean)),
+            Some(&banner1)
+        );
+        assert_eq!(cache.compute_count, 2);
+
+        // Snapshot revision bump rebuilds banner including unmapped sector entities.
+        world.unmapped_sector_entities = 1234;
+        world.unmapped_sector_macros = vec!["cluster_999_sector001_macro".into()];
+        let snap_unmapped = (meta, world);
+        let banner2 = cache
+            .get_or_compute(2, 2, &universe, Some(&snap_unmapped))
+            .expect("unmapped entities should be included in banner")
+            .clone();
+        assert!(
+            banner2
+                .summary
+                .contains("1,234 entities in 1 unmapped sector(s) skipped")
+        );
+        assert!(banner2.hover_tip.contains("cluster_999_sector001_macro"));
+        assert_eq!(cache.compute_count, 3);
     }
 }

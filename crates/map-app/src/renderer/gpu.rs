@@ -27,6 +27,7 @@ use eframe::egui_wgpu;
 use eframe::egui_wgpu::wgpu;
 use glam::{Mat4, Vec3};
 
+#[allow(dead_code)]
 const DEFAULT_MSAA_SAMPLES: u32 = 4;
 const MAX_OFFSCREEN_DIM: u32 = 8192;
 const OFFSCREEN_BUCKET_PX: u32 = 128;
@@ -1928,6 +1929,7 @@ impl GpuScene {
         }
     }
 
+    #[allow(dead_code)]
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         Self::new_with_samples(device, target_format, DEFAULT_MSAA_SAMPLES)
     }

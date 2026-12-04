@@ -705,35 +705,35 @@ fn draw_unavailable_stub(painter: &egui::Painter, vp_rect: Rect) {
     }
 
     let max_text_w = (vp_rect.width() - 16.0).max(80.0);
-    let primary_font = FontId::proportional(12.0);
-    let primary = theme::truncate_text_to_width(
+    let primary_galley = theme::layout_truncated_text(
         painter,
         "3D preview unavailable",
-        primary_font.clone(),
+        FontId::proportional(12.0),
+        theme::TEXT_SECONDARY,
         max_text_w,
     );
-    painter.text(
-        Pos2::new(vp_rect.center().x, center.y + 22.0),
-        egui::Align2::CENTER_TOP,
-        primary,
-        primary_font,
-        theme::TEXT_SECONDARY,
-    );
+    let primary_pos = egui::Align2::CENTER_TOP
+        .anchor_size(
+            Pos2::new(vp_rect.center().x, center.y + 22.0),
+            primary_galley.size(),
+        )
+        .min;
+    painter.galley(primary_pos, primary_galley, theme::TEXT_SECONDARY);
 
-    let secondary_font = FontId::proportional(10.5);
-    let secondary = theme::truncate_text_to_width(
+    let secondary_galley = theme::layout_truncated_text(
         painter,
         "No 3D model available for this object",
-        secondary_font.clone(),
+        FontId::proportional(10.5),
+        theme::TEXT_MUTED,
         max_text_w,
     );
-    painter.text(
-        Pos2::new(vp_rect.center().x, center.y + 40.0),
-        egui::Align2::CENTER_TOP,
-        secondary,
-        secondary_font,
-        theme::TEXT_MUTED,
-    );
+    let secondary_pos = egui::Align2::CENTER_TOP
+        .anchor_size(
+            Pos2::new(vp_rect.center().x, center.y + 40.0),
+            secondary_galley.size(),
+        )
+        .min;
+    painter.galley(secondary_pos, secondary_galley, theme::TEXT_MUTED);
 }
 
 fn draw_dashed_segment(
