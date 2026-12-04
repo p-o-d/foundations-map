@@ -13,6 +13,23 @@ pub struct StationModulePlacement {
     pub rotation: Quat,
 }
 
+/// One installed visual ship equipment/module attachment parsed from a live
+/// savegame ship's direct `<connections>` children (engines, weapons, turrets,
+/// shield generators, external dockareas, bridges, buildmodules).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ShipModuleAttachment {
+    /// Connection socket name on the parent ship component (lowercase, e.g.
+    /// `"con_engine_01"`, `"con_primaryweapon_01"`, `"con_turret_002"`,
+    /// `"con_shield_01"`, `"con_dockarea_arg_s_ship_03"`, `"con_cockpit"`).
+    pub parent_connection: String,
+    /// Installed module macro name (lowercase, e.g. `"engine_arg_l_allround_01_mk1_macro"`).
+    pub macro_name: String,
+    /// Attachment connection name on the child component (lowercase, e.g.
+    /// `"engineconnection01"`, `"weaponcon_01"`, `"con_cockpit"`), used to
+    /// align non-origin child pivots with the parent socket.
+    pub child_connection: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveObjectKind {
     ShipExtraSmall,
@@ -82,6 +99,10 @@ pub struct World {
     /// in metres) captured from `<construction><sequence><entry>` for 3D multi-module
     /// station previews.
     pub station_modules: HashMap<EntityId, Vec<StationModulePlacement>>,
+    /// Installed visual equipment/module attachments (engines, weapons, turrets,
+    /// shields, dockareas, bridges) captured from each live ship's direct
+    /// `<connections>` children for 3D ship previews.
+    pub ship_modules: HashMap<EntityId, Vec<ShipModuleAttachment>>,
     /// Stations carrying a wharf build-module (builds S/M ships). Drives the
     /// "Wharfs" map filter.
     pub wharf_stations: HashSet<EntityId>,
@@ -147,6 +168,7 @@ impl World {
             display_name_refs: HashMap::with_capacity(entity_count / 2),
             production_modules: HashMap::new(),
             station_modules: HashMap::new(),
+            ship_modules: HashMap::new(),
             wharf_stations: HashSet::new(),
             shipyard_stations: HashSet::new(),
             trade_stations: HashSet::new(),
@@ -238,6 +260,10 @@ impl World {
             .get(&id)
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    pub fn ship_modules_of(&self, id: EntityId) -> &[ShipModuleAttachment] {
+        self.ship_modules.get(&id).map(Vec::as_slice).unwrap_or(&[])
     }
 
     pub fn entities_in_sector(&self, sector: SectorId) -> &[EntityId] {

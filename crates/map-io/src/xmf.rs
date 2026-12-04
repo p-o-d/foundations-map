@@ -362,12 +362,13 @@ pub(crate) fn is_xmf_excluded_fx_material(mat_lc: &str) -> bool {
     if mat_lc.contains("lightcone") || mat_lc.contains("light_cone") {
         return true;
     }
-    // Transparent HUD/screen/window/interior glass overlays
+    // Transparent HUD/screen/window trim overlays (keep actual cockpit glass
+    // geometry such as `cockpitglassoutside` / `cockpitglassinside` so canopies
+    // render solidly alongside hull parts instead of leaving holes).
     if mat_lc.contains("hudframework")
         || mat_lc.contains("screeneffect")
         || mat_lc.contains("windowtrim")
         || mat_lc.contains("modetrim")
-        || mat_lc.contains("cockpitglassinside")
         || mat_lc.contains("chair_ui")
     {
         return true;

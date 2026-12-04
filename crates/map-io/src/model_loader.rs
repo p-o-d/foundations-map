@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use glam::{EulerRot, Mat4, Quat, Vec3};
-use map_domain::world::StationModulePlacement;
+use map_domain::world::{ShipModuleAttachment, StationModulePlacement};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
@@ -50,6 +50,22 @@ const MAX_CACHED_STATION_MODULES: usize = 256;
 
 /// General cap on merged vertices for any single loaded model.
 const MAX_MERGED_VERTICES: usize = 500_000;
+/// Cap on merged vertices for a ship assembled with installed equipment modules
+/// (engines, weapons, turrets, shields, dockareas, bridge).
+const MAX_SHIP_ASSEMBLY_VERTS: usize = 1_000_000;
+/// Preferred LOD order for equipment modules on large capital ships (> 20 attachments).
+const SHIP_LARGE_MODULE_LODS: [u32; 4] = [1, 2, 0, 3];
+/// Bounded cache cap for decoded ship equipment modules.
+const MAX_CACHED_SHIP_MODULES: usize = 256;
+
+type ConnectionTransformMap = HashMap<String, (Mat4, Quat)>;
+
+#[derive(Debug, Clone)]
+struct CachedShipModule {
+    mesh: ModelMesh,
+    /// Lowercase connection name -> world `(Mat4, Quat)` inside the module component.
+    connections: ConnectionTransformMap,
+}
 
 /// Lazy, mod-aware 3D model loader backed by a models+XML [`VfsIndex`].
 pub struct ModelLoader {
@@ -58,6 +74,9 @@ pub struct ModelLoader {
     component_index: MacroIndex,
     /// Bounded cache of decoded station module meshes keyed by `(macro_lc, lod_tier)`.
     module_cache: HashMap<(String, u8), Option<ModelMesh>>,
+    /// Bounded cache of decoded ship equipment modules + connection socket transforms
+    /// keyed by `(macro_lc, lod_tier)`.
+    ship_module_cache: HashMap<(String, u8), Option<CachedShipModule>>,
 }
 
 impl ModelLoader {
@@ -95,6 +114,7 @@ impl ModelLoader {
             macro_index,
             component_index,
             module_cache: HashMap::new(),
+            ship_module_cache: HashMap::new(),
         }
     }
 
@@ -119,6 +139,254 @@ impl ModelLoader {
             }
         }
         Err(last_err)
+    }
+
+    /// Load a ship hull together with its installed equipment/modules (engines,
+    /// weapons, turrets, shield generators, external dockareas, bridges, buildmodules).
+    ///
+    /// Each attachment is positioned at the parent ship component's exact resolved
+    /// `<connection name="...">` socket transform (using native component XML
+    /// quaternions and parent hierarchy chains) and aligned by the inverse of the
+    /// child module's own attachment connection offset. Repeated equipment macros
+    /// (e.g. 20 identical turrets on a carrier) are decoded once and cached.
+    pub fn load_ship_assembly(
+        &mut self,
+        ship_macros: &[String],
+        attachments: &[ShipModuleAttachment],
+    ) -> Result<ModelMesh, String> {
+        let mut last_err = String::from("no candidate ship macros provided");
+        for candidate in ship_macros {
+            let trimmed = candidate.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match self.load_ship_assembly_for_macro(trimmed, attachments) {
+                Ok(mesh) if !mesh.vertices.is_empty() && !mesh.indices.is_empty() => {
+                    return Ok(mesh);
+                }
+                Ok(_) => {
+                    last_err = format!("ship macro '{trimmed}' resolved to an empty mesh");
+                }
+                Err(e) => {
+                    last_err = format!("ship macro '{trimmed}': {e}");
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    fn load_ship_assembly_for_macro(
+        &mut self,
+        macro_name: &str,
+        attachments: &[ShipModuleAttachment],
+    ) -> Result<ModelMesh, String> {
+        let macro_info = self.load_parsed_macro(macro_name)?;
+        let Some(ref comp_ref) = macro_info.component_ref else {
+            return self.load_single_macro(macro_name, 0, &PREFERRED_LODS, false);
+        };
+
+        let (mut hull_mesh, parent_conns) =
+            self.load_component_with_connections(comp_ref, &PREFERRED_LODS, false)?;
+
+        // Collect all attachments: live savegame equipment first, then any structural
+        // ship-macro dockarea/bridge connections not already covered by the savegame.
+        let mut covered_sockets: HashSet<String> = HashSet::with_capacity(attachments.len() + 4);
+        let mut resolved_attachments: Vec<ShipModuleAttachment> =
+            Vec::with_capacity(attachments.len() + 4);
+
+        for att in attachments {
+            let pconn = att.parent_connection.trim().to_ascii_lowercase();
+            let mac = att.macro_name.trim().to_ascii_lowercase();
+            if pconn.is_empty() || mac.is_empty() || mac.contains("_virtual_") {
+                continue;
+            }
+            covered_sockets.insert(pconn.clone());
+            resolved_attachments.push(ShipModuleAttachment {
+                parent_connection: pconn,
+                macro_name: mac,
+                child_connection: att.child_connection.trim().to_ascii_lowercase(),
+            });
+        }
+
+        for child in &macro_info.child_connections {
+            let Some(ref pconn) = child.parent_connection else {
+                continue;
+            };
+            if covered_sockets.contains(pconn) {
+                continue;
+            }
+            let mac_lc = child.macro_ref.trim().to_ascii_lowercase();
+            if mac_lc.is_empty()
+                || mac_lc.contains("_virtual_")
+                || !is_structural_ship_child_macro(&mac_lc)
+            {
+                continue;
+            }
+            covered_sockets.insert(pconn.clone());
+            resolved_attachments.push(ShipModuleAttachment {
+                parent_connection: pconn.clone(),
+                macro_name: mac_lc,
+                child_connection: child.child_connection.clone().unwrap_or_default(),
+            });
+        }
+
+        if resolved_attachments.is_empty() {
+            return Ok(hull_mesh);
+        }
+
+        let (lod_tier, preferred_lods): (u8, &[u32; 4]) = if resolved_attachments.len() > 20 {
+            (1, &SHIP_LARGE_MODULE_LODS)
+        } else {
+            (0, &PREFERRED_LODS)
+        };
+
+        let mut merged_vertices = std::mem::take(&mut hull_mesh.vertices);
+        let mut merged_indices = std::mem::take(&mut hull_mesh.indices);
+
+        for att in &resolved_attachments {
+            let Some(&(parent_mat, parent_rot)) = parent_conns.get(&att.parent_connection) else {
+                continue;
+            };
+            let Some(child_mod) =
+                self.load_cached_ship_module(&att.macro_name, lod_tier, preferred_lods)
+            else {
+                continue;
+            };
+            if merged_vertices.len() + child_mod.mesh.vertices.len() > MAX_SHIP_ASSEMBLY_VERTS {
+                continue;
+            }
+
+            let (child_conn_mat, child_conn_rot) = if !att.child_connection.is_empty() {
+                child_mod
+                    .connections
+                    .get(&att.child_connection)
+                    .copied()
+                    .unwrap_or((Mat4::IDENTITY, Quat::IDENTITY))
+            } else {
+                (Mat4::IDENTITY, Quat::IDENTITY)
+            };
+
+            let attach_mat = parent_mat * child_conn_mat.inverse();
+            let attach_rot = (parent_rot * child_conn_rot.conjugate()).normalize();
+            append_transformed_mesh(
+                &mut merged_vertices,
+                &mut merged_indices,
+                &child_mod.mesh,
+                attach_mat,
+                attach_rot,
+            );
+        }
+
+        let (bounds_min, bounds_max) = compute_bounds(&merged_vertices);
+        Ok(ModelMesh {
+            vertices: merged_vertices,
+            indices: merged_indices,
+            bounds_min,
+            bounds_max,
+        })
+    }
+
+    fn load_cached_ship_module(
+        &mut self,
+        macro_lc: &str,
+        lod_tier: u8,
+        preferred_lods: &[u32; 4],
+    ) -> Option<CachedShipModule> {
+        let key = (macro_lc.to_string(), lod_tier);
+        if !self.ship_module_cache.contains_key(&key) {
+            if self.ship_module_cache.len() >= MAX_CACHED_SHIP_MODULES {
+                self.ship_module_cache.clear();
+            }
+            let loaded = self.decode_ship_module(macro_lc, preferred_lods);
+            self.ship_module_cache.insert(key.clone(), loaded);
+        }
+        self.ship_module_cache.get(&key).and_then(Clone::clone)
+    }
+
+    fn decode_ship_module(
+        &self,
+        macro_name: &str,
+        preferred_lods: &[u32; 4],
+    ) -> Option<CachedShipModule> {
+        let macro_info = self.load_parsed_macro(macro_name).ok()?;
+        let comp_ref = macro_info.component_ref.as_deref()?;
+        let (mut mesh, connections) = self
+            .load_component_with_connections(comp_ref, preferred_lods, false)
+            .ok()?;
+
+        // Dockarea modules (e.g. `dockarea_arg_s_ship_03_macro`) declare their
+        // physical landing pad deck plates as child `dockingbay_*` macro connections.
+        if macro_name.contains("dockarea") && !macro_info.child_connections.is_empty() {
+            for child in &macro_info.child_connections {
+                let child_lc = child.macro_ref.trim().to_ascii_lowercase();
+                if !child_lc.contains("dockingbay") {
+                    continue;
+                }
+                let Some((parent_mat, parent_rot)) = child
+                    .parent_connection
+                    .as_deref()
+                    .and_then(|c| connections.get(c))
+                    .copied()
+                else {
+                    continue;
+                };
+                let Ok(bay_info) = self.load_parsed_macro(&child_lc) else {
+                    continue;
+                };
+                let Some(bay_comp) = bay_info.component_ref.as_deref() else {
+                    continue;
+                };
+                let Ok((bay_mesh, bay_conns)) =
+                    self.load_component_with_connections(bay_comp, preferred_lods, false)
+                else {
+                    continue;
+                };
+                if mesh.vertices.len() + bay_mesh.vertices.len() > MAX_MERGED_VERTICES {
+                    continue;
+                }
+                let (bay_conn_mat, bay_conn_rot) = child
+                    .child_connection
+                    .as_deref()
+                    .and_then(|c| bay_conns.get(c))
+                    .copied()
+                    .unwrap_or((Mat4::IDENTITY, Quat::IDENTITY));
+                let attach_mat = parent_mat * bay_conn_mat.inverse();
+                let attach_rot = (parent_rot * bay_conn_rot.conjugate()).normalize();
+                append_transformed_mesh(
+                    &mut mesh.vertices,
+                    &mut mesh.indices,
+                    &bay_mesh,
+                    attach_mat,
+                    attach_rot,
+                );
+            }
+            let (bounds_min, bounds_max) = compute_bounds(&mesh.vertices);
+            mesh.bounds_min = bounds_min;
+            mesh.bounds_max = bounds_max;
+        }
+
+        if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+            return None;
+        }
+        Some(CachedShipModule {
+            mesh: weld_exact_vertices(mesh),
+            connections,
+        })
+    }
+
+    fn load_parsed_macro(&self, macro_name: &str) -> Result<ParsedMacroInfo, String> {
+        let macro_path = self
+            .macro_index
+            .resolve(macro_name)
+            .ok_or_else(|| format!("macro '{macro_name}' not found in index/macros.xml"))?;
+
+        let layers = self.vfs.read_layers(macro_path);
+        if layers.is_empty() {
+            return Err(format!("macro XML '{macro_path}' not found in VFS"));
+        }
+        let merged_docs = load_merged_xml_layers(&layers);
+        parse_macro_docs(&merged_docs, macro_name)
+            .ok_or_else(|| format!("macro '{macro_name}' definition not found in '{macro_path}'"))
     }
 
     /// Assemble a complete multi-module station mesh from savegame module placements
@@ -362,6 +630,16 @@ impl ModelLoader {
         preferred_lods: &[u32; 4],
         skip_details: bool,
     ) -> Result<ModelMesh, String> {
+        self.load_component_with_connections(component_ref, preferred_lods, skip_details)
+            .map(|(mesh, _)| mesh)
+    }
+
+    fn load_component_with_connections(
+        &self,
+        component_ref: &str,
+        preferred_lods: &[u32; 4],
+        skip_details: bool,
+    ) -> Result<(ModelMesh, ConnectionTransformMap), String> {
         let comp_path = self.component_index.resolve(component_ref).ok_or_else(|| {
             format!("component '{component_ref}' not found in index/components.xml")
         })?;
@@ -378,6 +656,7 @@ impl ModelLoader {
 
         let ext_prefix = extract_extension_prefix(comp_path);
         let world_transforms = resolve_connection_transforms(&parsed.connections);
+        let conn_map = build_connection_transform_map(&parsed.connections, &world_transforms);
 
         // When assembling multi-module stations, first try skipping close-up greeble
         // `detail_*` parts (which only have lod0) so every module in a large complex
@@ -393,7 +672,7 @@ impl ModelLoader {
                 /* skip_details */ true,
             )
         {
-            return Ok(mesh);
+            return Ok((mesh, conn_map));
         }
 
         // Strict exterior solid filtering; if 0 visual parts load (e.g. a pure FX/
@@ -406,7 +685,7 @@ impl ModelLoader {
             /* allow_decal_fx */ false,
             /* skip_details */ false,
         ) {
-            return Ok(mesh);
+            return Ok((mesh, conn_map));
         }
         if let Some(mesh) = self.assemble_component_parts(
             &parsed,
@@ -416,7 +695,7 @@ impl ModelLoader {
             /* allow_decal_fx */ true,
             /* skip_details */ false,
         ) {
-            return Ok(mesh);
+            return Ok((mesh, conn_map));
         }
 
         Err(format!(
@@ -436,10 +715,29 @@ impl ModelLoader {
         let mut merged_vertices: Vec<ModelVertex> = Vec::new();
         let mut merged_indices: Vec<u32> = Vec::new();
 
+        // Detect whether this component already supplies an exterior cockpit glass
+        // part so we can skip redundant coplanar `glass_inside` shells (avoiding
+        // double-sided Z-fighting) while still keeping `glass_inside` on ships that
+        // have no separate exterior glass mesh.
+        let has_exterior_glass = comp.connections.iter().any(|conn| {
+            if is_hard_skipped_connection_tags(&conn.tags) {
+                return false;
+            }
+            conn.parts.iter().any(|part| {
+                !part.lods.is_empty()
+                    && is_exterior_cockpit_glass_part(
+                        &part.name.to_ascii_lowercase(),
+                        &part.materials,
+                    )
+            })
+        });
+
         for (conn_idx, conn) in comp.connections.iter().enumerate() {
-            if is_skipped_connection_tags(&conn.tags, allow_decal_fx, skip_details) {
+            if is_hard_skipped_connection_tags(&conn.tags) {
                 continue;
             }
+            let soft_skipped_conn =
+                is_soft_skipped_connection_tags(&conn.tags, allow_decal_fx, skip_details);
             let (world_mat, world_rot) = world_transforms[conn_idx];
 
             for part in &conn.parts {
@@ -447,14 +745,34 @@ impl ModelLoader {
                     continue;
                 }
                 let part_lc = part.name.to_ascii_lowercase();
-                if is_skipped_part_name(&part_lc, allow_decal_fx) {
-                    continue;
-                }
-                if skip_details && part_lc.starts_with("detail_") {
-                    continue;
-                }
-                if is_skipped_part_materials(&part.materials, allow_decal_fx) {
-                    continue;
+                let is_glass = is_cockpit_glass_part(&part_lc, &part.materials);
+
+                if is_glass {
+                    // Cockpit glass is kept as solid hull geometry even if tagged `fx`
+                    // or `visible_inside` or named `fx_glass*`; skip only redundant
+                    // inside-only shells when an exterior shell is already present, and
+                    // skip close-up detail glass in multi-module station assembly mode.
+                    if skip_details && part_lc.starts_with("detail_") {
+                        continue;
+                    }
+                    if has_exterior_glass
+                        && is_interior_only_cockpit_glass_part(&part_lc, &part.materials)
+                    {
+                        continue;
+                    }
+                } else {
+                    if soft_skipped_conn {
+                        continue;
+                    }
+                    if is_skipped_part_name(&part_lc, allow_decal_fx) {
+                        continue;
+                    }
+                    if skip_details && part_lc.starts_with("detail_") {
+                        continue;
+                    }
+                    if is_skipped_part_materials(&part.materials, allow_decal_fx) {
+                        continue;
+                    }
                 }
 
                 let Some(part_mesh) = self.load_part_mesh(
@@ -595,7 +913,9 @@ fn build_index_from_layers(layers: &[VfsLayerFile]) -> MacroIndex {
 
 #[derive(Debug, Clone)]
 struct ChildMacroConnection {
+    parent_connection: Option<String>,
     macro_ref: String,
+    child_connection: Option<String>,
     offset_pos: Vec3,
     offset_rot: Quat,
 }
@@ -708,7 +1028,9 @@ fn parse_macros_in_xml(xml: &[u8]) -> Vec<ParsedMacroInfo> {
     let mut offset_depth: usize = 0;
 
     // State for the current depth-1 `<connection>` inside a top-level `<macro>`.
+    let mut cur_conn_parent_ref: Option<String> = None;
     let mut cur_conn_ref: Option<String> = None;
+    let mut cur_conn_child_conn: Option<String> = None;
     let mut cur_conn_pos = Vec3::ZERO;
     let mut cur_conn_rot = Quat::IDENTITY;
     let mut cur_conn_has_quat = false;
@@ -739,6 +1061,9 @@ fn parse_macros_in_xml(xml: &[u8]) -> Vec<ParsedMacroInfo> {
                             let trimmed = mref.trim();
                             if !trimmed.is_empty() {
                                 cur_conn_ref = Some(trimmed.to_string());
+                                cur_conn_child_conn = attr_unescaped(e, "connection")
+                                    .map(|s| s.trim().to_ascii_lowercase())
+                                    .filter(|s| !s.is_empty());
                             }
                         }
                         macro_stack.push(None);
@@ -756,7 +1081,11 @@ fn parse_macros_in_xml(xml: &[u8]) -> Vec<ParsedMacroInfo> {
                     } else if name.eq_ignore_ascii_case("connection") {
                         conn_depth += 1;
                         if conn_depth == 1 {
+                            cur_conn_parent_ref = attr_unescaped(e, "ref")
+                                .map(|s| s.trim().to_ascii_lowercase())
+                                .filter(|s| !s.is_empty());
                             cur_conn_ref = None;
+                            cur_conn_child_conn = None;
                             cur_conn_pos = Vec3::ZERO;
                             cur_conn_rot = Quat::IDENTITY;
                             cur_conn_has_quat = false;
@@ -793,6 +1122,9 @@ fn parse_macros_in_xml(xml: &[u8]) -> Vec<ParsedMacroInfo> {
                             let trimmed = mref.trim();
                             if !trimmed.is_empty() {
                                 cur_conn_ref = Some(trimmed.to_string());
+                                cur_conn_child_conn = attr_unescaped(e, "connection")
+                                    .map(|s| s.trim().to_ascii_lowercase())
+                                    .filter(|s| !s.is_empty());
                             }
                         }
                     } else if conn_depth == 1 && offset_depth == 1 {
@@ -823,7 +1155,9 @@ fn parse_macros_in_xml(xml: &[u8]) -> Vec<ParsedMacroInfo> {
                             && let Some(Some(cur)) = macro_stack.last_mut()
                         {
                             cur.child_connections.push(ChildMacroConnection {
+                                parent_connection: cur_conn_parent_ref.take(),
                                 macro_ref: mref,
+                                child_connection: cur_conn_child_conn.take(),
                                 offset_pos: cur_conn_pos,
                                 offset_rot: cur_conn_rot,
                             });
@@ -1029,8 +1363,49 @@ fn parse_components_in_xml(xml: &[u8], fallback_geometry: &str) -> Vec<ParsedCom
                                 comp.source_geometry = trimmed.to_string();
                             }
                         }
+                    } else if name.eq_ignore_ascii_case("connection") && conn_depth == 0 {
+                        if let Some(ref mut comp) = cur_comp {
+                            let cname = attr_unescaped(e, "name")
+                                .map(|s| s.trim().to_string())
+                                .unwrap_or_default();
+                            let parent = attr_unescaped(e, "parent")
+                                .map(|s| s.trim().to_ascii_lowercase())
+                                .filter(|s| !s.is_empty());
+                            let tags = attr_unescaped(e, "tags")
+                                .map(|s| {
+                                    s.split_whitespace()
+                                        .map(|t| t.to_ascii_lowercase())
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default();
+                            comp.connections.push(ParsedConnection {
+                                name: cname,
+                                parent,
+                                tags,
+                                offset_pos: Vec3::ZERO,
+                                offset_rot: Quat::IDENTITY,
+                                parts: Vec::new(),
+                            });
+                        }
                     } else if conn_depth == 1 {
-                        if offset_depth == 1 && parts_depth == 0 {
+                        if parts_depth == 1 && part_depth == 0 && name.eq_ignore_ascii_case("part")
+                        {
+                            let has_ref =
+                                attr_unescaped(e, "ref").is_some_and(|r| !r.trim().is_empty());
+                            if !has_ref
+                                && let Some(pname) = attr_unescaped(e, "name")
+                                && let Some(ref mut conn) = cur_conn
+                            {
+                                let trimmed = pname.trim();
+                                if !trimmed.is_empty() {
+                                    conn.parts.push(ParsedPart {
+                                        name: trimmed.to_string(),
+                                        lods: Vec::new(),
+                                        materials: Vec::new(),
+                                    });
+                                }
+                            }
+                        } else if offset_depth == 1 && parts_depth == 0 {
                             if let Some(ref mut conn) = cur_conn {
                                 if name.eq_ignore_ascii_case("position") {
                                     conn.offset_pos = parse_position_elem(e);
@@ -1189,23 +1564,57 @@ fn resolve_connection_transforms(connections: &[ParsedConnection]) -> Vec<(Mat4,
     world
 }
 
-fn is_skipped_connection_tags(tags: &[String], allow_decal_fx: bool, skip_details: bool) -> bool {
+fn build_connection_transform_map(
+    connections: &[ParsedConnection],
+    world_transforms: &[(Mat4, Quat)],
+) -> ConnectionTransformMap {
+    let mut map = HashMap::with_capacity(connections.len());
+    for (conn, &xf) in connections.iter().zip(world_transforms.iter()) {
+        let name_lc = conn.name.trim().to_ascii_lowercase();
+        if !name_lc.is_empty() {
+            map.entry(name_lc).or_insert(xf);
+        }
+    }
+    map
+}
+
+fn is_structural_ship_child_macro(macro_lc: &str) -> bool {
+    macro_lc.contains("dockarea")
+        || macro_lc.starts_with("bridge_")
+        || macro_lc.contains("_bridge_")
+        || macro_lc.contains("buildmodule")
+}
+
+/// Hard-excluded connection tags that are NEVER rendered (even for cockpit glass
+/// or fallback passes): collision volumes, wrecks, camera-culled helpers, trigger
+/// volumes, export-skipped placeholders, and velocity-scaled exhaust plumes.
+fn is_hard_skipped_connection_tags(tags: &[String]) -> bool {
     for tag in tags {
         match tag.as_str() {
-            // Never render collision hulls, wrecks, camera-culled helpers, or
-            // velocity-scaled engine exhaust / RCS thruster plumes.
             "collision" | "collisiononly" | "collisionbox" | "geometryinvisible" | "wreck"
-            | "nocam" | "speedscale" | "speedscale_forward" => return true,
-            // In strict exterior mode, also skip FX, decals, animated FX strips,
-            // and cockpit/walkway interior parts.
+            | "nocam" | "speedscale" | "speedscale_forward" | "skipexport" | "triggerpart"
+            | "areadamage" => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Soft-excluded connection tags skipped for non-glass parts in strict exterior
+/// mode or multi-module station detail-skip mode.
+fn is_soft_skipped_connection_tags(
+    tags: &[String],
+    allow_decal_fx: bool,
+    skip_details: bool,
+) -> bool {
+    for tag in tags {
+        match tag.as_str() {
             "fx" | "decal" | "textureanimation" | "visible_inside" | "trigger_inside"
             | "trigger_interact" | "elevator_button"
                 if !allow_decal_fx =>
             {
                 return true;
             }
-            // In multi-module station assembly mode, skip close-up greeble detail
-            // parts (which only have lod0) so all modules fit cleanly in budget.
             "detail_xs" | "detail_s" | "detail_m" | "detail_l" | "detail_xl" | "anim_cockpit"
             | "envmap_cockpit" | "walk_stairway"
                 if skip_details =>
@@ -1216,6 +1625,70 @@ fn is_skipped_connection_tags(tags: &[String], allow_decal_fx: bool, skip_detail
         }
     }
     false
+}
+
+fn is_glass_overlay_fx_name(part_name_lc: &str) -> bool {
+    part_name_lc.contains("glass_dirt")
+        || part_name_lc.contains("glass_mode")
+        || part_name_lc.contains("glass_trim")
+        || part_name_lc.contains("glass_frame")
+        || part_name_lc.contains("windowtrim")
+        || part_name_lc.contains("modetrim")
+        || part_name_lc.contains("screenborder")
+        || part_name_lc.contains("screeneffect")
+        || part_name_lc.contains("window_border")
+        || part_name_lc.contains("window_modes")
+}
+
+fn is_cockpit_glass_material(mat_lc: &str) -> bool {
+    mat_lc.contains("cockpitglass")
+        || mat_lc.contains("cockpit_glass")
+        || mat_lc.contains("glass_outside")
+        || mat_lc.contains("glass_inside")
+        || mat_lc.contains("glassinterior")
+        || mat_lc.contains("glass_interior")
+}
+
+/// Returns true when a part represents solid cockpit/bridge canopy glass geometry
+/// (excluding flat dirt/mode/HUD trim overlays) so it is rendered with the same
+/// solid hull material instead of leaving a hole in the cockpit.
+fn is_cockpit_glass_part(part_name_lc: &str, materials: &[String]) -> bool {
+    if is_glass_overlay_fx_name(part_name_lc) {
+        return false;
+    }
+    if materials.iter().any(|m| is_cockpit_glass_material(m)) {
+        return true;
+    }
+    if materials.is_empty() {
+        return part_name_lc.contains("cockpitglass")
+            || part_name_lc.contains("cockpit_glass")
+            || part_name_lc.contains("glass_outside")
+            || part_name_lc.contains("glassoutside")
+            || part_name_lc.contains("glas_outside")
+            || part_name_lc.contains("glass_inside")
+            || part_name_lc.contains("glas_inside")
+            || part_name_lc.starts_with("fx_glass")
+            || part_name_lc == "anim_glass";
+    }
+    false
+}
+
+fn is_exterior_cockpit_glass_part(part_name_lc: &str, materials: &[String]) -> bool {
+    if !is_cockpit_glass_part(part_name_lc, materials) {
+        return false;
+    }
+    if materials.iter().any(|m| m.contains("outside")) {
+        return true;
+    }
+    if !materials.is_empty() && materials.iter().all(|m| m.contains("inside")) {
+        return false;
+    }
+    !part_name_lc.contains("inside")
+}
+
+fn is_interior_only_cockpit_glass_part(part_name_lc: &str, materials: &[String]) -> bool {
+    is_cockpit_glass_part(part_name_lc, materials)
+        && !is_exterior_cockpit_glass_part(part_name_lc, materials)
 }
 
 fn is_skipped_part_name(part_name_lc: &str, allow_decal_fx: bool) -> bool {
@@ -1239,6 +1712,7 @@ fn is_skipped_part_name(part_name_lc: &str, allow_decal_fx: bool) -> bool {
         || part_name_lc.ends_with("_flame")
         || part_name_lc.starts_with("anim_thruster")
         || part_name_lc.starts_with("fx_thruster")
+        || part_name_lc == "part_shadow_box"
     {
         return true;
     }
@@ -1250,15 +1724,7 @@ fn is_skipped_part_name(part_name_lc: &str, allow_decal_fx: bool) -> bool {
             || part_name_lc.contains("_decals")
             || part_name_lc.ends_with("_decal")
             || part_name_lc.contains("poslight")
-            || part_name_lc.contains("screeneffect")
-            || part_name_lc.contains("screenborder")
-            || part_name_lc.contains("modetrim")
-            || part_name_lc.contains("windowtrim")
-            || part_name_lc.contains("cockpitglassinside")
-            || part_name_lc.contains("glass_inside")
-            || part_name_lc.contains("glass_dirt")
-            || part_name_lc.contains("glass_mode")
-            || part_name_lc.contains("glass_trim"))
+            || is_glass_overlay_fx_name(part_name_lc))
     {
         return true;
     }
@@ -2307,5 +2773,209 @@ mod tests {
         assert!(!simplified.indices.is_empty());
         assert!(simplified.bounds_max[0] > 20.0);
         assert!(simplified.bounds_max[2] > 20.0);
+    }
+
+    #[test]
+    fn cockpit_glass_parts_are_retained_without_overlays_or_inside_duplicates() {
+        let outside_mat = vec!["p2generic.gen_p2_cockpitglassoutside_01".to_string()];
+        let inside_mat = vec!["p2generic.gen_p2_cockpitglassinside_01".to_string()];
+        let mixed_mat = vec![
+            "p2generic.gen_p2_cockpitglassinside_01".to_string(),
+            "p2generic.gen_p2_cockpitglassoutside_01".to_string(),
+        ];
+        let trim_mat = vec!["p2fx.fx_p2_windowtrim_01".to_string()];
+        let mode_mat = vec!["p2fx.fx_p2_modetrim_01".to_string()];
+
+        // Exterior glass (even when named `fx_glass*` or `fx_cockpitglass`) is kept.
+        assert!(is_cockpit_glass_part("fx_glass", &outside_mat));
+        assert!(is_exterior_cockpit_glass_part("fx_glass", &outside_mat));
+        assert!(is_cockpit_glass_part("fx_glass_outside", &outside_mat));
+        assert!(is_exterior_cockpit_glass_part(
+            "fx_glass_outside",
+            &outside_mat
+        ));
+        assert!(is_cockpit_glass_part("fx_cockpitglass", &mixed_mat));
+        assert!(is_exterior_cockpit_glass_part(
+            "fx_cockpitglass",
+            &mixed_mat
+        ));
+        assert!(is_exterior_cockpit_glass_part(
+            "detail_xl_glass_inside_2",
+            &mixed_mat
+        ));
+
+        // Inside-only glass is classified as cockpit glass (so it renders when no
+        // exterior glass exists) AND as interior-only (so it is skipped when an
+        // exterior shell is already present to avoid Z-fighting).
+        assert!(is_cockpit_glass_part("detail_s_glass_inside", &inside_mat));
+        assert!(is_interior_only_cockpit_glass_part(
+            "detail_s_glass_inside",
+            &inside_mat
+        ));
+
+        // Dirt/mode/trim overlays are never treated as solid canopy glass.
+        assert!(!is_cockpit_glass_part("fx_glass_dirt", &trim_mat));
+        assert!(!is_cockpit_glass_part("fx_glass_mode", &mode_mat));
+        assert!(!is_cockpit_glass_part("glass_trim_01", &trim_mat));
+        assert!(!is_cockpit_glass_part("fx_glass_frame", &trim_mat));
+    }
+
+    #[test]
+    fn load_ship_assembly_attaches_equipment_with_socket_alignment_and_retains_fx_glass() {
+        let ship_macro = br#"<macros>
+            <macro name="ship_test_fighter_macro" class="ship_s">
+                <component ref="ship_test_fighter" />
+            </macro>
+        </macros>"#;
+        let ship_comp = br#"<components>
+            <component name="ship_test_fighter">
+                <source geometry="assets/ship_test_data" />
+                <connections>
+                    <connection name="ConnectionHull" tags="part">
+                        <parts>
+                            <part name="part_main">
+                                <lods><lod index="0"><materials><material id="1" ref="p2generic.gen_p2_hulltexture_01"/></materials></lod></lods>
+                            </part>
+                        </parts>
+                    </connection>
+                    <connection name="ConnectionGlass" tags="fx part">
+                        <parts>
+                            <part name="fx_glass">
+                                <lods><lod index="0"><materials><material id="1" ref="p2generic.gen_p2_cockpitglassoutside_01"/></materials></lod></lods>
+                            </part>
+                        </parts>
+                    </connection>
+                    <connection name="ConnectionGlassIn" tags="part">
+                        <parts>
+                            <part name="detail_s_glass_inside">
+                                <lods><lod index="0"><materials><material id="1" ref="p2generic.gen_p2_cockpitglassinside_01"/></materials></lod></lods>
+                            </part>
+                        </parts>
+                    </connection>
+                    <connection name="ConnectionRotator" tags="part">
+                        <offset><position x="10.0" y="0.0" z="0.0"/></offset>
+                        <parts><part name="detail_xl_rotator_r"/></parts>
+                    </connection>
+                    <connection name="con_engine_01" parent="detail_xl_rotator_r" tags="engine">
+                        <offset><position x="5.0" y="0.0" z="-2.0"/></offset>
+                    </connection>
+                    <connection name="con_cockpit" tags="cockpit">
+                        <offset><position x="0.0" y="10.0" z="0.0"/></offset>
+                    </connection>
+                </connections>
+            </component>
+        </components>"#;
+        let engine_macro = br#"<macros>
+            <macro name="engine_test_macro" class="engine">
+                <component ref="engine_test" />
+            </macro>
+        </macros>"#;
+        let engine_comp = br#"<components>
+            <component name="engine_test">
+                <source geometry="assets/engine_test_data" />
+                <connections>
+                    <connection name="conn_engine01" tags="engine component"/>
+                    <connection name="Connection01" tags="part">
+                        <parts>
+                            <part name="part_main"><lods><lod index="0"/></lods></part>
+                        </parts>
+                    </connection>
+                </connections>
+            </component>
+        </components>"#;
+        let bridge_macro = br#"<macros>
+            <macro name="bridge_test_macro" class="cockpit">
+                <component ref="bridge_test" />
+            </macro>
+        </macros>"#;
+        let bridge_comp = br#"<components>
+            <component name="bridge_test">
+                <source geometry="assets/bridge_test_data" />
+                <connections>
+                    <connection name="con_cockpit" tags="cockpit component">
+                        <offset><position x="0.0" y="2.0" z="0.0"/></offset>
+                    </connection>
+                    <connection name="Connection01" tags="part">
+                        <parts>
+                            <part name="part_window"><lods><lod index="0"/></lods></part>
+                        </parts>
+                    </connection>
+                </connections>
+            </component>
+        </components>"#;
+
+        let hull_xmf =
+            build_simple_triangle_xmf([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]], false);
+        let glass_xmf =
+            build_simple_triangle_xmf([[0.0, 3.0, 0.0], [1.0, 3.0, 0.0], [0.0, 4.0, 0.0]], false);
+        let inside_xmf = build_simple_triangle_xmf(
+            [[0.0, 99.0, 0.0], [1.0, 99.0, 0.0], [0.0, 98.0, 0.0]],
+            false,
+        );
+        let engine_xmf =
+            build_simple_triangle_xmf([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -3.0]], false);
+        let bridge_xmf =
+            build_simple_triangle_xmf([[0.0, 2.0, 0.0], [1.0, 2.0, 0.0], [0.0, 3.0, 0.0]], false);
+
+        let macros_xml = br#"<index>
+            <entry name="ship_test_fighter_macro" value="assets/ship_test_fighter_macro"/>
+            <entry name="engine_test_macro" value="assets/engine_test_macro"/>
+            <entry name="bridge_test_macro" value="assets/bridge_test_macro"/>
+        </index>"#;
+        let comps_xml = br#"<index>
+            <entry name="ship_test_fighter" value="assets/ship_test_fighter"/>
+            <entry name="engine_test" value="assets/engine_test"/>
+            <entry name="bridge_test" value="assets/bridge_test"/>
+        </index>"#;
+
+        let dir = tempfile::tempdir().unwrap();
+        write_cat_dat(
+            dir.path(),
+            "01.cat",
+            "01.dat",
+            &[
+                ("index/macros.xml", macros_xml.as_slice()),
+                ("index/components.xml", comps_xml.as_slice()),
+                ("assets/ship_test_fighter_macro.xml", ship_macro.as_slice()),
+                ("assets/ship_test_fighter.xml", ship_comp.as_slice()),
+                ("assets/engine_test_macro.xml", engine_macro.as_slice()),
+                ("assets/engine_test.xml", engine_comp.as_slice()),
+                ("assets/bridge_test_macro.xml", bridge_macro.as_slice()),
+                ("assets/bridge_test.xml", bridge_comp.as_slice()),
+                ("assets/ship_test_data/part_main-lod0.xmf", &hull_xmf),
+                ("assets/ship_test_data/fx_glass-lod0.xmf", &glass_xmf),
+                (
+                    "assets/ship_test_data/detail_s_glass_inside-lod0.xmf",
+                    &inside_xmf,
+                ),
+                ("assets/engine_test_data/part_main-lod0.xmf", &engine_xmf),
+                ("assets/bridge_test_data/part_window-lod0.xmf", &bridge_xmf),
+            ],
+        );
+
+        let mut loader = ModelLoader::new(dir.path(), None, None);
+        let attachments = vec![
+            ShipModuleAttachment {
+                parent_connection: "con_engine_01".into(),
+                macro_name: "engine_test_macro".into(),
+                child_connection: "conn_engine01".into(),
+            },
+            ShipModuleAttachment {
+                parent_connection: "con_cockpit".into(),
+                macro_name: "bridge_test_macro".into(),
+                child_connection: "con_cockpit".into(),
+            },
+        ];
+        let mesh = loader
+            .load_ship_assembly(&["ship_test_fighter_macro".into()], &attachments)
+            .unwrap();
+
+        // 4 triangles total: hull + fx_glass + engine + bridge (inside_xmf skipped due to exterior fx_glass).
+        assert_eq!(mesh.vertices.len(), 12);
+        // Engine attaches at rotator(10,0,0) + con_engine_01(5,0,-2) = (15,0,-2), extending to x=16, z=-5.
+        assert!((mesh.bounds_max[0] - 16.0).abs() < 1e-3);
+        assert!((mesh.bounds_min[2] - (-5.0)).abs() < 1e-3);
+        // Bridge socket con_cockpit at child y=2 aligns to parent y=10 => bridge y=[2..3] lands at y=[10..11] (NOT y=12..13, and inside_xmf y=99 was skipped).
+        assert!((mesh.bounds_max[1] - 11.0).abs() < 1e-3);
     }
 }

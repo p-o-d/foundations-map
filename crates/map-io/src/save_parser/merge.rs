@@ -96,6 +96,7 @@ pub fn merge(
             let display_name_ref = r.display_name_ref;
             let production_module_macros = r.production_module_macros;
             let station_modules = r.station_modules;
+            let ship_modules = r.ship_modules;
             let (is_wharf, is_shipyard, is_trade, is_defence) =
                 (r.is_wharf, r.is_shipyard, r.is_trade, r.is_defence);
             // Add the enclosing zone's sector-relative position (km) ONLY when
@@ -144,6 +145,9 @@ pub fn merge(
             }
             if !station_modules.is_empty() {
                 world.station_modules.insert(entity_id, station_modules);
+            }
+            if !ship_modules.is_empty() {
+                world.ship_modules.insert(entity_id, ship_modules);
             }
             if !r.is_wreck {
                 if is_wharf {
@@ -205,6 +209,7 @@ mod tests {
                 display_name_ref: None,
                 production_module_macros: vec![],
                 station_modules: vec![],
+                ship_modules: vec![],
                 is_wharf: false,
                 is_shipyard: false,
                 is_trade: false,
@@ -228,6 +233,7 @@ mod tests {
                 display_name_ref: None,
                 production_module_macros: vec![],
                 station_modules: vec![],
+                ship_modules: vec![],
                 is_wharf: false,
                 is_shipyard: false,
                 is_trade: false,
@@ -268,6 +274,7 @@ mod tests {
             display_name_ref: None,
             production_module_macros: vec![],
             station_modules: vec![],
+            ship_modules: vec![],
             is_wharf: false,
             is_shipyard: false,
             is_trade: false,
@@ -301,6 +308,7 @@ mod tests {
             display_name_ref: None,
             production_module_macros: vec![],
             station_modules: vec![],
+            ship_modules: vec![],
             is_wharf: false,
             is_shipyard: false,
             is_trade: false,
@@ -340,6 +348,7 @@ mod tests {
             display_name_ref: None,
             production_module_macros: vec![],
             station_modules: vec![],
+            ship_modules: vec![],
             is_wharf: false,
             is_shipyard: false,
             is_trade: false,
@@ -380,6 +389,7 @@ mod tests {
                 "prod_gen_microchips_macro".into(),
             ],
             station_modules: vec![],
+            ship_modules: vec![],
             is_wharf: false,
             is_shipyard: false,
             is_trade: false,
@@ -423,6 +433,7 @@ mod tests {
                 display_name_ref: None,
                 production_module_macros: vec![],
                 station_modules: vec![],
+                ship_modules: vec![],
                 is_wharf: true,
                 is_shipyard: false,
                 is_trade: false,
@@ -446,6 +457,7 @@ mod tests {
                 display_name_ref: None,
                 production_module_macros: vec![],
                 station_modules: vec![],
+                ship_modules: vec![],
                 is_wharf: false,
                 is_shipyard: true,
                 is_trade: false,
@@ -484,6 +496,7 @@ mod tests {
                 display_name_ref: None,
                 production_module_macros: vec![],
                 station_modules: vec![],
+                ship_modules: vec![],
                 is_wharf: false,
                 is_shipyard: false,
                 is_trade: false,
@@ -507,6 +520,7 @@ mod tests {
                 display_name_ref: None,
                 production_module_macros: vec![],
                 station_modules: vec![],
+                ship_modules: vec![],
                 is_wharf: false,
                 is_shipyard: false,
                 is_trade: false,
@@ -543,6 +557,7 @@ mod tests {
             display_name_ref: Some("{20101,122701}".into()),
             production_module_macros: vec![],
             station_modules: vec![],
+            ship_modules: vec![],
             is_wharf: false,
             is_shipyard: false,
             is_trade: false,
@@ -590,6 +605,7 @@ mod tests {
                 display_name_ref: None,
                 production_module_macros: vec![],
                 station_modules: vec![],
+                ship_modules: vec![],
                 is_wharf: false,
                 is_shipyard: false,
                 is_trade: false,
@@ -614,6 +630,7 @@ mod tests {
                 display_name_ref: None,
                 production_module_macros: vec![],
                 station_modules: vec![],
+                ship_modules: vec![],
                 is_wharf: false,
                 is_shipyard: false,
                 is_trade: false,
@@ -658,6 +675,7 @@ mod tests {
                 display_name_ref: None,
                 production_module_macros: vec![],
                 station_modules: vec![],
+                ship_modules: vec![],
                 is_wharf: true,
                 is_shipyard: true,
                 is_trade: true,
@@ -681,6 +699,7 @@ mod tests {
                 display_name_ref: None,
                 production_module_macros: vec![],
                 station_modules: vec![],
+                ship_modules: vec![],
                 is_wharf: false,
                 is_shipyard: false,
                 is_trade: false,
@@ -704,6 +723,7 @@ mod tests {
                 display_name_ref: None,
                 production_module_macros: vec![],
                 station_modules: vec![],
+                ship_modules: vec![],
                 is_wharf: false,
                 is_shipyard: false,
                 is_trade: false,

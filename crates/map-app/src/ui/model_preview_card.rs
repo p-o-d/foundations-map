@@ -148,10 +148,11 @@ pub fn show(
     };
 
     manager.sync_selection(info.selection);
-    let state = manager.lookup_or_request_with_modules(
+    let state = manager.lookup_or_request_full(
         &info.macro_key,
         &info.macro_candidates,
         &info.station_modules,
+        &info.ship_modules,
         !manager.collapsed,
     );
     let is_ready = matches!(state, PreviewState::Ready { .. });

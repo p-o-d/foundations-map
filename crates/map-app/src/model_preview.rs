@@ -20,7 +20,9 @@ use glam::Vec3;
 use map_domain::ids::{ObjectId, SectorId};
 use map_domain::objects::{StaticObject, StaticObjectKind};
 use map_domain::universe::{Sector, Universe};
-use map_domain::world::{EntityId, LiveObjectKind, StationModulePlacement, World};
+use map_domain::world::{
+    EntityId, LiveObjectKind, ShipModuleAttachment, StationModulePlacement, World,
+};
 use map_io::model_loader::{ModelLoader, ModelMesh};
 
 use crate::renderer::preview_gpu::{PreviewCamera, PreviewMeshData, PreviewVertex};
@@ -69,7 +71,47 @@ pub struct SelectedObjectInfo {
     pub is_wreck: bool,
     pub macro_candidates: Vec<String>,
     pub station_modules: Vec<StationModulePlacement>,
+    pub ship_modules: Vec<ShipModuleAttachment>,
     pub macro_key: String,
+}
+
+/// Deterministic cache key for a ship hull + installed equipment loadout so two
+/// ships with identical hull and modules share one cached mesh while ships with
+/// different weapons/engines/turrets/shields get distinct previews.
+pub fn ship_assembly_cache_key(candidates: &[String], modules: &[ShipModuleAttachment]) -> String {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    };
+    let base_key = canonical_macro_key(candidates);
+    mix(base_key.as_bytes());
+    mix(&[0xFE]);
+    mix(&(modules.len() as u64).to_le_bytes());
+    let mut sorted: Vec<(&str, &str, &str)> = modules
+        .iter()
+        .map(|m| {
+            (
+                m.parent_connection.as_str(),
+                m.macro_name.as_str(),
+                m.child_connection.as_str(),
+            )
+        })
+        .collect();
+    sorted.sort_unstable();
+    for (pconn, mac, cconn) in sorted {
+        mix(pconn.as_bytes());
+        mix(&[0xFD]);
+        mix(mac.as_bytes());
+        mix(&[0xFC]);
+        mix(cconn.as_bytes());
+        mix(&[0xFF]);
+    }
+    format!("ship:{base_key}:{hash:016x}:{}", modules.len())
 }
 
 /// Deterministic cache key for a multi-module station assembly layout so two
@@ -247,13 +289,21 @@ pub fn resolve_selected_object(
             faction_color
         };
         let macro_candidates = macro_candidates_for_entity(world, eid);
-        let station_modules = if matches!(world.kinds.get(&eid), Some(LiveObjectKind::Station)) {
+        let is_station = matches!(world.kinds.get(&eid), Some(LiveObjectKind::Station));
+        let station_modules = if is_station {
             world.station_modules_of(eid).to_vec()
+        } else {
+            Vec::new()
+        };
+        let ship_modules = if !is_station {
+            world.ship_modules_of(eid).to_vec()
         } else {
             Vec::new()
         };
         let macro_key = if !station_modules.is_empty() {
             station_assembly_cache_key(&station_modules)
+        } else if !ship_modules.is_empty() {
+            ship_assembly_cache_key(&macro_candidates, &ship_modules)
         } else {
             canonical_macro_key(&macro_candidates)
         };
@@ -266,6 +316,7 @@ pub fn resolve_selected_object(
             is_wreck,
             macro_candidates,
             station_modules,
+            ship_modules,
             macro_key,
         });
     }
@@ -310,6 +361,7 @@ pub fn resolve_selected_object(
             is_wreck: false,
             macro_candidates,
             station_modules: Vec::new(),
+            ship_modules: Vec::new(),
             macro_key,
         });
     }
@@ -512,6 +564,7 @@ struct LoadRequest {
     macro_key: String,
     candidates: Vec<String>,
     station_modules: Vec<StationModulePlacement>,
+    ship_modules: Vec<ShipModuleAttachment>,
 }
 
 struct PendingSlot {
@@ -536,6 +589,7 @@ type FullLoaderCallback = Box<
             &PreviewConfig,
             &[String],
             &[StationModulePlacement],
+            &[ShipModuleAttachment],
         ) -> Result<PreviewMeshData, String>
         + Send
         + 'static,
@@ -548,26 +602,33 @@ type LoaderCallback = Box<
 
 fn make_default_loader() -> FullLoaderCallback {
     let mut loader_slot: Option<(u64, ModelLoader)> = None;
-    Box::new(move |config_gen, config, candidates, station_modules| {
-        let needs_rebuild = loader_slot.as_ref().is_none_or(|(g, _)| *g != config_gen);
-        if needs_rebuild {
-            let loader = ModelLoader::new(
-                &config.game_dir,
-                config.profile_dir.as_deref(),
-                config.active_extensions.as_deref(),
-            );
-            loader_slot = Some((config_gen, loader));
-        }
-        let (_, loader) = loader_slot
-            .as_mut()
-            .expect("model loader initialized for current config generation");
-        let res = if !station_modules.is_empty() {
-            loader.load_station_assembly(station_modules, candidates)
-        } else {
-            loader.load_model_for_macros(candidates)
-        };
-        res.map(model_mesh_to_preview)
-    })
+    Box::new(
+        move |config_gen, config, candidates, station_modules, ship_modules| {
+            let needs_rebuild = loader_slot.as_ref().is_none_or(|(g, _)| *g != config_gen);
+            if needs_rebuild {
+                let loader = ModelLoader::new(
+                    &config.game_dir,
+                    config.profile_dir.as_deref(),
+                    config.active_extensions.as_deref(),
+                );
+                loader_slot = Some((config_gen, loader));
+            }
+            let (_, loader) = loader_slot
+                .as_mut()
+                .expect("model loader initialized for current config generation");
+            let is_ship_macro = candidates
+                .iter()
+                .any(|c| c.trim().to_ascii_lowercase().starts_with("ship_"));
+            let res = if !station_modules.is_empty() {
+                loader.load_station_assembly(station_modules, candidates)
+            } else if !ship_modules.is_empty() || is_ship_macro {
+                loader.load_ship_assembly(candidates, ship_modules)
+            } else {
+                loader.load_model_for_macros(candidates)
+            };
+            res.map(model_mesh_to_preview)
+        },
+    )
 }
 
 // ── ModelPreviewManager ─────────────────────────────────────────────────────
@@ -654,7 +715,9 @@ impl ModelPreviewManager {
         Self::with_full_loader(
             egui_ctx,
             config,
-            Box::new(move |g, c, candidates, _modules| (loader_fn)(g, c, candidates)),
+            Box::new(move |g, c, candidates, _station_modules, _ship_modules| {
+                (loader_fn)(g, c, candidates)
+            }),
             max_mesh_entries,
             max_mesh_bytes,
             max_negative_entries,
@@ -925,6 +988,19 @@ impl ModelPreviewManager {
         station_modules: &[StationModulePlacement],
         allow_dispatch: bool,
     ) -> PreviewState {
+        self.lookup_or_request_full(macro_key, candidates, station_modules, &[], allow_dispatch)
+    }
+
+    /// Non-blocking state lookup (and optional background load dispatch) supporting
+    /// single-macro candidates, multi-module station assemblies, and equipped ships.
+    pub fn lookup_or_request_full(
+        &mut self,
+        macro_key: &str,
+        candidates: &[String],
+        station_modules: &[StationModulePlacement],
+        ship_modules: &[ShipModuleAttachment],
+        allow_dispatch: bool,
+    ) -> PreviewState {
         self.poll_responses();
 
         if macro_key.is_empty() || (candidates.is_empty() && station_modules.is_empty()) {
@@ -961,6 +1037,7 @@ impl ModelPreviewManager {
                 macro_key: macro_key.to_string(),
                 candidates: candidates.to_vec(),
                 station_modules: station_modules.to_vec(),
+                ship_modules: ship_modules.to_vec(),
             };
             let mut guard = match self.pending_slot.0.lock() {
                 Ok(g) => g,
@@ -1014,6 +1091,7 @@ impl ModelPreviewManager {
                         &req.config,
                         &req.candidates,
                         &req.station_modules,
+                        &req.ship_modules,
                     ) {
                         Ok(mesh) if !mesh.vertices.is_empty() && !mesh.indices.is_empty() => {
                             ModelLoadOutcome::Loaded(Arc::new(mesh))
@@ -1735,7 +1813,7 @@ mod tests {
         let mut mgr = ModelPreviewManager::with_full_loader(
             None,
             Some(dummy_config()),
-            Box::new(move |_, _, _, modules| {
+            Box::new(move |_, _, _, modules, _ship_modules| {
                 received_clone.store(modules.len(), Ordering::SeqCst);
                 Ok(make_mesh(6))
             }),
@@ -1764,6 +1842,95 @@ mod tests {
             )
         }));
         assert_eq!(received_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn ship_modules_generate_order_independent_cache_key_and_dispatch_to_worker() {
+        let mut world = World::new();
+        let eid = 0x5555u64;
+        world.insert_entity(
+            eid,
+            "ship_arg_s_fighter_01_a_macro".into(),
+            LiveObjectKind::ShipSmall,
+            None,
+            Vec3::ZERO,
+            SectorId(1),
+            None,
+            None,
+        );
+        let mods_a = vec![
+            ShipModuleAttachment {
+                parent_connection: "con_primaryweapon_01".into(),
+                macro_name: "weapon_gen_s_laser_01_mk2_macro".into(),
+                child_connection: "weaponcon_01".into(),
+            },
+            ShipModuleAttachment {
+                parent_connection: "con_engine_01".into(),
+                macro_name: "engine_xen_s_combat_01_mk1_macro".into(),
+                child_connection: "conn_engine01".into(),
+            },
+        ];
+        let mods_a_reordered = vec![mods_a[1].clone(), mods_a[0].clone()];
+        let mods_b = vec![ShipModuleAttachment {
+            parent_connection: "con_primaryweapon_01".into(),
+            macro_name: "weapon_gen_s_plasma_01_mk2_macro".into(),
+            child_connection: "weaponcon_01".into(),
+        }];
+
+        let candidates = vec!["ship_arg_s_fighter_01_a_macro".to_string()];
+        assert_eq!(
+            ship_assembly_cache_key(&candidates, &mods_a),
+            ship_assembly_cache_key(&candidates, &mods_a_reordered),
+            "reordered identical ship loadouts must share one cache key"
+        );
+        assert_ne!(
+            ship_assembly_cache_key(&candidates, &mods_a),
+            ship_assembly_cache_key(&candidates, &mods_b),
+            "different ship loadouts must not collide in mesh cache"
+        );
+
+        world.ship_modules.insert(eid, mods_a.clone());
+        let universe = Universe::default();
+        let info = resolve_selected_object(None, Some(&world), &universe, None, Some(eid)).unwrap();
+        assert_eq!(info.ship_modules.len(), 2);
+        assert!(info.macro_key.starts_with("ship:"));
+
+        let received = Arc::new(AtomicUsize::new(0));
+        let received_clone = Arc::clone(&received);
+        let mut mgr = ModelPreviewManager::with_full_loader(
+            None,
+            Some(dummy_config()),
+            Box::new(move |_, _, _, _station_mods, ship_mods| {
+                received_clone.store(ship_mods.len(), Ordering::SeqCst);
+                Ok(make_mesh(6))
+            }),
+            4,
+            1024 * 1024,
+            8,
+        );
+        assert!(matches!(
+            mgr.lookup_or_request_full(
+                &info.macro_key,
+                &info.macro_candidates,
+                &info.station_modules,
+                &info.ship_modules,
+                true,
+            ),
+            PreviewState::Loading
+        ));
+        assert!(wait_until(Duration::from_secs(2), || {
+            matches!(
+                mgr.lookup_or_request_full(
+                    &info.macro_key,
+                    &info.macro_candidates,
+                    &info.station_modules,
+                    &info.ship_modules,
+                    true,
+                ),
+                PreviewState::Ready { .. }
+            )
+        }));
+        assert_eq!(received.load(Ordering::SeqCst), 2);
     }
 
     #[test]

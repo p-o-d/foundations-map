@@ -1,7 +1,8 @@
 //! Shared types for the parallel save parser.
 
 use map_domain::world::{
-    EntityId, LiveGateState, LiveObjectKind, StationModulePlacement, TradeOffer,
+    EntityId, LiveGateState, LiveObjectKind, ShipModuleAttachment, StationModulePlacement,
+    TradeOffer,
 };
 use std::ops::Range;
 
@@ -46,6 +47,9 @@ pub struct EntityRecord {
     /// Ordered structural module placements (macro + local position/rotation in metres)
     /// parsed from `<construction><sequence><entry>` for 3D multi-module station previews.
     pub station_modules: Vec<StationModulePlacement>,
+    /// Installed visual ship equipment/module attachments parsed from a live ship's
+    /// direct `<connections>` children for 3D ship previews.
+    pub ship_modules: Vec<ShipModuleAttachment>,
     /// Station carries a wharf build-module (builds S/M ships).
     pub is_wharf: bool,
     /// Station carries a shipyard build-module (builds L/XL ships / carriers).
@@ -115,6 +119,7 @@ mod tests {
             display_name_ref: Some("{20102,1701}".into()),
             production_module_macros: vec![],
             station_modules: vec![],
+            ship_modules: vec![],
             is_wharf: false,
             is_shipyard: false,
             is_trade: false,

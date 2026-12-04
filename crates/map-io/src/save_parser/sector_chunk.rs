@@ -5,7 +5,8 @@
 
 use glam::{EulerRot, Quat, Vec3};
 use map_domain::world::{
-    EntityId, LiveGateState, LiveObjectKind, StationModulePlacement, TradeOffer,
+    EntityId, LiveGateState, LiveObjectKind, ShipModuleAttachment, StationModulePlacement,
+    TradeOffer,
 };
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
@@ -15,6 +16,10 @@ use super::types::{EntityRecord, GateRecord, SectorChunkResult};
 /// Cap on stored structural module placements per station so even massive
 /// player mega-complexes (500+ modules) render completely while staying bounded.
 const MAX_PARSED_STATION_MODULES: usize = 2048;
+
+/// Cap on stored visual equipment/module attachments per ship (even the largest
+/// XL carriers/battleships carry < 150 turrets/shields/engines/weapons/docks).
+const MAX_PARSED_SHIP_MODULES: usize = 256;
 
 /// Parse one sector subtree, returning only live ships/stations. Thin wrapper
 /// over [`parse_sector_chunk_full`] for callers/tests that only inspect entities.
@@ -67,10 +72,17 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                 let tag_name = e.name();
                 match tag_name.as_ref() {
                     "connection" => {
-                        // Gates live directly under sectors/zones (never inside ships/stations).
-                        // Skipping attribute allocation when inside an entity avoids millions of
-                        // temporary Strings on turret/shield/engine/dock `<connection>` tags.
-                        let conn_name = if stack.is_empty() {
+                        // Capture `<connection connection="...">` only where needed:
+                        // 1. Outside entities (`stack.is_empty()`), for zone jumpgates.
+                        // 2. Directly beneath a live ship (`comp_depth == ship.open_depth`),
+                        //    to record installed ship equipment sockets (engines, weapons,
+                        //    turrets, shields, dockareas, bridges) without allocating
+                        //    temporary Strings for deeper nested sub-trees or station parts.
+                        let capture_conn = stack.is_empty()
+                            || stack.last().is_some_and(|p| {
+                                p.kind != LiveObjectKind::Station && comp_depth == p.open_depth
+                            });
+                        let conn_name = if capture_conn {
                             attr_str(e, "connection").map(|s| s.to_lowercase())
                         } else {
                             None
@@ -132,6 +144,11 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                             .filter(|p| p.kind == LiveObjectKind::Station)
                         {
                             apply_station_subcomponent(station, class_ref, e);
+                        } else if let Some(ship) = stack.last_mut().filter(|p| {
+                            p.kind != LiveObjectKind::Station && comp_depth == p.open_depth + 1
+                        }) {
+                            let parent_conn = conn_stack.last().and_then(|c| c.as_deref());
+                            apply_ship_subcomponent(ship, class_ref, parent_conn, e);
                         }
                     }
                     "object" => {
@@ -260,6 +277,11 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                             .filter(|p| p.kind == LiveObjectKind::Station)
                         {
                             apply_station_subcomponent(station, class_ref, e);
+                        } else if let Some(ship) = stack.last_mut().filter(|p| {
+                            p.kind != LiveObjectKind::Station && comp_depth == p.open_depth
+                        }) {
+                            let parent_conn = conn_stack.last().and_then(|c| c.as_deref());
+                            apply_ship_subcomponent(ship, class_ref, parent_conn, e);
                         }
                     }
                     "object" => {
@@ -486,6 +508,7 @@ fn pending_to_record(
         display_name_ref: p.display_name_ref.take(),
         production_module_macros: std::mem::take(&mut p.production_module_macros),
         station_modules: std::mem::take(&mut p.station_modules),
+        ship_modules: std::mem::take(&mut p.ship_modules),
         is_wharf: p.is_wharf,
         is_shipyard: p.is_shipyard,
         is_trade: p.is_trade,
@@ -568,6 +591,53 @@ fn apply_station_subcomponent(station: &mut Pending, class_raw: Option<&str>, e:
     } else if class.eq_ignore_ascii_case("defencemodule") {
         station.is_defence = true;
     }
+}
+
+fn is_visual_ship_module_class(class: &str) -> bool {
+    class.eq_ignore_ascii_case("engine")
+        || class.eq_ignore_ascii_case("weapon")
+        || class.eq_ignore_ascii_case("missilelauncher")
+        || class.eq_ignore_ascii_case("turret")
+        || class.eq_ignore_ascii_case("missileturret")
+        || class.eq_ignore_ascii_case("shieldgenerator")
+        || class.eq_ignore_ascii_case("dockarea")
+        || class.eq_ignore_ascii_case("cockpit")
+        || class.eq_ignore_ascii_case("buildmodule")
+}
+
+fn apply_ship_subcomponent(
+    ship: &mut Pending,
+    class_raw: Option<&str>,
+    parent_conn: Option<&str>,
+    e: &BytesStart<'_>,
+) {
+    if ship.ship_modules.len() >= MAX_PARSED_SHIP_MODULES {
+        return;
+    }
+    let Some(class) = class_raw else {
+        return;
+    };
+    if !is_visual_ship_module_class(class) {
+        return;
+    }
+    let Some(parent_conn) = parent_conn.filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Some(mac) = attr_raw_str(e, "macro") else {
+        return;
+    };
+    let macro_lc = mac.trim().to_ascii_lowercase();
+    if macro_lc.is_empty() || macro_lc.contains("_virtual_") {
+        return;
+    }
+    let child_connection = attr_raw_str(e, "connection")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    ship.ship_modules.push(ShipModuleAttachment {
+        parent_connection: parent_conn.to_string(),
+        macro_name: macro_lc,
+        child_connection,
+    });
 }
 
 fn apply_construction_entry(top: Option<&mut Pending>, e: &BytesStart<'_>) -> Option<String> {
@@ -707,6 +777,7 @@ struct Pending {
     display_name_ref: Option<String>,
     production_module_macros: Vec<String>,
     station_modules: Vec<StationModulePlacement>,
+    ship_modules: Vec<ShipModuleAttachment>,
     is_wharf: bool,
     is_shipyard: bool,
     is_trade: bool,
@@ -852,6 +923,7 @@ fn build_pending_with_class(
         display_name_ref,
         production_module_macros: Vec::new(),
         station_modules: Vec::new(),
+        ship_modules: Vec::new(),
         is_wharf,
         is_shipyard,
         is_trade,
@@ -1742,5 +1814,95 @@ mod tests {
             "defence_spl_disc_01_macro"
         );
         assert_eq!(st.station_modules[2].position, Vec3::ZERO);
+    }
+
+    #[test]
+    fn parses_direct_ship_equipment_modules_and_skips_virtual_and_nested_children() {
+        let xml = br#"
+        <component class="sector" macro="cluster_01_sector001_macro" id="[0x1]">
+          <connections>
+            <connection connection="zones">
+              <component class="zone" macro="zone001_macro" id="[0x2]">
+                <connections>
+                  <connection connection="ships">
+                    <component class="ship_l" macro="ship_arg_l_destroyer_01_a_macro" code="ABC-123" owner="argon" id="[0x500]">
+                      <connections>
+                        <connection connection="con_engine_01">
+                          <component class="engine" macro="engine_arg_l_allround_01_mk1_macro" connection="EngineConnection01" id="[0x501]"/>
+                        </connection>
+                        <connection connection="con_turret_002">
+                          <component class="turret" macro="turret_arg_m_laser_01_mk1_macro" connection="con_laser_turret_01" id="[0x502]">
+                            <connections>
+                              <connection connection="nested_inner">
+                                <component class="weapon" macro="should_not_capture_nested_macro" id="[0x503]"/>
+                              </connection>
+                            </connections>
+                          </component>
+                        </connection>
+                        <connection connection="con_cockpit">
+                          <component class="cockpit" macro="bridge_arg_l_01_macro" connection="con_cockpit" id="[0x504]">
+                            <connections>
+                              <connection connection="entities">
+                                <component class="npc" macro="character_argon_male_01_macro" id="[0x505]"/>
+                              </connection>
+                            </connections>
+                          </component>
+                        </connection>
+                        <connection connection="con_cockpit_virtual">
+                          <component class="cockpit" macro="cockpit_gen_virtual_01_macro" connection="ship" id="[0x506]"/>
+                        </connection>
+                        <connection connection="con_storage01">
+                          <component class="storage" macro="storage_arg_l_destroyer_01_a_macro" connection="shipconnection" id="[0x507]"/>
+                        </connection>
+                        <connection connection="con_dockarea_arg_s_ship_03">
+                          <component class="dockarea" macro="dockarea_arg_s_ship_03_macro" connection="connection01" id="[0x508]"/>
+                        </connection>
+                      </connections>
+                    </component>
+                  </connection>
+                </connections>
+              </component>
+            </connection>
+          </connections>
+        </component>
+        "#;
+
+        let recs = parse_sector_chunk(xml, "cluster_01_sector001_macro");
+        assert_eq!(recs.len(), 1);
+        let ship = &recs[0];
+        assert_eq!(ship.id, 0x500);
+        assert_eq!(ship.ship_modules.len(), 4);
+        assert_eq!(
+            ship.ship_modules[0],
+            ShipModuleAttachment {
+                parent_connection: "con_engine_01".into(),
+                macro_name: "engine_arg_l_allround_01_mk1_macro".into(),
+                child_connection: "engineconnection01".into(),
+            }
+        );
+        assert_eq!(
+            ship.ship_modules[1],
+            ShipModuleAttachment {
+                parent_connection: "con_turret_002".into(),
+                macro_name: "turret_arg_m_laser_01_mk1_macro".into(),
+                child_connection: "con_laser_turret_01".into(),
+            }
+        );
+        assert_eq!(
+            ship.ship_modules[2],
+            ShipModuleAttachment {
+                parent_connection: "con_cockpit".into(),
+                macro_name: "bridge_arg_l_01_macro".into(),
+                child_connection: "con_cockpit".into(),
+            }
+        );
+        assert_eq!(
+            ship.ship_modules[3],
+            ShipModuleAttachment {
+                parent_connection: "con_dockarea_arg_s_ship_03".into(),
+                macro_name: "dockarea_arg_s_ship_03_macro".into(),
+                child_connection: "connection01".into(),
+            }
+        );
     }
 }
