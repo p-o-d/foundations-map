@@ -2,6 +2,7 @@ use egui::{
     Color32, CornerRadius, FontFamily, FontId, Margin, Shadow, Stroke, Style, TextStyle, Vec2,
     Visuals,
 };
+use map_domain::world::DealTier;
 
 // ── Surface elevation ladder (obsidian-slate tactical palette) ───────────────
 /// Deepest space canvas background (2D map void & 3D skybox base).
@@ -194,6 +195,82 @@ pub fn format_credits(amount: i64) -> String {
     }
     out.push_str(" Cr");
     out
+}
+
+/// Format an exact centi-credit (`1/100 Cr`) price cleanly: whole credits when
+/// `price_cents % 100 == 0` (e.g. `"22 Cr"`, `"8,279 Cr"`), otherwise 2 decimal
+/// places with thousands separators on the whole part (e.g. `"11.01 Cr"`,
+/// `"8,807.84 Cr"`). Handles negative values including `i64::MIN` safely.
+pub fn format_credits_exact(price_cents: i64) -> String {
+    let sign = if price_cents < 0 { "-" } else { "" };
+    let abs_cents = price_cents.unsigned_abs();
+    let whole = fmt_thousands(abs_cents / 100);
+    let frac = abs_cents % 100;
+    if frac == 0 {
+        format!("{sign}{whole} Cr")
+    } else {
+        format!("{sign}{whole}.{frac:02} Cr")
+    }
+}
+
+/// Format a signed percentage rounded to the nearest whole percent without
+/// producing `"-0%"` (e.g. `"+38%"`, `"-31%"`, `"0%"`).
+pub fn format_signed_pct_rounded(pct: f64) -> String {
+    let rounded = pct.round() as i64;
+    if rounded > 0 {
+        format!("+{rounded}%")
+    } else if rounded < 0 {
+        format!("{rounded}%")
+    } else {
+        "0%".to_string()
+    }
+}
+
+/// Format a signed percentage to one decimal place without producing `"-0.0%"`
+/// (e.g. `"+37.5%"`, `"-31.2%"`, `"0.0%"`).
+pub fn format_signed_pct_tenths(pct: f64) -> String {
+    let tenths = (pct * 10.0).round() as i64;
+    if tenths == 0 {
+        return "0.0%".to_string();
+    }
+    let sign = if tenths > 0 { "+" } else { "-" };
+    let abs = tenths.unsigned_abs();
+    format!("{sign}{}.{}%", abs / 10, abs % 10)
+}
+
+/// Semantic colour for a player-perspective trade deal tier (WCAG AA+ on
+/// `BG_DARK`, `BG_PANEL`, and `BG_SURFACE`).
+pub fn deal_tier_color(tier: DealTier) -> Color32 {
+    match tier {
+        DealTier::Great => SUCCESS_GREEN,
+        DealTier::Good => GATE_GREEN,
+        DealTier::Average => TEXT_MUTED,
+        DealTier::BelowAverage => WARN_AMBER,
+        DealTier::Poor => DANGER_RED,
+    }
+}
+
+/// Short human-readable label for a trade deal tier.
+pub fn deal_tier_label(tier: DealTier) -> &'static str {
+    match tier {
+        DealTier::Great => "Great",
+        DealTier::Good => "Good",
+        DealTier::Average => "Avg",
+        DealTier::BelowAverage => "Low",
+        DealTier::Poor => "Poor",
+    }
+}
+
+/// Compact directional glyph for a trade deal tier (all glyphs verified present
+/// in the bundled `assets/font.ttf` fallback font).
+pub fn deal_tier_glyph(tier: DealTier) -> &'static str {
+    match tier {
+        DealTier::Great => "▲▲",
+        DealTier::Good => "▲",
+        DealTier::Average => "·",
+        DealTier::BelowAverage => "▼",
+        DealTier::Poor => "▼▼",
+    }
 }
 
 /// Format a non-negative integer with thousands separators.
@@ -474,6 +551,78 @@ mod tests {
         assert_eq!(format_credits(0), "0 Cr");
         assert_eq!(format_credits(1_234_567), "1,234,567 Cr");
         assert_eq!(format_credits(-40_000), "-40,000 Cr");
+    }
+
+    #[test]
+    fn format_credits_exact_handles_whole_fractional_and_negative_cents() {
+        assert_eq!(format_credits_exact(0), "0 Cr");
+        assert_eq!(format_credits_exact(2_200), "22 Cr");
+        assert_eq!(format_credits_exact(827_900), "8,279 Cr");
+        assert_eq!(format_credits_exact(1_101), "11.01 Cr");
+        assert_eq!(format_credits_exact(880_784), "8,807.84 Cr");
+        assert_eq!(format_credits_exact(5), "0.05 Cr");
+        assert_eq!(format_credits_exact(50), "0.50 Cr");
+        assert_eq!(format_credits_exact(-2_200), "-22 Cr");
+        assert_eq!(format_credits_exact(-1_101), "-11.01 Cr");
+        assert_eq!(format_credits_exact(-5), "-0.05 Cr");
+        assert_eq!(
+            format_credits_exact(i64::MIN),
+            "-92,233,720,368,547,758.08 Cr"
+        );
+    }
+
+    #[test]
+    fn format_signed_pct_avoids_negative_zero() {
+        assert_eq!(format_signed_pct_rounded(37.5), "+38%");
+        assert_eq!(format_signed_pct_rounded(-31.2), "-31%");
+        assert_eq!(format_signed_pct_rounded(0.0), "0%");
+        assert_eq!(format_signed_pct_rounded(-0.4), "0%");
+        assert_eq!(format_signed_pct_rounded(0.4), "0%");
+
+        assert_eq!(format_signed_pct_tenths(37.5), "+37.5%");
+        assert_eq!(format_signed_pct_tenths(-31.24), "-31.2%");
+        assert_eq!(format_signed_pct_tenths(0.0), "0.0%");
+        assert_eq!(format_signed_pct_tenths(-0.04), "0.0%");
+    }
+
+    #[test]
+    fn deal_tier_helpers_and_verdict_glyphs_are_valid() {
+        assert_eq!(deal_tier_color(DealTier::Great), SUCCESS_GREEN);
+        assert_eq!(deal_tier_color(DealTier::Good), GATE_GREEN);
+        assert_eq!(deal_tier_color(DealTier::Average), TEXT_MUTED);
+        assert_eq!(deal_tier_color(DealTier::BelowAverage), WARN_AMBER);
+        assert_eq!(deal_tier_color(DealTier::Poor), DANGER_RED);
+
+        assert_eq!(deal_tier_label(DealTier::Great), "Great");
+        assert_eq!(deal_tier_label(DealTier::Good), "Good");
+        assert_eq!(deal_tier_label(DealTier::Average), "Avg");
+        assert_eq!(deal_tier_label(DealTier::BelowAverage), "Low");
+        assert_eq!(deal_tier_label(DealTier::Poor), "Poor");
+
+        // Verify all verdict glyphs resolve to real glyphs (non-zero width, no tofu)
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font = FontId::proportional(10.5);
+            for tier in [
+                DealTier::Great,
+                DealTier::Good,
+                DealTier::Average,
+                DealTier::BelowAverage,
+                DealTier::Poor,
+            ] {
+                let text = format!("{} {}", deal_tier_glyph(tier), deal_tier_label(tier));
+                assert!(text.contains(deal_tier_label(tier)));
+                for ch in text.chars() {
+                    let w = ui.fonts_mut(|f| f.glyph_width(&font, ch));
+                    assert!(
+                        w.is_finite() && w > 0.0,
+                        "glyph '{ch}' in '{text}' has invalid width {w}"
+                    );
+                }
+            }
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

@@ -4,9 +4,11 @@ use egui::{Color32, CornerRadius, Margin, Sense, Stroke, Vec2};
 use map_domain::ids::{FactionId, ObjectId, SectorId};
 use map_domain::objects::StaticObjectKind;
 use map_domain::resources::{ResourceTier, combine_resources};
-use map_domain::universe::{GateType, Sector, Universe};
+use map_domain::universe::{GateType, Sector, Universe, WarePrice};
 use map_domain::view::ViewMode;
-use map_domain::world::{EntityId, LiveObjectKind, TradeDirection, TradeOffer, World};
+use map_domain::world::{
+    DealEvaluation, DealTier, EntityId, LiveObjectKind, TradeDirection, TradeOffer, World,
+};
 
 use crate::renderer::atlas::{
     IconId, classify_live_entity, classify_static, live_kind_label, static_kind_label,
@@ -1306,30 +1308,94 @@ fn fmt_thousands(n: i64) -> String {
     format!("{sign}{}", theme::fmt_thousands(n.unsigned_abs()))
 }
 
-fn render_trade_section(ui: &mut egui::Ui, offers: &[TradeOffer], universe: &Universe) {
-    let mut buys: Vec<&TradeOffer> = offers
-        .iter()
-        .filter(|o| o.direction == TradeDirection::Buy)
-        .collect();
-    let mut sells: Vec<&TradeOffer> = offers
-        .iter()
-        .filter(|o| o.direction == TradeDirection::Sell)
-        .collect();
-    let name_for =
-        |o: &TradeOffer| -> String { crate::colors::resolve_ware_name(universe, &o.ware_id) };
-    buys.sort_by_cached_key(|o| name_for(o));
-    sells.sort_by_cached_key(|o| name_for(o));
+struct PreparedTradeOffer<'a> {
+    offer: &'a TradeOffer,
+    ware_name: String,
+    ware_price: Option<WarePrice>,
+    eval: Option<DealEvaluation>,
+}
 
-    render_offer_group(ui, "BUYS", theme::SUCCESS_GREEN, &buys, &name_for);
-    render_offer_group(ui, "SELLS", theme::WARN_AMBER, &sells, &name_for);
+fn lookup_ware_price(universe: &Universe, ware_id: &str) -> Option<WarePrice> {
+    universe
+        .ware_prices
+        .get(ware_id)
+        .or_else(|| universe.ware_prices.get(&ware_id.to_lowercase()))
+        .copied()
+}
+
+/// Filter offers by direction, resolve display names & deal evaluations, and sort
+/// so the best commercial deals for the player float to the top.
+fn prepare_trade_offers<'a>(
+    offers: &'a [TradeOffer],
+    direction: TradeDirection,
+    universe: &Universe,
+) -> Vec<PreparedTradeOffer<'a>> {
+    let mut list: Vec<PreparedTradeOffer<'a>> = offers
+        .iter()
+        .filter(|o| o.direction == direction)
+        .map(|o| {
+            let ware_name = crate::colors::resolve_ware_name(universe, &o.ware_id);
+            let ware_price = lookup_ware_price(universe, &o.ware_id);
+            let eval = ware_price.and_then(|wp| o.evaluate(wp));
+            PreparedTradeOffer {
+                offer: o,
+                ware_name,
+                ware_price,
+                eval,
+            }
+        })
+        .collect();
+
+    list.sort_by(|a, b| match (a.eval, b.eval) {
+        (Some(ea), Some(eb)) => eb
+            .deal_score
+            .total_cmp(&ea.deal_score)
+            .then_with(|| eb.profit_pct.total_cmp(&ea.profit_pct))
+            .then_with(|| a.ware_name.cmp(&b.ware_name))
+            .then_with(|| a.offer.is_supply.cmp(&b.offer.is_supply)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a
+            .ware_name
+            .cmp(&b.ware_name)
+            .then_with(|| a.offer.is_supply.cmp(&b.offer.is_supply)),
+    });
+
+    list
+}
+
+fn deal_verdict_sentence(direction: TradeDirection, tier: DealTier) -> &'static str {
+    match (direction, tier) {
+        (TradeDirection::Buy, DealTier::Great) => "Great sell — station pays well above average",
+        (TradeDirection::Buy, DealTier::Good) => "Good sell — station pays above average",
+        (TradeDirection::Buy, DealTier::Average) => "Average sell — near galaxy average price",
+        (TradeDirection::Buy, DealTier::BelowAverage) => {
+            "Below-avg sell — station pays below average"
+        }
+        (TradeDirection::Buy, DealTier::Poor) => "Poor sell — station pays well below average",
+        (TradeDirection::Sell, DealTier::Great) => "Great buy — station sells well below average",
+        (TradeDirection::Sell, DealTier::Good) => "Good buy — station sells below average",
+        (TradeDirection::Sell, DealTier::Average) => "Average buy — near galaxy average price",
+        (TradeDirection::Sell, DealTier::BelowAverage) => {
+            "Below-avg buy — station sells above average"
+        }
+        (TradeDirection::Sell, DealTier::Poor) => "Poor buy — station sells well above average",
+    }
+}
+
+fn render_trade_section(ui: &mut egui::Ui, offers: &[TradeOffer], universe: &Universe) {
+    let buys = prepare_trade_offers(offers, TradeDirection::Buy, universe);
+    let sells = prepare_trade_offers(offers, TradeDirection::Sell, universe);
+
+    render_offer_group(ui, "BUYS", theme::SUCCESS_GREEN, &buys);
+    render_offer_group(ui, "SELLS", theme::WARN_AMBER, &sells);
 }
 
 fn render_offer_group(
     ui: &mut egui::Ui,
     label: &str,
     accent: Color32,
-    offers: &[&TradeOffer],
-    name_for: &dyn Fn(&TradeOffer) -> String,
+    offers: &[PreparedTradeOffer<'_>],
 ) {
     if offers.is_empty() {
         return;
@@ -1343,64 +1409,275 @@ fn render_offer_group(
     .id_salt(format!("trade-group-{label}"))
     .default_open(true)
     .show(ui, |ui| {
-        for o in offers {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(name_for(o))
-                            .size(11.5)
-                            .color(theme::TEXT_PRIMARY),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(theme::format_credits(o.price))
-                                .size(11.0)
-                                .monospace()
-                                .color(accent),
-                        );
-                    });
-                });
-                // Compact stock bar + ratio
-                let frac = if o.desired > 0 {
-                    (o.amount as f32 / o.desired as f32).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                ui.horizontal(|ui| {
-                    let bar_w = (ui.available_width() - 95.0).max(40.0);
-                    let (bar_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(bar_w, 4.0), Sense::hover());
-                    ui.painter()
-                        .rect_filled(bar_rect, CornerRadius::same(2), theme::BG_DARK);
-                    if frac > 0.0 {
-                        let fill_rect = egui::Rect::from_min_size(
-                            bar_rect.min,
-                            Vec2::new(bar_rect.width() * frac, bar_rect.height()),
-                        );
-                        ui.painter().rect_filled(
-                            fill_rect,
-                            CornerRadius::same(2),
-                            theme::with_alpha(accent, 195),
-                        );
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} / {}",
-                                fmt_thousands(o.amount),
-                                fmt_thousands(o.desired)
-                            ))
-                            .size(10.0)
-                            .monospace()
-                            .color(theme::TEXT_MUTED),
-                        );
-                    });
-                });
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for (idx, item) in offers.iter().enumerate() {
+            ui.push_id((label, idx), |ui| {
+                render_offer_row(ui, item);
             });
-            ui.add_space(3.0);
         }
     });
+}
+
+fn render_offer_row(ui: &mut egui::Ui, item: &PreparedTradeOffer<'_>) {
+    let o = item.offer;
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let frame = egui::Frame::new()
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(6, 4))
+        .show(ui, |ui| {
+            let row_w = ui.available_width().max(1.0);
+            ui.set_width(row_w);
+            ui.spacing_mut().item_spacing.y = 2.0;
+
+            // Line 1: Ware name (+ optional SUP tag) on left, Unit Price + % Pill on right.
+            // Lay out right-to-left first so the price & pill never clip at 260px panel width.
+            ui.allocate_ui_with_layout(
+                Vec2::new(row_w, 18.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+
+                    if let Some(eval) = item.eval {
+                        let tier_col = theme::deal_tier_color(eval.tier);
+                        let pct_txt = theme::format_signed_pct_rounded(eval.price_delta_pct);
+                        egui::Frame::new()
+                            .fill(theme::with_alpha(tier_col, 28))
+                            .stroke(Stroke::new(1.0, theme::with_alpha(tier_col, 95)))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(4, 1))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(pct_txt)
+                                            .size(9.5)
+                                            .monospace()
+                                            .strong()
+                                            .color(tier_col),
+                                    )
+                                    .selectable(false),
+                                );
+                            });
+                    }
+
+                    let price_col = item
+                        .eval
+                        .map(|e| theme::deal_tier_color(e.tier))
+                        .unwrap_or(theme::TEXT_PRIMARY);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(theme::format_credits(o.price_cr_rounded()))
+                                .size(11.0)
+                                .monospace()
+                                .strong()
+                                .color(price_col),
+                        )
+                        .selectable(false),
+                    );
+
+                    let left_w = ui.available_width().max(0.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_w, 18.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let sup_reserve = if o.is_supply { 30.0 } else { 0.0 };
+                            let name_max_w = (ui.available_width() - sup_reserve).max(16.0);
+                            let name_galley = theme::layout_truncated_text(
+                                ui.painter(),
+                                &item.ware_name,
+                                egui::FontId::proportional(11.5),
+                                theme::TEXT_PRIMARY,
+                                name_max_w,
+                            );
+                            ui.add(egui::Label::new(name_galley).selectable(false));
+
+                            if o.is_supply {
+                                egui::Frame::new()
+                                    .fill(theme::with_alpha(theme::TEXT_MUTED, 24))
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        theme::with_alpha(theme::TEXT_MUTED, 80),
+                                    ))
+                                    .corner_radius(CornerRadius::same(3))
+                                    .inner_margin(Margin::symmetric(3, 0))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new("SUP")
+                                                    .size(8.5)
+                                                    .monospace()
+                                                    .strong()
+                                                    .color(theme::TEXT_MUTED),
+                                            )
+                                            .selectable(false),
+                                        );
+                                    });
+                            }
+                        },
+                    );
+                },
+            );
+
+            // Line 2: Single clear quantity on left, compact player verdict on right.
+            ui.allocate_ui_with_layout(
+                Vec2::new(row_w, 15.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                    if let Some(eval) = item.eval {
+                        let verdict = format!(
+                            "{} {}",
+                            theme::deal_tier_glyph(eval.tier),
+                            theme::deal_tier_label(eval.tier),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(verdict)
+                                    .size(10.0)
+                                    .strong()
+                                    .color(theme::deal_tier_color(eval.tier)),
+                            )
+                            .selectable(false),
+                        );
+                    }
+
+                    let qty_left_w = ui.available_width().max(0.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(qty_left_w, 15.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            let qty_txt = match o.direction {
+                                TradeDirection::Buy => {
+                                    format!("{} req", fmt_thousands(o.amount))
+                                }
+                                TradeDirection::Sell => {
+                                    format!("{} avail", fmt_thousands(o.amount))
+                                }
+                            };
+                            let qty_galley = theme::layout_truncated_text(
+                                ui.painter(),
+                                &qty_txt,
+                                egui::FontId::monospace(10.5),
+                                theme::TEXT_SECONDARY,
+                                ui.available_width().max(16.0),
+                            );
+                            ui.add(egui::Label::new(qty_galley).selectable(false));
+                        },
+                    );
+                },
+            );
+        });
+
+    let resp = frame.response.interact(Sense::hover());
+    let (bg_fill, bg_stroke) = if resp.hovered() {
+        (theme::BG_HOVER, Stroke::new(1.0, theme::BORDER))
+    } else {
+        (theme::BG_PANEL, Stroke::new(1.0, theme::BORDER_SUBTLE))
+    };
+    ui.painter().set(
+        bg_idx,
+        egui::Shape::Rect(egui::epaint::RectShape::new(
+            frame.response.rect,
+            CornerRadius::same(5),
+            bg_fill,
+            bg_stroke,
+            egui::StrokeKind::Inside,
+        )),
+    );
+    resp.on_hover_ui(|ui| render_offer_tooltip(ui, item));
+}
+
+fn render_offer_tooltip(ui: &mut egui::Ui, item: &PreparedTradeOffer<'_>) {
+    let o = item.offer;
+    ui.set_max_width(280.0);
+    ui.spacing_mut().item_spacing.y = 3.0;
+
+    let title = if o.is_supply {
+        format!("{} (Supply)", item.ware_name)
+    } else {
+        item.ware_name.clone()
+    };
+    ui.label(
+        egui::RichText::new(title)
+            .size(12.0)
+            .strong()
+            .color(theme::TEXT_PRIMARY),
+    );
+
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Unit price:")
+                .size(11.0)
+                .color(theme::TEXT_MUTED),
+        );
+        let price_col = item
+            .eval
+            .map(|e| theme::deal_tier_color(e.tier))
+            .unwrap_or(theme::TEXT_PRIMARY);
+        ui.label(
+            egui::RichText::new(theme::format_credits_exact(o.price_cents))
+                .size(11.0)
+                .monospace()
+                .strong()
+                .color(price_col),
+        );
+    });
+
+    if let Some(wp) = item.ware_price {
+        ui.label(
+            egui::RichText::new(format!(
+                "Min {} · Avg {} · Max {} Cr",
+                theme::fmt_thousands(wp.min),
+                theme::fmt_thousands(wp.average),
+                theme::fmt_thousands(wp.max),
+            ))
+            .size(10.5)
+            .monospace()
+            .color(theme::TEXT_SECONDARY),
+        );
+
+        if let Some(eval) = item.eval {
+            let tier_col = theme::deal_tier_color(eval.tier);
+            let shortage_note = if wp.max > 0 && o.price_cr() > wp.max as f64 + 0.01 {
+                " (shortage bonus)"
+            } else {
+                ""
+            };
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} vs avg{shortage_note}",
+                    theme::format_signed_pct_tenths(eval.price_delta_pct)
+                ))
+                .size(10.5)
+                .monospace()
+                .strong()
+                .color(tier_col),
+            );
+            ui.label(
+                egui::RichText::new(deal_verdict_sentence(o.direction, eval.tier))
+                    .size(11.0)
+                    .color(tier_col),
+            );
+        }
+    }
+
+    let qty_label = match o.direction {
+        TradeDirection::Buy => "Required",
+        TradeDirection::Sell => "Available",
+    };
+    ui.label(
+        egui::RichText::new(format!(
+            "{qty_label}: {}  (Total: {})",
+            fmt_thousands(o.amount),
+            theme::format_credits(o.total_value_cr_rounded()),
+        ))
+        .size(10.5)
+        .monospace()
+        .color(theme::TEXT_SECONDARY),
+    );
 }
 
 #[cfg(test)]
@@ -1520,5 +1797,209 @@ mod tests {
             neighbour_id: SectorId(5),
             kind: NeighbourConnKind::JumpgateInactive,
         }));
+    }
+
+    #[test]
+    fn prepare_trade_offers_sorts_best_deals_first_with_tie_breakers() {
+        let mut u = Universe::default();
+        u.ware_names
+            .insert("energycells".into(), "Energy Cells".into());
+        u.ware_names
+            .insert("quantumtubes".into(), "Quantum Tubes".into());
+        u.ware_names.insert("hullparts".into(), "Hull Parts".into());
+        u.ware_names
+            .insert("mysteryware".into(), "Mystery Ware".into());
+
+        // Energy Cells: [10, 16, 22] (±37.5% band)
+        u.ware_prices.insert(
+            "energycells".into(),
+            WarePrice {
+                min: 10,
+                average: 16,
+                max: 22,
+            },
+        );
+        // Quantum Tubes: [225, 300, 375] (±25% band; shortage at 412.50 Cr is +37.5%)
+        u.ware_prices.insert(
+            "quantumtubes".into(),
+            WarePrice {
+                min: 225,
+                average: 300,
+                max: 375,
+            },
+        );
+        // Hull Parts: [146, 209, 272]
+        u.ware_prices.insert(
+            "hullparts".into(),
+            WarePrice {
+                min: 146,
+                average: 209,
+                max: 272,
+            },
+        );
+
+        let offers = vec![
+            // Unevaluated Buy (must sort last)
+            TradeOffer {
+                ware_id: "mysteryware".into(),
+                direction: TradeDirection::Buy,
+                price_cents: 50000,
+                amount: 10,
+                is_supply: false,
+            },
+            // Poor Buy (min price, score -1.0)
+            TradeOffer {
+                ware_id: "hullparts".into(),
+                direction: TradeDirection::Buy,
+                price_cents: 14600,
+                amount: 100,
+                is_supply: false,
+            },
+            // Max-price normal Buy (score +1.0, profit +25%, is_supply=true)
+            TradeOffer {
+                ware_id: "quantumtubes".into(),
+                direction: TradeDirection::Buy,
+                price_cents: 37500,
+                amount: 10,
+                is_supply: true,
+            },
+            // Max-price normal Buy (score +1.0, profit +25%, is_supply=false -> beats is_supply=true)
+            TradeOffer {
+                ware_id: "quantumtubes".into(),
+                direction: TradeDirection::Buy,
+                price_cents: 37500,
+                amount: 50,
+                is_supply: false,
+            },
+            // Shortage Buy (score +1.0, profit +37.5% -> beats +25%, and beats Energy Cells @ +37.5% or ties on name!)
+            TradeOffer {
+                ware_id: "quantumtubes".into(),
+                direction: TradeDirection::Buy,
+                price_cents: 41250,
+                amount: 459,
+                is_supply: false,
+            },
+            // Energy Cells max Buy (score +1.0, profit +37.5% -> ties Quantum Tubes shortage on score & profit, wins on name "Energy Cells" < "Quantum Tubes")
+            TradeOffer {
+                ware_id: "energycells".into(),
+                direction: TradeDirection::Buy,
+                price_cents: 2200,
+                amount: 500,
+                is_supply: false,
+            },
+            // Sell offers: cheap Sell must beat pricey Sell and unevaluated Sell
+            TradeOffer {
+                ware_id: "energycells".into(),
+                direction: TradeDirection::Sell,
+                price_cents: 2100,
+                amount: 500,
+                is_supply: false,
+            },
+            TradeOffer {
+                ware_id: "mysteryware".into(),
+                direction: TradeDirection::Sell,
+                price_cents: 1000,
+                amount: 100,
+                is_supply: false,
+            },
+            TradeOffer {
+                ware_id: "hullparts".into(),
+                direction: TradeDirection::Sell,
+                price_cents: 15000,
+                amount: 2000,
+                is_supply: false,
+            },
+        ];
+
+        let buys = prepare_trade_offers(&offers, TradeDirection::Buy, &u);
+        assert_eq!(buys.len(), 6);
+        assert_eq!(buys[0].offer.ware_id, "energycells");
+        assert_eq!(buys[1].offer.ware_id, "quantumtubes");
+        assert_eq!(buys[1].offer.price_cents, 41250);
+        assert_eq!(buys[2].offer.ware_id, "quantumtubes");
+        assert_eq!(buys[2].offer.price_cents, 37500);
+        assert!(!buys[2].offer.is_supply);
+        assert_eq!(buys[3].offer.ware_id, "quantumtubes");
+        assert!(buys[3].offer.is_supply);
+        assert_eq!(buys[4].offer.ware_id, "hullparts");
+        assert_eq!(buys[5].offer.ware_id, "mysteryware");
+        assert!(buys[5].eval.is_none());
+
+        let sells = prepare_trade_offers(&offers, TradeDirection::Sell, &u);
+        assert_eq!(sells.len(), 3);
+        // Hull Parts @ 150 Cr (near min 146 -> Great buy) floats above Energy Cells @ 21 Cr (Poor buy) and unknown ware
+        assert_eq!(sells[0].offer.ware_id, "hullparts");
+        assert_eq!(sells[0].eval.unwrap().tier, DealTier::Great);
+        assert_eq!(sells[1].offer.ware_id, "energycells");
+        assert_eq!(sells[1].eval.unwrap().tier, DealTier::Poor);
+        assert_eq!(sells[2].offer.ware_id, "mysteryware");
+        assert!(sells[2].eval.is_none());
+    }
+
+    #[test]
+    fn render_trade_section_fits_narrow_204px_width_without_overflow() {
+        let mut u = Universe::default();
+        u.ware_names.insert(
+            "computronicsubstrate".into(),
+            "Computronic Substrate".into(),
+        );
+        u.ware_names
+            .insert("advancedelectronics".into(), "Advanced Electronics".into());
+        u.ware_prices.insert(
+            "computronicsubstrate".into(),
+            WarePrice {
+                min: 7452,
+                average: 8280,
+                max: 9108,
+            },
+        );
+        u.ware_prices.insert(
+            "advancedelectronics".into(),
+            WarePrice {
+                min: 718,
+                average: 1026,
+                max: 1334,
+            },
+        );
+
+        let offers = vec![
+            TradeOffer {
+                ware_id: "computronicsubstrate".into(),
+                direction: TradeDirection::Buy,
+                price_cents: 880784,
+                amount: 125_000,
+                is_supply: true,
+            },
+            TradeOffer {
+                ware_id: "advancedelectronics".into(),
+                direction: TradeDirection::Sell,
+                price_cents: 74510,
+                amount: 6_299,
+                is_supply: false,
+            },
+        ];
+
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut observed_right = 0.0_f32;
+        let max_width = 204.0_f32;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let inner = ui.allocate_ui_with_layout(
+                    Vec2::new(max_width, 400.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_max_width(max_width);
+                        render_trade_section(ui, &offers, &u);
+                    },
+                );
+                observed_right = inner.response.rect.width();
+            });
+        });
+        out.textures_delta.clear();
+        assert!(
+            observed_right <= max_width + 1.0,
+            "trade section width {observed_right} overflowed narrow {max_width}px panel"
+        );
     }
 }

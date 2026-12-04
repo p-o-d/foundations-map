@@ -353,10 +353,8 @@ fn search_ware_trades(q: &str, universe: &Universe, world: &World) -> Vec<Search
             continue;
         };
         for offer in offers {
-            match offer.direction {
-                TradeDirection::Sell if offer.amount <= 0 && offer.desired <= 0 => continue,
-                TradeDirection::Buy if offer.desired <= 0 => continue,
-                _ => {}
+            if offer.amount <= 0 {
+                continue;
             }
             let ware_display = crate::colors::resolve_ware_name(universe, &offer.ware_id);
             let name_lc = ware_display.to_lowercase();
@@ -397,15 +395,15 @@ fn search_ware_trades(q: &str, universe: &Universe, world: &World) -> Vec<Search
     sells.sort_by(|a, b| {
         b.score
             .cmp(&a.score)
-            .then_with(|| a.offer.price.cmp(&b.offer.price))
+            .then_with(|| a.offer.price_cents.cmp(&b.offer.price_cents))
             .then_with(|| b.offer.amount.cmp(&a.offer.amount))
     });
     // Best buyers: highest match quality, then highest buy price, then highest demand
     buys.sort_by(|a, b| {
         b.score
             .cmp(&a.score)
-            .then_with(|| b.offer.price.cmp(&a.offer.price))
-            .then_with(|| b.offer.desired.cmp(&a.offer.desired))
+            .then_with(|| b.offer.price_cents.cmp(&a.offer.price_cents))
+            .then_with(|| b.offer.amount.cmp(&a.offer.amount))
     });
 
     const MAX_PER_SIDE: usize = 6;
@@ -417,17 +415,30 @@ fn search_ware_trades(q: &str, universe: &Universe, world: &World) -> Vec<Search
             .sector(c.sector_id)
             .map(|s| s.name.as_str())
             .unwrap_or("Unknown Sector");
-        let price_txt = theme::format_credits(c.offer.price);
+        let price_base = theme::format_credits(c.offer.price_cr_rounded());
+        let eval = universe
+            .ware_prices
+            .get(&c.offer.ware_id)
+            .or_else(|| universe.ware_prices.get(&c.offer.ware_id.to_lowercase()))
+            .copied()
+            .and_then(|wp| c.offer.evaluate(wp));
+        let price_txt = match eval {
+            Some(ev) => format!(
+                "{price_base} ({})",
+                theme::format_signed_pct_rounded(ev.price_delta_pct)
+            ),
+            None => price_base,
+        };
         let (badge, accent, stock_txt) = match c.offer.direction {
             TradeDirection::Sell => (
                 "SELLS",
                 theme::WARN_AMBER,
-                format!("{} stock", format_money(c.offer.amount.max(0) as u64)),
+                format!("{} avail", format_money(c.offer.amount.max(0) as u64)),
             ),
             TradeDirection::Buy => (
                 "BUYS",
                 theme::SUCCESS_GREEN,
-                format!("wants {}", format_money(c.offer.desired.max(0) as u64)),
+                format!("{} req", format_money(c.offer.amount.max(0) as u64)),
             ),
         };
         SearchHit {
@@ -1815,12 +1826,21 @@ mod tests {
             cluster_sector_count: 1,
         });
         u.ware_names.insert("hullparts".into(), "Hull Parts".into());
+        u.ware_prices.insert(
+            "hullparts".into(),
+            map_domain::universe::WarePrice {
+                min: 146,
+                average: 209,
+                max: 272,
+            },
+        );
 
         let mut w = World::new();
         for (eid, name) in [
             (10, "Cheap Factory"),
             (11, "Pricey Factory"),
             (12, "Shipyard Buyer"),
+            (13, "Empty Buyer"),
         ] {
             w.insert_entity(
                 eid,
@@ -1838,9 +1858,9 @@ mod tests {
             vec![TradeOffer {
                 ware_id: "hullparts".into(),
                 direction: TradeDirection::Sell,
-                price: 180,
+                price_cents: 18_040, // 180.40 Cr -> rounds to 180 Cr (-14%)
                 amount: 4200,
-                desired: 5000,
+                is_supply: false,
             }],
         );
         w.trade_offers.insert(
@@ -1848,9 +1868,9 @@ mod tests {
             vec![TradeOffer {
                 ware_id: "hullparts".into(),
                 direction: TradeDirection::Sell,
-                price: 250,
+                price_cents: 25_000, // 250.00 Cr (+20%)
                 amount: 1200,
-                desired: 5000,
+                is_supply: false,
             }],
         );
         w.trade_offers.insert(
@@ -1858,9 +1878,20 @@ mod tests {
             vec![TradeOffer {
                 ware_id: "hullparts".into(),
                 direction: TradeDirection::Buy,
-                price: 265,
+                price_cents: 26_549, // 265.49 Cr -> rounds to 265 Cr (+27%)
+                amount: 3000,
+                is_supply: false,
+            }],
+        );
+        // Zero-amount offer must be excluded
+        w.trade_offers.insert(
+            13,
+            vec![TradeOffer {
+                ware_id: "hullparts".into(),
+                direction: TradeDirection::Buy,
+                price_cents: 27_200,
                 amount: 0,
-                desired: 3000,
+                is_supply: false,
             }],
         );
 
@@ -1876,7 +1907,20 @@ mod tests {
             })
             .collect();
         assert_eq!(sell_targets, vec![10, 11]);
-        // Buyer is surfaced with BUYS badge and price/stock/sector subtitle
+        let cheap_sell = hits
+            .iter()
+            .find(|h| {
+                h.target
+                    == SearchTarget::LiveEntity {
+                        sector: SectorId(1),
+                        entity: 10,
+                    }
+            })
+            .expect("cheap sell hit");
+        assert!(cheap_sell.subtitle.contains("180 Cr (-14%)"));
+        assert!(cheap_sell.subtitle.contains("4,200 avail"));
+
+        // Buyer is surfaced with BUYS badge and rounded price, % delta, req count, and sector
         let buy_hit = hits.iter().find(|h| h.badge == "BUYS").expect("buy hit");
         assert_eq!(
             buy_hit.target,
@@ -1886,8 +1930,26 @@ mod tests {
             }
         );
         assert!(buy_hit.subtitle.contains("Hull Parts"));
-        assert!(buy_hit.subtitle.contains("265 Cr"));
+        assert!(buy_hit.subtitle.contains("265 Cr (+27%)"));
+        assert!(buy_hit.subtitle.contains("3,000 req"));
         assert!(buy_hit.subtitle.contains("Argon Prime"));
+
+        // Ware without reference price omits the percentage delta cleanly
+        u.ware_names
+            .insert("unpricedware".into(), "Unpriced Ware".into());
+        w.trade_offers.entry(10).or_default().push(TradeOffer {
+            ware_id: "unpricedware".into(),
+            direction: TradeDirection::Sell,
+            price_cents: 12_049,
+            amount: 55,
+            is_supply: false,
+        });
+        let unpriced_hits = search_universe("unpriced ware", &u, Some(&w), 10);
+        assert_eq!(unpriced_hits.len(), 1);
+        assert_eq!(
+            unpriced_hits[0].subtitle,
+            "Unpriced Ware · 120 Cr · 55 avail · Argon Prime"
+        );
     }
 
     #[test]
