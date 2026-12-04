@@ -310,18 +310,33 @@ impl ModelLoader {
     ) -> Option<CachedShipModule> {
         let macro_info = self.load_parsed_macro(macro_name).ok()?;
         let comp_ref = macro_info.component_ref.as_deref()?;
-        let (mut mesh, connections) = self
-            .load_component_with_connections(comp_ref, preferred_lods, false)
+        let (base_mesh_opt, connections) = self
+            .load_component_connections_and_optional_mesh(comp_ref, preferred_lods, false)
             .ok()?;
 
-        // Dockarea modules (e.g. `dockarea_arg_s_ship_03_macro`) declare their
-        // physical landing pad deck plates as child `dockingbay_*` macro connections.
+        let mut mesh = base_mesh_opt.unwrap_or_else(|| ModelMesh {
+            vertices: Vec::new(),
+            indices: Vec::new(),
+            bounds_min: [0.0; 3],
+            bounds_max: [0.0; 3],
+        });
+
+        // Dockarea modules (e.g. `dockarea_arg_s_ship_03_macro`,
+        // `dockarea_spl_xl_carrier_01_macro`) declare their physical landing pad
+        // decks as child `dockingbay_*` macro connections — even when the dockarea's
+        // own `part_main` is `collisiononly` (0 root visual parts).
         if macro_name.contains("dockarea") && !macro_info.child_connections.is_empty() {
-            for child in &macro_info.child_connections {
+            let bay_children: Vec<&ChildMacroConnection> = macro_info
+                .child_connections
+                .iter()
+                .filter(|c| c.macro_ref.to_ascii_lowercase().contains("dockingbay"))
+                .collect();
+            let skip_bay_details = bay_children.len() > 4;
+            let mut bay_cache: HashMap<String, Option<(ModelMesh, ConnectionTransformMap)>> =
+                HashMap::new();
+
+            for child in bay_children {
                 let child_lc = child.macro_ref.trim().to_ascii_lowercase();
-                if !child_lc.contains("dockingbay") {
-                    continue;
-                }
                 let Some((parent_mat, parent_rot)) = child
                     .parent_connection
                     .as_deref()
@@ -330,18 +345,19 @@ impl ModelLoader {
                 else {
                     continue;
                 };
-                let Ok(bay_info) = self.load_parsed_macro(&child_lc) else {
+
+                let entry = bay_cache.entry(child_lc.clone()).or_insert_with(|| {
+                    let bay_info = self.load_parsed_macro(&child_lc).ok()?;
+                    let bay_comp = bay_info.component_ref.as_deref()?;
+                    let (bay_mesh, bay_conns) = self
+                        .load_component_with_connections(bay_comp, preferred_lods, skip_bay_details)
+                        .ok()?;
+                    Some((weld_exact_vertices(bay_mesh), bay_conns))
+                });
+                let Some((bay_mesh, bay_conns)) = entry.as_ref() else {
                     continue;
                 };
-                let Some(bay_comp) = bay_info.component_ref.as_deref() else {
-                    continue;
-                };
-                let Ok((bay_mesh, bay_conns)) =
-                    self.load_component_with_connections(bay_comp, preferred_lods, false)
-                else {
-                    continue;
-                };
-                if mesh.vertices.len() + bay_mesh.vertices.len() > MAX_MERGED_VERTICES {
+                if mesh.vertices.len() + bay_mesh.vertices.len() > MAX_SHIP_ASSEMBLY_VERTS {
                     continue;
                 }
                 let (bay_conn_mat, bay_conn_rot) = child
@@ -355,14 +371,16 @@ impl ModelLoader {
                 append_transformed_mesh(
                     &mut mesh.vertices,
                     &mut mesh.indices,
-                    &bay_mesh,
+                    bay_mesh,
                     attach_mat,
                     attach_rot,
                 );
             }
-            let (bounds_min, bounds_max) = compute_bounds(&mesh.vertices);
-            mesh.bounds_min = bounds_min;
-            mesh.bounds_max = bounds_max;
+            if !mesh.vertices.is_empty() {
+                let (bounds_min, bounds_max) = compute_bounds(&mesh.vertices);
+                mesh.bounds_min = bounds_min;
+                mesh.bounds_max = bounds_max;
+            }
         }
 
         if mesh.vertices.is_empty() || mesh.indices.is_empty() {
@@ -640,6 +658,25 @@ impl ModelLoader {
         preferred_lods: &[u32; 4],
         skip_details: bool,
     ) -> Result<(ModelMesh, ConnectionTransformMap), String> {
+        let (mesh_opt, conn_map) = self.load_component_connections_and_optional_mesh(
+            component_ref,
+            preferred_lods,
+            skip_details,
+        )?;
+        match mesh_opt {
+            Some(mesh) => Ok((mesh, conn_map)),
+            None => Err(format!(
+                "component '{component_ref}' resolved 0 visual .xmf parts"
+            )),
+        }
+    }
+
+    fn load_component_connections_and_optional_mesh(
+        &self,
+        component_ref: &str,
+        preferred_lods: &[u32; 4],
+        skip_details: bool,
+    ) -> Result<(Option<ModelMesh>, ConnectionTransformMap), String> {
         let comp_path = self.component_index.resolve(component_ref).ok_or_else(|| {
             format!("component '{component_ref}' not found in index/components.xml")
         })?;
@@ -658,10 +695,10 @@ impl ModelLoader {
         let world_transforms = resolve_connection_transforms(&parsed.connections);
         let conn_map = build_connection_transform_map(&parsed.connections, &world_transforms);
 
-        // When assembling multi-module stations, first try skipping close-up greeble
-        // `detail_*` parts (which only have lod0) so every module in a large complex
-        // stays light and fits inside the vertex budget. Fall back automatically if
-        // a module only declares `detail_*` parts.
+        // When assembling multi-module stations or large multi-pad dockareas, first
+        // try skipping close-up greeble `detail_*` parts (which only have lod0) so
+        // every module fits inside the vertex budget. Fall back automatically if a
+        // component only declares `detail_*` parts.
         if skip_details
             && let Some(mesh) = self.assemble_component_parts(
                 &parsed,
@@ -672,7 +709,7 @@ impl ModelLoader {
                 /* skip_details */ true,
             )
         {
-            return Ok((mesh, conn_map));
+            return Ok((Some(mesh), conn_map));
         }
 
         // Strict exterior solid filtering; if 0 visual parts load (e.g. a pure FX/
@@ -685,7 +722,7 @@ impl ModelLoader {
             /* allow_decal_fx */ false,
             /* skip_details */ false,
         ) {
-            return Ok((mesh, conn_map));
+            return Ok((Some(mesh), conn_map));
         }
         if let Some(mesh) = self.assemble_component_parts(
             &parsed,
@@ -695,12 +732,10 @@ impl ModelLoader {
             /* allow_decal_fx */ true,
             /* skip_details */ false,
         ) {
-            return Ok((mesh, conn_map));
+            return Ok((Some(mesh), conn_map));
         }
 
-        Err(format!(
-            "component '{component_ref}' resolved 0 visual .xmf parts"
-        ))
+        Ok((None, conn_map))
     }
 
     fn assemble_component_parts(
@@ -732,6 +767,18 @@ impl ModelLoader {
             })
         });
 
+        // Detect docking bay elevator floors (`anim_floor`, closed deck flush at y=0).
+        // When present, skip the stowed underground vertical shaft blast doors
+        // (`anim_door_01`/`anim_door_02`) hidden underneath `anim_floor`.
+        let has_dock_floor = comp.connections.iter().any(|conn| {
+            if is_hard_skipped_connection_tags(&conn.tags) {
+                return false;
+            }
+            conn.parts
+                .iter()
+                .any(|part| !part.lods.is_empty() && part.name.eq_ignore_ascii_case("anim_floor"))
+        });
+
         for (conn_idx, conn) in comp.connections.iter().enumerate() {
             if is_hard_skipped_connection_tags(&conn.tags) {
                 continue;
@@ -745,6 +792,14 @@ impl ModelLoader {
                     continue;
                 }
                 let part_lc = part.name.to_ascii_lowercase();
+                if has_dock_floor
+                    && matches!(
+                        part_lc.as_str(),
+                        "anim_door_01" | "anim_door_02" | "detail_s_door_01" | "detail_s_door_02"
+                    )
+                {
+                    continue;
+                }
                 let is_glass = is_cockpit_glass_part(&part_lc, &part.materials);
 
                 if is_glass {
@@ -1586,14 +1641,18 @@ fn is_structural_ship_child_macro(macro_lc: &str) -> bool {
 }
 
 /// Hard-excluded connection tags that are NEVER rendered (even for cockpit glass
-/// or fallback passes): collision volumes, wrecks, camera-culled helpers, trigger
-/// volumes, export-skipped placeholders, and velocity-scaled exhaust plumes.
+/// or fallback passes): invisible collision-only volumes, wrecks, camera-culled
+/// helpers, trigger volumes, export-skipped placeholders, and velocity-scaled
+/// exhaust plumes. Note: plain `"collision"` (without `"collisiononly"`) marks
+/// regular visual parts that also have physics collision — most importantly
+/// docking bay `anim_floor` pad decks — so it is NOT excluded here.
 fn is_hard_skipped_connection_tags(tags: &[String]) -> bool {
     for tag in tags {
         match tag.as_str() {
-            "collision" | "collisiononly" | "collisionbox" | "geometryinvisible" | "wreck"
-            | "nocam" | "speedscale" | "speedscale_forward" | "skipexport" | "triggerpart"
-            | "areadamage" => return true,
+            "collisiononly" | "collisionbox" | "geometryinvisible" | "wreck" | "nocam"
+            | "speedscale" | "speedscale_forward" | "skipexport" | "triggerpart" | "areadamage" => {
+                return true;
+            }
             _ => {}
         }
     }
@@ -2977,5 +3036,146 @@ mod tests {
         assert!((mesh.bounds_min[2] - (-5.0)).abs() < 1e-3);
         // Bridge socket con_cockpit at child y=2 aligns to parent y=10 => bridge y=[2..3] lands at y=[10..11] (NOT y=12..13, and inside_xmf y=99 was skipped).
         assert!((mesh.bounds_max[1] - 11.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn ship_dockarea_with_collisiononly_root_attaches_closed_dockingbay_floor_and_skips_stowed_doors()
+     {
+        let ship_macro = br#"<macros>
+            <macro name="ship_test_carrier_macro" class="ship_xl">
+                <component ref="ship_test_carrier" />
+                <connections>
+                    <connection ref="con_dockarea_01">
+                        <macro ref="dockarea_test_carrier_macro" connection="space" />
+                    </connection>
+                </connections>
+            </macro>
+        </macros>"#;
+        let ship_comp = br#"<components>
+            <component name="ship_test_carrier">
+                <source geometry="assets/ship_carrier_data" />
+                <connections>
+                    <connection name="ConnectionHull" tags="part">
+                        <parts><part name="part_main"><lods><lod index="0"/></lods></part></parts>
+                    </connection>
+                    <connection name="con_dockarea_01" tags="dockarea">
+                        <offset><position x="0.0" y="20.0" z="0.0"/></offset>
+                    </connection>
+                </connections>
+            </component>
+        </components>"#;
+        // Carrier dockarea whose own `part_main` is `collisiononly` (just like Raptor/Tokyo/Zeus).
+        let dockarea_macro = br#"<macros>
+            <macro name="dockarea_test_carrier_macro" class="dockarea">
+                <component ref="dockarea_test_carrier" />
+                <connections>
+                    <connection ref="ConnectionFor_bay_01">
+                        <macro ref="dockingbay_test_s_macro" connection="position" />
+                    </connection>
+                    <connection ref="ConnectionFor_bay_02">
+                        <macro ref="dockingbay_test_s_macro" connection="position" />
+                    </connection>
+                </connections>
+            </macro>
+        </macros>"#;
+        let dockarea_comp = br#"<components>
+            <component name="dockarea_test_carrier">
+                <source geometry="assets/dockarea_data" />
+                <connections>
+                    <connection name="Connection01" tags="part dockarea component collisiononly platformcollision">
+                        <parts><part name="part_main"><lods><lod index="0"/></lods></part></parts>
+                    </connection>
+                    <connection name="ConnectionFor_bay_01" tags="dockingbay">
+                        <offset><position x="0.0" y="0.0" z="10.0"/></offset>
+                    </connection>
+                    <connection name="ConnectionFor_bay_02" tags="dockingbay">
+                        <offset><position x="0.0" y="0.0" z="-10.0"/></offset>
+                    </connection>
+                </connections>
+            </component>
+        </components>"#;
+        let bay_macro = br#"<macros>
+            <macro name="dockingbay_test_s_macro" class="dockingbay">
+                <component ref="dockingbay_test_s" />
+            </macro>
+        </macros>"#;
+        // Docking bay with `anim_floor` tagged `collision` (closed pad surface) and stowed pit doors below.
+        let bay_comp = br#"<components>
+            <component name="dockingbay_test_s">
+                <source geometry="assets/bay_data" />
+                <connections>
+                    <connection name="ConnectionFloor" tags="part animation walk_dockingbay anim_floor collision">
+                        <parts><part name="anim_floor"><lods><lod index="0"/></lods></part></parts>
+                    </connection>
+                    <connection name="ConnectionDoor1" tags="part animation nocollision">
+                        <offset><position x="19.0" y="-19.0" z="0.0"/></offset>
+                        <parts><part name="anim_door_01"><lods><lod index="0"/></lods></part></parts>
+                    </connection>
+                    <connection name="ConnectionDoor2" tags="part animation nocollision">
+                        <offset><position x="-19.0" y="-19.0" z="0.0"/></offset>
+                        <parts><part name="anim_door_02"><lods><lod index="0"/></lods></part></parts>
+                    </connection>
+                </connections>
+            </component>
+        </components>"#;
+
+        let hull_xmf =
+            build_simple_triangle_xmf([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]], false);
+        let floor_xmf = build_simple_triangle_xmf(
+            [[-5.0, 0.0, -5.0], [5.0, 0.0, -5.0], [0.0, 0.0, 5.0]],
+            false,
+        );
+        let door_xmf = build_simple_triangle_xmf(
+            [[0.0, -50.0, 0.0], [1.0, -50.0, 0.0], [0.0, -49.0, 0.0]],
+            false,
+        );
+
+        let macros_xml = br#"<index>
+            <entry name="ship_test_carrier_macro" value="assets/ship_test_carrier_macro"/>
+            <entry name="dockarea_test_carrier_macro" value="assets/dockarea_test_carrier_macro"/>
+            <entry name="dockingbay_test_s_macro" value="assets/dockingbay_test_s_macro"/>
+        </index>"#;
+        let comps_xml = br#"<index>
+            <entry name="ship_test_carrier" value="assets/ship_test_carrier"/>
+            <entry name="dockarea_test_carrier" value="assets/dockarea_test_carrier"/>
+            <entry name="dockingbay_test_s" value="assets/dockingbay_test_s"/>
+        </index>"#;
+
+        let dir = tempfile::tempdir().unwrap();
+        write_cat_dat(
+            dir.path(),
+            "01.cat",
+            "01.dat",
+            &[
+                ("index/macros.xml", macros_xml.as_slice()),
+                ("index/components.xml", comps_xml.as_slice()),
+                ("assets/ship_test_carrier_macro.xml", ship_macro.as_slice()),
+                ("assets/ship_test_carrier.xml", ship_comp.as_slice()),
+                (
+                    "assets/dockarea_test_carrier_macro.xml",
+                    dockarea_macro.as_slice(),
+                ),
+                ("assets/dockarea_test_carrier.xml", dockarea_comp.as_slice()),
+                ("assets/dockingbay_test_s_macro.xml", bay_macro.as_slice()),
+                ("assets/dockingbay_test_s.xml", bay_comp.as_slice()),
+                ("assets/ship_carrier_data/part_main-lod0.xmf", &hull_xmf),
+                ("assets/bay_data/anim_floor-lod0.xmf", &floor_xmf),
+                ("assets/bay_data/anim_door_01-lod0.xmf", &door_xmf),
+                ("assets/bay_data/anim_door_02-lod0.xmf", &door_xmf),
+            ],
+        );
+
+        let mut loader = ModelLoader::new(dir.path(), None, None);
+        let mesh = loader
+            .load_ship_assembly(&["ship_test_carrier_macro".into()], &[])
+            .unwrap();
+
+        // 3 triangles total: hull + 2 closed anim_floor pads (collisiononly dockarea root and stowed anim_door_01/02 skipped).
+        assert_eq!(mesh.vertices.len(), 9);
+        // Pads sit at y=20, z in [-15..+15]; stowed doors at y=-69 must NOT appear.
+        assert!((mesh.bounds_max[1] - 20.0).abs() < 1e-3);
+        assert!(mesh.bounds_min[1] >= -1e-3);
+        assert!((mesh.bounds_max[2] - 15.0).abs() < 1e-3);
+        assert!((mesh.bounds_min[2] - (-15.0)).abs() < 1e-3);
     }
 }
