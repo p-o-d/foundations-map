@@ -397,6 +397,7 @@ fn search_ware_trades(q: &str, universe: &Universe, world: &World) -> Vec<Search
             .cmp(&a.score)
             .then_with(|| a.offer.price_cents.cmp(&b.offer.price_cents))
             .then_with(|| b.offer.amount.cmp(&a.offer.amount))
+            .then_with(|| a.eid.cmp(&b.eid))
     });
     // Best buyers: highest match quality, then highest buy price, then highest demand
     buys.sort_by(|a, b| {
@@ -404,6 +405,7 @@ fn search_ware_trades(q: &str, universe: &Universe, world: &World) -> Vec<Search
             .cmp(&a.score)
             .then_with(|| b.offer.price_cents.cmp(&a.offer.price_cents))
             .then_with(|| b.offer.amount.cmp(&a.offer.amount))
+            .then_with(|| a.eid.cmp(&b.eid))
     });
 
     const MAX_PER_SIDE: usize = 6;

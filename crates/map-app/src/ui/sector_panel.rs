@@ -1053,17 +1053,15 @@ fn render_selected_entity_card(
             );
         }
 
-        // Trade Offers (for stations)
-        if matches!(world.kinds.get(&eid), Some(LiveObjectKind::Station)) {
-            let offers = world.trade_offers_of(eid);
-            if !offers.is_empty() {
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(4.0);
-                theme::section_label(ui, &format!("TRADE OFFERS ({})", offers.len()));
-                ui.add_space(3.0);
-                render_trade_section(ui, offers, universe);
-            }
+        // Trade Offers (stations and auxiliary resupply ships)
+        let offers = world.trade_offers_of(eid);
+        if !offers.is_empty() {
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            theme::section_label(ui, &format!("TRADE OFFERS ({})", offers.len()));
+            ui.add_space(3.0);
+            render_trade_section(ui, offers, universe);
         }
 
         // Docked children
@@ -1626,7 +1624,7 @@ fn render_offer_tooltip(ui: &mut egui::Ui, item: &PreparedTradeOffer<'_>) {
         );
     });
 
-    if let Some(wp) = item.ware_price {
+    if let Some(wp) = item.ware_price.filter(|wp| wp.average > 0) {
         ui.label(
             egui::RichText::new(format!(
                 "Min {} · Avg {} · Max {} Cr",
@@ -1641,7 +1639,10 @@ fn render_offer_tooltip(ui: &mut egui::Ui, item: &PreparedTradeOffer<'_>) {
 
         if let Some(eval) = item.eval {
             let tier_col = theme::deal_tier_color(eval.tier);
-            let shortage_note = if wp.max > 0 && o.price_cr() > wp.max as f64 + 0.01 {
+            let shortage_note = if o.direction == TradeDirection::Buy
+                && wp.max > 0
+                && o.price_cr() > wp.max as f64 + 0.01
+            {
                 " (shortage bonus)"
             } else {
                 ""

@@ -375,19 +375,17 @@ impl TradeOffer {
             TradeDirection::Sell => -price_delta_pct,
         };
 
-        let pc = if min <= max {
-            p.clamp(min, max)
-        } else {
-            p.clamp(max, min)
-        };
+        let lo = min.min(avg);
+        let hi = max.max(avg);
+        let pc = p.clamp(lo, hi);
         let norm_price = if pc >= avg {
-            if max > avg {
-                (pc - avg) / (max - avg)
+            if hi > avg {
+                (pc - avg) / (hi - avg)
             } else {
                 0.0
             }
-        } else if avg > min {
-            (pc - avg) / (avg - min)
+        } else if avg > lo {
+            (pc - avg) / (avg - lo)
         } else {
             0.0
         }
@@ -808,6 +806,41 @@ mod tests {
         assert_eq!(w.entities_in_sector(sector_b()), &[id_hi]);
         assert!(w.children_of(parent_hi).is_empty());
         assert_eq!(w.parent_of(id_hi), None);
+    }
+
+    #[test]
+    fn evaluate_handles_inverted_dlc_or_mod_price_bands_without_flipping_sign() {
+        // Real X4 Split DLC typo: shield_spl_m_standard_02_mk1 has min > average.
+        let malformed = WarePrice {
+            min: 1_536_515_365,
+            average: 17_072,
+            max: 18_780,
+        };
+        let cheap_sell = TradeOffer {
+            ware_id: "shield_spl_m_standard_02_mk1".into(),
+            direction: TradeDirection::Sell,
+            price_cents: 1_500_000, // 15,000 Cr (below avg)
+            amount: 5,
+            is_supply: false,
+        };
+        let ev = cheap_sell.evaluate(malformed).unwrap();
+        assert!(ev.price_delta_pct < 0.0);
+        assert!(
+            ev.deal_score >= 0.0,
+            "cheap sell must never score negative when min > avg (got {})",
+            ev.deal_score
+        );
+
+        let high_buy = TradeOffer {
+            ware_id: "shield_spl_m_standard_02_mk1".into(),
+            direction: TradeDirection::Buy,
+            price_cents: 1_878_000, // 18,780 Cr (at max)
+            amount: 5,
+            is_supply: false,
+        };
+        let ev_buy = high_buy.evaluate(malformed).unwrap();
+        assert!((ev_buy.deal_score - 1.0).abs() < 1e-6);
+        assert_eq!(ev_buy.tier, DealTier::Great);
     }
 }
 

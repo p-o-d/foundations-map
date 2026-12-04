@@ -4180,8 +4180,12 @@ pub fn parse_ware_prices_xml(xml: &[u8]) -> HashMap<String, WarePrice> {
                             && xml_depth == ware_depth + 1
                             && let Some(average) = parse_u64_price(attr_value(e, "average"))
                         {
-                            let min = parse_u64_price(attr_value(e, "min")).unwrap_or(average);
-                            let max = parse_u64_price(attr_value(e, "max")).unwrap_or(average);
+                            let min = parse_u64_price(attr_value(e, "min"))
+                                .unwrap_or(average)
+                                .min(average);
+                            let max = parse_u64_price(attr_value(e, "max"))
+                                .unwrap_or(average)
+                                .max(average);
                             out.insert(ware_id.clone(), WarePrice { min, average, max });
                         }
                     }
@@ -4195,8 +4199,12 @@ pub fn parse_ware_prices_xml(xml: &[u8]) -> HashMap<String, WarePrice> {
                     && elem_depth == ware_depth + 1
                     && let Some(average) = parse_u64_price(attr_value(e, "average"))
                 {
-                    let min = parse_u64_price(attr_value(e, "min")).unwrap_or(average);
-                    let max = parse_u64_price(attr_value(e, "max")).unwrap_or(average);
+                    let min = parse_u64_price(attr_value(e, "min"))
+                        .unwrap_or(average)
+                        .min(average);
+                    let max = parse_u64_price(attr_value(e, "max"))
+                        .unwrap_or(average)
+                        .max(average);
                     out.insert(ware_id.clone(), WarePrice { min, average, max });
                 }
             }
@@ -4580,6 +4588,34 @@ mod tests {
                 min: 10,
                 average: 16,
                 max: 35,
+            })
+        );
+
+        // Inverted min > average or max < average (seen in official DLC typos / mods)
+        // must be normalized to min <= average <= max.
+        let inverted = br#"<wares>
+          <ware id="shield_spl_m_standard_02_mk1">
+            <price min="1536515365" average="17072" max="18780"/>
+          </ware>
+          <ware id="mod_low_max">
+            <price min="50" average="100" max="80"/>
+          </ware>
+        </wares>"#;
+        let norm = super::parse_ware_prices_xml(inverted);
+        assert_eq!(
+            norm.get("shield_spl_m_standard_02_mk1"),
+            Some(&WarePrice {
+                min: 17072,
+                average: 17072,
+                max: 18780,
+            })
+        );
+        assert_eq!(
+            norm.get("mod_low_max"),
+            Some(&WarePrice {
+                min: 50,
+                average: 100,
+                max: 100,
             })
         );
     }
