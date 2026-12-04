@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="google-site-verification" content="QYKm_YeCUtHqRpN8wbL2yz52jzTeqZGuNIPrIl7sbtA" />
   <title>Foundations Map — Live 2D &amp; 3D Galaxy Map for X4: Foundations</title>
-  <meta name="description" content="Foundations Map is a fast, native second-monitor 2D galaxy map, savegame viewer, and GPU-accelerated 3D sector holotable for X4: Foundations on Linux and Windows." />
+  <meta name="description" content="Foundations Map is a fast, native second-monitor 2D galaxy map, trade profitability heat map, live savegame viewer, and GPU-accelerated 3D sector holotable with live 3D model previews and full mod support for X4: Foundations." />
   <link rel="canonical" href="https://p-o-d.github.io/foundations-map/" />
   <link rel="icon" type="image/svg+xml" href="favicon.svg" />
 
@@ -13,7 +13,7 @@
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://p-o-d.github.io/foundations-map/" />
   <meta property="og:title" content="Foundations Map — Live 2D &amp; 3D Galaxy Map for X4: Foundations" />
-  <meta property="og:description" content="Native second-monitor 2D galaxy map, real-time savegame watcher, trade &amp; resource finder, and wgpu 3D sector holotable for X4: Foundations." />
+  <meta property="og:description" content="Native second-monitor 2D galaxy map, trade profitability heat map, live savegame watcher, full mod/total conversion support, and wgpu 3D holotable with live 3D model previews for X4: Foundations." />
   <meta property="og:image" content="https://p-o-d.github.io/foundations-map/social-preview.png" />
   <meta property="og:image:width" content="1280" />
   <meta property="og:image:height" content="640" />
@@ -21,7 +21,7 @@
   <!-- Twitter / X -->
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="Foundations Map — Live 2D &amp; 3D Galaxy Map for X4: Foundations" />
-  <meta name="twitter:description" content="Native second-monitor 2D galaxy map, savegame watcher, and GPU-accelerated 3D sector holotable for X4: Foundations." />
+  <meta name="twitter:description" content="Native second-monitor 2D galaxy map, trade profitability heat map, live savegame watcher, mod support, and wgpu 3D holotable with live 3D model previews for X4: Foundations." />
   <meta name="twitter:image" content="https://p-o-d.github.io/foundations-map/social-preview.png" />
 
   <!-- Structured Data -->
@@ -32,16 +32,17 @@
     "name": "Foundations Map",
     "applicationCategory": "GameApplication",
     "operatingSystem": "Linux, Windows",
-    "softwareVersion": "0.1.0",
+    "softwareVersion": "0.5.0",
     "license": "https://opensource.org/licenses/MIT",
     "url": "https://p-o-d.github.io/foundations-map/",
     "downloadUrl": "https://github.com/p-o-d/foundations-map/releases/latest",
     "screenshot": [
       "https://p-o-d.github.io/foundations-map/screenshots/galaxy-map.png",
       "https://p-o-d.github.io/foundations-map/screenshots/sector-3d.png",
+      "https://p-o-d.github.io/foundations-map/screenshots/trade-heatmap.png",
       "https://p-o-d.github.io/foundations-map/screenshots/filter-view.png"
     ],
-    "description": "A native 2D galaxy map, live savegame parser, and GPU-accelerated 3D sector holotable for X4: Foundations.",
+    "description": "A native 2D galaxy map, trade profitability heat map, live savegame viewer, full mod & total conversion reader, and GPU-accelerated 3D sector holotable with live 3D model previews for X4: Foundations.",
     "offers": {
       "@type": "Offer",
       "price": "0",
@@ -164,7 +165,7 @@
 
     .lead {
       margin: 0 auto 28px;
-      max-width: 640px;
+      max-width: 660px;
       font-size: 16.5px;
       color: var(--text-secondary);
     }
@@ -382,6 +383,7 @@
         <a href="#screenshots">Screenshots</a>
         <a href="#features">Features</a>
         <a href="#controls">Controls</a>
+        <a href="https://www.nexusmods.com/x4foundations/mods/2645">Nexus Mods</a>
         <a href="https://github.com/p-o-d/foundations-map">GitHub</a>
       </nav>
     </div>
@@ -389,29 +391,30 @@
 
   <main id="top">
     <section class="hero container">
-      <div class="badge">v0.1.0 · Native Rust · Linux &amp; Windows</div>
+      <div class="badge">v0.5.0 · Native Rust · Linux &amp; Windows</div>
       <h1>Live 2D &amp; 3D Galaxy Map for X4: Foundations</h1>
       <p class="lead">
-        A standalone second-monitor tactical map and hardware-accelerated 3D sector holotable that reads directly from your local X4 archives and live savegames.
+        A standalone second-monitor tactical map, trade profitability heat map, and hardware-accelerated 3D sector holotable with live 3D model previews—reading directly from your local X4 archives, mods, and savegames.
       </p>
       <div class="cta-row">
-        <a class="btn btn-primary" href="https://github.com/p-o-d/foundations-map/releases/download/v0.1.0/foundations-map-windows-x86_64.exe">Download for Windows</a>
-        <a class="btn btn-primary" href="https://github.com/p-o-d/foundations-map/releases/download/v0.1.0/foundations-map-linux-x86_64">Download for Linux</a>
+        <a class="btn btn-primary" href="https://github.com/p-o-d/foundations-map/releases/download/v0.5.0/foundations-map-windows-x86_64.exe">Download for Windows</a>
+        <a class="btn btn-primary" href="https://github.com/p-o-d/foundations-map/releases/download/v0.5.0/foundations-map-linux-x86_64">Download for Linux</a>
         <a class="btn" href="https://github.com/p-o-d/foundations-map">Source on GitHub</a>
       </div>
-      <div class="meta-note">Free &amp; open source (MIT) · Zero mods required · Auto-detects Steam, Proton &amp; GOG installs</div>
+      <div class="meta-note">Free &amp; open source (MIT) · No *modified* tag · Supports Vanilla, DLCs, VRO &amp; Total Conversions (SWI)</div>
     </section>
 
     <section id="screenshots" class="showcase container">
       <div class="tabs" role="tablist" aria-label="Application Views">
         <button class="tab active" role="tab" aria-selected="true" onclick="showShot('galaxy', this)">2D Galaxy Map</button>
-        <button class="tab" role="tab" aria-selected="false" onclick="showShot('sector', this)">3D Sector Holotable</button>
+        <button class="tab" role="tab" aria-selected="false" onclick="showShot('sector', this)">3D Holotable &amp; Model Preview</button>
+        <button class="tab" role="tab" aria-selected="false" onclick="showShot('trade', this)">Trade Heat Map</button>
         <button class="tab" role="tab" aria-selected="false" onclick="showShot('filter', this)">Tactical Filters</button>
       </div>
       <div class="frame">
-        <img id="shot-img" src="screenshots/galaxy-map.png" alt="Foundations Map 2D Galaxy Map showing Argon Prime and Sector Inspector" width="1400" height="900" />
+        <img id="shot-img" src="screenshots/galaxy-map.png" alt="Foundations Map 2D Galaxy Map with Sector Inspector open" width="1400" height="900" />
         <div class="caption">
-          <span id="shot-caption">2D Universe Map with live faction ownership, active &amp; inactive gate connections, and the Sector Inspector.</span>
+          <span id="shot-caption">2D Universe Map with live faction ownership, active &amp; dormant gate connections, and the Sector Inspector.</span>
           <a href="https://github.com/p-o-d/foundations-map/releases/latest">All Releases →</a>
         </div>
       </div>
@@ -420,31 +423,31 @@
     <section id="features" class="block">
       <div class="container">
         <h2>Built for Second-Monitor X4 Command</h2>
-        <p class="section-sub">Reads base-game and DLC `.cat`/`.dat` archives directly—no mods, no game restarts, and sub-second save reloads.</p>
+        <p class="section-sub">Reads base-game, DLC, and modded <code>.cat</code>/<code>.dat</code> archives directly—no game modification, sub-second save reloads, and near-zero idle GPU usage.</p>
         <div class="grid">
           <article class="card">
-            <h3>2D Universe Hex Map</h3>
-            <p>Full base + DLC sector layout with live faction territory overrides, active &amp; dormant jumpgates, animated one-way superhighways, and player tracking.</p>
+            <h3>Full Mod &amp; Total Conversion Support</h3>
+            <p>Mod-aware VFS loads Steam Workshop &amp; loose extensions, <code>subst_*.cat</code> replacements, and RFC 5261 XML diff patches—auto-matching your savegame's active mods (including Star Wars Interworlds &amp; VRO).</p>
           </article>
           <article class="card">
-            <h3>3D GPU Sector Holotable</h3>
-            <p>Hardware-accelerated <code>wgpu</code> 3D view with 4× MSAA, Reversed-Z depth precision across 400+ km sectors, sculpted jumpgates, and volumetric altitude stems.</p>
+            <h3>3D Holotable &amp; Floating Model Preview</h3>
+            <p>Hardware-accelerated <code>wgpu</code> 3D sector view with 4× MSAA and Reversed-Z precision, plus a live <code>.xmf</code> 3D Model Preview card assembling ship modules, cockpit glass, and mega-complex stations with turntable play/pause and ratio-locked corner drag-resize.</p>
           </article>
           <article class="card">
-            <h3>Live Savegame Watcher</h3>
-            <p>Parallel streaming parser handles 300+ MB compressed <code>.xml.gz</code> and uncompressed <code>.xml</code> saves automatically whenever you quicksave or autosave.</p>
+            <h3>Trade Overhaul &amp; Profitability Heat Map</h3>
+            <p>Search any ware in Omni-Search (<code>/</code> or <code>Ctrl+F</code>) to paint a galaxy-wide Buy/Sell profitability heat map, and inspect station &amp; resupplier trade offers graded against ware min/avg/max price bands.</p>
           </article>
           <article class="card">
-            <h3>Omni-Search &amp; Trade Offers</h3>
-            <p>Press <code>/</code> or <code>Ctrl+F</code> to find sectors, stations, ships, ID codes, or active ware buy/sell offers ranked by price across the entire universe.</p>
+            <h3>Live Hull, Shield, Cargo &amp; Wreck Scrap</h3>
+            <p>Inspect live Shield (MJ) and Hull (HP) integrity bars, Ship Cargo bays with storage-class tags and <code>m³</code> fill bars, docked vessels, and Wreck Scrap yields with <code>TOWABLE</code> / <code>DISMANTLE</code> salvage badges.</p>
           </article>
           <article class="card">
-            <h3>Tactical Map Filters</h3>
-            <p>Instantly highlight all Wharfs, Shipyards, Trade Stations, Mineable Resources, or Free Ships across every sector with single-key shortcuts (<code>1</code>–<code>6</code>).</p>
+            <h3>Tactical Map Filters (1–6)</h3>
+            <p>Instantly highlight all Wharfs, Shipyards, Trade Stations, Mineable Resources, or Free Ships across vanilla or 400+ sector modded universes with single-key shortcuts and hover hit lists.</p>
           </article>
           <article class="card">
-            <h3>Zero-Config Discovery &amp; Localization</h3>
-            <p>Auto-detects Steam libraries across drives, Proton <code>compatdata</code>, Flatpak/Snap, GOG, Heroic, and Steam language—with a guided folder picker fallback.</p>
+            <h3>Sub-Second Sync &amp; Zero-Idle-GPU</h3>
+            <p>Parallel streaming parser handles 300+ MB <code>.xml.gz</code> and <code>.xml</code> saves automatically on quicksave/autosave, while focus-gated animations and dirty-skip rendering keep background GPU load near zero.</p>
           </article>
         </div>
       </div>
@@ -464,14 +467,16 @@
               </tr>
             </thead>
             <tbody>
-              <tr><td>Global</td><td><kbd>Ctrl+F</kbd> or <kbd>/</kbd></td><td>Open global omni-search (sectors, ships, stations, wares)</td></tr>
+              <tr><td>Global</td><td><kbd>Ctrl+F</kbd> or <kbd>/</kbd></td><td>Open global omni-search (sectors, ships, stations, wares &amp; Buy/Sell heat maps)</td></tr>
               <tr><td>Global</td><td><kbd>R</kbd> or <kbd>F5</kbd></td><td>Reload latest X4 savegame</td></tr>
               <tr><td>Global</td><td><kbd>F</kbd> or <kbd>0</kbd></td><td>Fit view to galaxy or current 3D sector</td></tr>
-              <tr><td>Global</td><td><kbd>Esc</kbd></td><td>Clear selection / exit 3D holotable back to 2D galaxy map</td></tr>
+              <tr><td>Global</td><td><kbd>+</kbd> / <kbd>-</kbd> &amp; <kbd>?</kbd></td><td>Zoom in / out &amp; toggle keyboard shortcuts</td></tr>
+              <tr><td>Global</td><td><kbd>Esc</kbd></td><td>Clear selection / exit active trade heat map / return from 3D to 2D map</td></tr>
               <tr><td>2D Map</td><td><kbd>Double-Click</kbd> / <kbd>Enter</kbd></td><td>Open selected sector in 3D Sector Holotable</td></tr>
-              <tr><td>2D Map</td><td><kbd>1</kbd>–<kbd>6</kbd></td><td>Switch map filters (Normal, Wharfs, Shipyards, Trade, Resources, Free Ships)</td></tr>
-              <tr><td>3D Sector</td><td><kbd>Left Drag</kbd> / <kbd>Right Drag</kbd> / <kbd>WASD</kbd></td><td>Orbit camera and pan across the ecliptic plane</td></tr>
+              <tr><td>2D Map</td><td><kbd>1</kbd>–<kbd>6</kbd></td><td>Switch map filters (Normal, Wharfs, Shipyards, Trade Stations, Resources, Free Ships)</td></tr>
+              <tr><td>3D Sector</td><td><kbd>Left Drag</kbd> / <kbd>Right Drag</kbd> / <kbd>WASD</kbd></td><td>Orbit camera and pan across the ecliptic plane (Middle Drag &amp; Arrows also pan)</td></tr>
               <tr><td>3D Sector</td><td><kbd>T</kbd> / <kbd>Double-Click Gate</kbd></td><td>Snap top-down view / jump directly into destination sector</td></tr>
+              <tr><td>3D Preview</td><td><kbd>Drag</kbd> / <kbd>Scroll</kbd> / <kbd>Corner Grip</kbd></td><td>Orbit, zoom, double-click reset, or ratio-locked corner drag-resize the 3D model preview</td></tr>
             </tbody>
           </table>
         </div>
@@ -485,6 +490,7 @@
       <div>
         <a href="https://github.com/p-o-d/foundations-map">Repository</a> ·
         <a href="https://github.com/p-o-d/foundations-map/releases">Releases</a> ·
+        <a href="https://www.nexusmods.com/x4foundations/mods/2645">Nexus Mods</a> ·
         <a href="https://github.com/p-o-d/foundations-map/issues">Issues</a>
       </div>
     </div>
@@ -494,18 +500,23 @@
     const shots = {
       galaxy: {
         src: "screenshots/galaxy-map.png",
-        alt: "Foundations Map 2D Galaxy Map showing Argon Prime and Sector Inspector",
-        caption: "2D Universe Map with live faction ownership, active & inactive gate connections, and the Sector Inspector."
+        alt: "Foundations Map 2D Galaxy Map with Sector Inspector open",
+        caption: "2D Universe Map with live faction ownership, active & dormant gate connections, and the Sector Inspector."
       },
       sector: {
         src: "screenshots/sector-3d.png",
-        alt: "Foundations Map 3D Sector Holotable in Argon Prime with sculpted active and dormant jumpgates and live trade offers",
-        caption: "3D Sector Holotable in Argon Prime showing active & dormant sculpted jumpgates, elevation stems, and live trade offers."
+        alt: "Foundations Map 3D Sector Holotable with floating 3D Model Preview card and live Hull, Shield, Cargo, and Trade Inspector",
+        caption: "3D Sector Holotable with live floating 3D Model Preview (turntable, corner drag-resize) and Hull, Shield, Cargo & Trade Offers inspector."
+      },
+      trade: {
+        src: "screenshots/trade-heatmap.png",
+        alt: "Foundations Map 2D Trade Profitability Heat Map showing Buy and Sell opportunities across the galaxy",
+        caption: "2D Trade Profitability Heat Map launched from Omni-Search, grading sectors against ware min/avg/max price bands with instant Buy/Sell switching."
       },
       filter: {
         src: "screenshots/filter-view.png",
-        alt: "Foundations Map filtered by Shipyards across the galaxy",
-        caption: "Tactical Shipyards filter highlighting all 23 matching sectors across the galaxy."
+        alt: "Foundations Map Tactical Filters highlighting matching sectors across the galaxy",
+        caption: "Tactical Map Filters (keys 1–6) highlighting matching Wharfs, Shipyards, Trade Stations, Resources, or Free Ships across the galaxy."
       }
     };
 
