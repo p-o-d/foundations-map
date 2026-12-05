@@ -1,10 +1,9 @@
-//! Lightweight native OS folder picker with zero extra crate dependencies.
+//! Lightweight native OS folder picker.
 //!
 //! Spawns the OS dialog on a background thread so the GPU/egui loop never
 //! stalls while the user navigates folders:
 //! - **Linux**:   `zenity` → `kdialog` → `yad`
-//! - **Windows**: WinForms `FolderBrowserDialog` (modern Vista/Win11 style) via
-//!   hidden `powershell.exe -STA` (`CREATE_NO_WINDOW`)
+//! - **Windows**: Native Win32 COM `IFileOpenDialog` (`rfd::FileDialog`)
 //! - **macOS**:   `osascript` `choose folder`
 
 use std::path::{Path, PathBuf};
@@ -89,38 +88,11 @@ fn pick_folder_blocking(title: &str, initial_dir: Option<&Path>) -> Option<PathB
 
 #[cfg(target_os = "windows")]
 fn pick_folder_blocking(title: &str, initial_dir: Option<&Path>) -> Option<PathBuf> {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let esc_title = title.replace('\'', "''");
-    let init_line = initial_dir
-        .filter(|d| d.is_dir())
-        .map(|d| {
-            let esc = d.to_string_lossy().replace('\'', "''");
-            format!("$d.SelectedPath = '{esc}';")
-        })
-        .unwrap_or_default();
-
-    let script = format!(
-        "Add-Type -AssemblyName System.Windows.Forms; \
-         $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
-         $d.Description = '{esc_title}'; \
-         $d.UseDescriptionForTitle = $true; \
-         $d.ShowNewFolderButton = $false; \
-         {init_line} \
-         if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ \
-             [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-             Write-Output $d.SelectedPath \
-         }}"
-    );
-
-    let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    parse_stdout_path(&out)
+    let mut dialog = rfd::FileDialog::new().set_title(title);
+    if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
+        dialog = dialog.set_directory(dir);
+    }
+    dialog.pick_folder()
 }
 
 #[cfg(target_os = "macos")]
@@ -147,6 +119,7 @@ fn pick_folder_blocking(_title: &str, _initial_dir: Option<&Path>) -> Option<Pat
     None
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn parse_stdout_path(out: &std::process::Output) -> Option<PathBuf> {
     if !out.status.success() {
         return None;

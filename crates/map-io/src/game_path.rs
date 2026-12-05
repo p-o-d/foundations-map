@@ -835,17 +835,17 @@ fn windows_steam_registry_roots() -> Vec<PathBuf> {
     use winreg::enums::*;
     let mut out = Vec::new();
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    if let Ok(key) = hkcu.open_subkey(r"Software\Valve\Steam") {
-        if let Ok(p) = key.get_value::<String, _>("SteamPath") {
-            out.push(PathBuf::from(p));
-        }
+    if let Ok(key) = hkcu.open_subkey(r"Software\Valve\Steam")
+        && let Ok(p) = key.get_value::<String, _>("SteamPath")
+    {
+        out.push(PathBuf::from(p));
     }
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     for sub in [r"SOFTWARE\WOW6432Node\Valve\Steam", r"SOFTWARE\Valve\Steam"] {
-        if let Ok(key) = hklm.open_subkey(sub) {
-            if let Ok(p) = key.get_value::<String, _>("InstallPath") {
-                out.push(PathBuf::from(p));
-            }
+        if let Ok(key) = hklm.open_subkey(sub)
+            && let Ok(p) = key.get_value::<String, _>("InstallPath")
+        {
+            out.push(PathBuf::from(p));
         }
     }
     out
@@ -863,10 +863,10 @@ fn windows_registry_game_paths() -> Vec<PathBuf> {
         r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Steam App 392160",
         r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Steam App 392160",
     ] {
-        if let Ok(key) = hklm.open_subkey(sub) {
-            if let Ok(loc) = key.get_value::<String, _>("InstallLocation") {
-                out.push(PathBuf::from(loc));
-            }
+        if let Ok(key) = hklm.open_subkey(sub)
+            && let Ok(loc) = key.get_value::<String, _>("InstallLocation")
+        {
+            out.push(PathBuf::from(loc));
         }
     }
 
