@@ -1254,7 +1254,7 @@ impl eframe::App for App {
                 }
             }
 
-            // Quick filter hotkeys 1–6 in 2D Universe Map mode
+            // Quick filter hotkeys 1–7 in 2D Universe Map mode
             if matches!(self.view_mode, ViewMode::UniverseMap { .. }) {
                 let modes = MapFilterMode::all();
                 let keys = [
@@ -1264,6 +1264,7 @@ impl eframe::App for App {
                     egui::Key::Num4,
                     egui::Key::Num5,
                     egui::Key::Num6,
+                    egui::Key::Num7,
                 ];
                 for (k, &mode) in keys.iter().zip(modes.iter()) {
                     if ui.input(|i| i.key_pressed(*k)) {

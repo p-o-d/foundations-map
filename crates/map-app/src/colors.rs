@@ -544,10 +544,31 @@ fn compose_body(
     }
 
     use map_domain::world::LiveObjectKind;
-    let is_station = matches!(world.kinds.get(&eid), Some(LiveObjectKind::Station));
+    let kind = world.kinds.get(&eid);
+    let is_station = matches!(kind, Some(LiveObjectKind::Station));
+    let is_vault =
+        matches!(kind, Some(LiveObjectKind::Vault)) || world.vault_state_of(eid).is_some();
 
     if is_station {
         let body = resolve_station_body(world, universe, eid, macro_name);
+        if !body.is_empty() {
+            parts.push(body);
+        }
+    } else if is_vault {
+        let body = resolve_class_name(world, universe, eid, macro_name).unwrap_or_else(|| {
+            if let Some(vs) = world.vault_state_of(eid) {
+                vs.kind.label().to_string()
+            } else {
+                let m = macro_name.to_ascii_lowercase();
+                if m.contains("erlking") {
+                    "Erlking Vault".to_string()
+                } else if m.contains("timelines") {
+                    "Timelines Vault".to_string()
+                } else {
+                    "Data Vault".to_string()
+                }
+            }
+        });
         if !body.is_empty() {
             parts.push(body);
         }
@@ -1373,5 +1394,62 @@ mod tests {
             resolve_ware_name(&u, "mod_beskar_ingot"),
             "Mod Beskar Ingot"
         );
+    }
+
+    #[test]
+    fn resolve_entity_label_prettifies_vault_macros_without_localization() {
+        use map_domain::ids::{FactionId, SectorId};
+        use map_domain::universe::Universe;
+        use map_domain::world::{LiveObjectKind, VaultKind, VaultState, World};
+
+        let mut u = Universe::default();
+        u.faction_strings.insert("ownerless".into(), FactionId(9));
+        let mut w = World::new();
+        w.insert_entity(
+            1,
+            "landmarks_vault_01_macro".into(),
+            LiveObjectKind::Vault,
+            Some(FactionId(9)),
+            glam::Vec3::ZERO,
+            SectorId(1),
+            None,
+            Some("KHM-143".into()),
+        );
+        w.vault_states.insert(
+            1,
+            VaultState {
+                kind: VaultKind::DataVault,
+                is_opened: false,
+                has_unlocked_tag: false,
+                known_to_player: true,
+                remaining_pickups: 2,
+                has_data_leak: true,
+                blueprint_ids: Vec::new(),
+            },
+        );
+        w.insert_entity(
+            2,
+            "landmarks_erlking_vault_03_macro".into(),
+            LiveObjectKind::Vault,
+            Some(FactionId(9)),
+            glam::Vec3::ZERO,
+            SectorId(1),
+            None,
+            Some("LHT-192".into()),
+        );
+        w.vault_states.insert(
+            2,
+            VaultState {
+                kind: VaultKind::ErlkingVault,
+                is_opened: true,
+                has_unlocked_tag: true,
+                known_to_player: true,
+                remaining_pickups: 0,
+                has_data_leak: false,
+                blueprint_ids: Vec::new(),
+            },
+        );
+        assert_eq!(resolve_entity_label(&w, &u, 1), "Data Vault (KHM-143)");
+        assert_eq!(resolve_entity_label(&w, &u, 2), "Erlking Vault (LHT-192)");
     }
 }

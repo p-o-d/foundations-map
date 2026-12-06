@@ -214,10 +214,25 @@ pub fn draw_icon_frame(
                 match icon {
                     IconId::Anomaly => ANOMALY_VIOLET,
                     IconId::ResourceZone => RESOURCE_RIM_COLOR,
+                    IconId::VaultClosed => theme::VAULT_CLOSED,
+                    IconId::VaultOpened => theme::VAULT_OPENED,
                     _ => STATIC_FRAME_COLOR,
                 }
             };
-            draw_static_frame_tinted(painter, center, half, stroke, rim);
+            let (glow_boost, dim_interior) = match icon {
+                IconId::VaultClosed => (true, false),
+                IconId::VaultOpened => (false, !selected),
+                _ => (false, false),
+            };
+            draw_static_frame_tinted_styled(
+                painter,
+                center,
+                half,
+                stroke,
+                rim,
+                glow_boost,
+                dim_interior,
+            );
         }
         SuperCategory::Ship => {}
     }
@@ -230,14 +245,42 @@ fn draw_static_frame_tinted(
     stroke: f32,
     color: Color32,
 ) {
+    draw_static_frame_tinted_styled(painter, center, half, stroke, color, false, false);
+}
+
+fn draw_static_frame_tinted_styled(
+    painter: &Painter,
+    center: Pos2,
+    half: f32,
+    stroke: f32,
+    color: Color32,
+    glow_boost: bool,
+    dim_interior: bool,
+) {
     let is_mini = half < 7.0;
     let radius = half * 1.07;
 
     // 1. Subtle outer ambient halo.
-    let glow_pts = point_top_hexagon(center, radius + if is_mini { 0.9 } else { 2.0 });
+    let halo_pad = if is_mini {
+        0.9
+    } else if glow_boost {
+        2.8
+    } else {
+        2.0
+    };
+    let halo_alpha = if is_mini {
+        if glow_boost { 28 } else { 18 }
+    } else if glow_boost {
+        44
+    } else if dim_interior {
+        12
+    } else {
+        24
+    };
+    let glow_pts = point_top_hexagon(center, radius + halo_pad);
     painter.add(Shape::convex_polygon(
         glow_pts,
-        theme::with_alpha(color, if is_mini { 18 } else { 24 }),
+        theme::with_alpha(color, halo_alpha),
         Stroke::NONE,
     ));
 
@@ -245,26 +288,38 @@ fn draw_static_frame_tinted(
     let hex_pts = point_top_hexagon(center, radius);
     painter.add(Shape::convex_polygon(
         hex_pts.clone(),
-        theme::with_alpha(theme::BG_VOID, 224),
+        theme::with_alpha(theme::BG_VOID, if dim_interior { 236 } else { 224 }),
         Stroke::NONE,
     ));
     let inner_pts = point_top_hexagon(center, (radius - 0.45).max(1.0));
+    let wash_alpha = if glow_boost {
+        36
+    } else if dim_interior {
+        10
+    } else {
+        20
+    };
     painter.add(Shape::convex_polygon(
         inner_pts,
-        theme::with_alpha(color, 20),
+        theme::with_alpha(color, wash_alpha),
         Stroke::NONE,
     ));
 
     // 3. Crisp hexagonal rim stroke.
+    let rim_col = if dim_interior {
+        theme::with_alpha(color, 195)
+    } else {
+        color
+    };
     painter.add(Shape::Path(egui::epaint::PathShape {
         points: hex_pts.clone(),
         closed: true,
         fill: Color32::TRANSPARENT,
-        stroke: egui::epaint::PathStroke::new(stroke, color),
+        stroke: egui::epaint::PathStroke::new(stroke, rim_col),
     }));
 
     // 4. Luminous crown highlight along the upper two crystal edges.
-    if !is_mini {
+    if !is_mini && !dim_interior {
         let crown_col = theme::with_alpha(theme::lerp_color(color, Color32::WHITE, 0.68), 205);
         let crown_stroke = Stroke::new((stroke * 0.72).max(0.95), crown_col);
         painter.line_segment([hex_pts[5], hex_pts[0]], crown_stroke);
@@ -358,6 +413,40 @@ pub fn draw_anomaly_pulse(painter: &Painter, center: Pos2, half: f32, time: f32,
         center,
         r2,
         Stroke::new(0.95, theme::with_alpha(secondary_col, a2)),
+    );
+}
+
+/// Slow warm amber-gold beacon pulse drawn behind closed Data/Erlking Vault
+/// icons in 3D view so unopened vaults stand out immediately without clutter.
+pub fn draw_vault_beacon(painter: &Painter, center: Pos2, half: f32, time: f32, selected: bool) {
+    let base_col = if selected {
+        SELECTION_COLOR
+    } else {
+        theme::VAULT_CLOSED
+    };
+    let highlight_col = theme::lerp_color(base_col, Color32::WHITE, 0.45);
+    let wave = (time * 0.42).fract();
+    let ring_r = half + 2.8 + wave * 12.0;
+    let ring_alpha = ((1.0 - wave) * (1.0 - wave) * 160.0).round() as u8;
+    let breath = 0.5 + 0.5 * (time * 2.1).sin();
+    let glow_alpha = (20.0 + breath * 16.0).round() as u8;
+
+    painter.circle_filled(center, half + 3.6, theme::with_alpha(base_col, glow_alpha));
+    painter.circle_stroke(
+        center,
+        ring_r,
+        Stroke::new(1.25, theme::with_alpha(base_col, ring_alpha)),
+    );
+    painter.circle_stroke(
+        center,
+        half + 2.2 + ((wave + 0.5).fract()) * 8.5,
+        Stroke::new(
+            0.85,
+            theme::with_alpha(
+                highlight_col,
+                ((1.0 - (wave + 0.5).fract()) * 70.0).round() as u8,
+            ),
+        ),
     );
 }
 
@@ -469,6 +558,8 @@ pub fn draw_glyph(
 
         IconId::Anomaly => glyph_anomaly(painter, center, s, frame_color),
         IconId::ResourceZone => glyph_resource_zone(painter, center, s, frame_color),
+        IconId::VaultClosed => glyph_vault_closed(painter, center, s, frame_color),
+        IconId::VaultOpened => glyph_vault_opened(painter, center, s, frame_color),
     }
 }
 
@@ -1458,6 +1549,140 @@ fn glyph_resource_zone(p: &Painter, c: Pos2, s: f32, accent: Color32) {
     );
 }
 
+/// Solid locked padlock/vault silhouette (closed shackle + filled chamfered
+/// vault body + keyhole pip) for unopened Data & Erlking Vaults.
+fn glyph_vault_closed(p: &Painter, c: Pos2, s: f32, accent: Color32) {
+    let selected = accent == SELECTION_COLOR;
+    let primary = if selected {
+        SELECTION_COLOR
+    } else {
+        theme::VAULT_CLOSED
+    };
+    let hi = theme::lerp_color(primary, Color32::WHITE, 0.58);
+
+    // 1. Closed padlock shackle arch + vertical legs.
+    let shackle_w = (1.15 * s).max(1.0);
+    let shackle_stroke = Stroke::new(shackle_w, hi);
+    let arch_center = Pos2::new(c.x, c.y - 2.35 * s);
+    let arch_r = 2.05 * s;
+    stroke_arc(p, arch_center, arch_r, -PI, 0.0, 10, shackle_stroke);
+    p.line_segment(
+        [
+            Pos2::new(c.x - 2.05 * s, c.y - 2.35 * s),
+            Pos2::new(c.x - 2.05 * s, c.y - 0.55 * s),
+        ],
+        shackle_stroke,
+    );
+    p.line_segment(
+        [
+            Pos2::new(c.x + 2.05 * s, c.y - 2.35 * s),
+            Pos2::new(c.x + 2.05 * s, c.y - 0.55 * s),
+        ],
+        shackle_stroke,
+    );
+
+    // 2. Solid chamfered vault lock body.
+    path_convex(
+        p,
+        c,
+        s,
+        primary,
+        &[
+            (-3.2, -0.8),
+            (3.2, -0.8),
+            (3.95, 0.0),
+            (3.95, 3.85),
+            (3.05, 4.75),
+            (-3.05, 4.75),
+            (-3.95, 3.85),
+            (-3.95, 0.0),
+        ],
+    );
+
+    // Subtle upper metallic bevel strip for crisp depth.
+    p.line_segment(
+        [
+            Pos2::new(c.x - 2.9 * s, c.y - 0.45 * s),
+            Pos2::new(c.x + 2.9 * s, c.y - 0.45 * s),
+        ],
+        Stroke::new((0.75 * s).max(0.75), theme::with_alpha(Color32::WHITE, 195)),
+    );
+
+    // 3. Dark recessed keyhole pip + vertical slot.
+    let hole_col = theme::BG_VOID;
+    p.circle_filled(Pos2::new(c.x, c.y + 1.45 * s), 1.05 * s, hole_col);
+    rect_fill(p, c, s, hole_col, -0.46, 1.85, 0.92, 1.85);
+}
+
+/// Hollow unlocked vault silhouette (lifted open shackle + outlined vault body
+/// + crisp check mark inside) for already-opened vaults.
+fn glyph_vault_opened(p: &Painter, c: Pos2, s: f32, accent: Color32) {
+    let selected = accent == SELECTION_COLOR;
+    let primary = if selected {
+        SELECTION_COLOR
+    } else {
+        theme::VAULT_OPENED
+    };
+    let check_col = if selected {
+        Color32::WHITE
+    } else {
+        theme::lerp_color(primary, Color32::WHITE, 0.45)
+    };
+
+    // 1. Lifted/open shackle shifted to the right so the left leg is visibly unlatched.
+    let shackle_w = (1.0 * s).max(0.9);
+    let shackle_stroke = Stroke::new(shackle_w, check_col);
+    let arch_center = Pos2::new(c.x + 1.25 * s, c.y - 2.85 * s);
+    let arch_r = 1.95 * s;
+    stroke_arc(p, arch_center, arch_r, -PI * 0.92, 0.0, 10, shackle_stroke);
+    // Right leg anchored into the body; left leg intentionally ends above the body.
+    p.line_segment(
+        [
+            Pos2::new(c.x + 3.20 * s, c.y - 2.85 * s),
+            Pos2::new(c.x + 3.20 * s, c.y - 0.55 * s),
+        ],
+        shackle_stroke,
+    );
+
+    // 2. Hollow outlined chamfered vault body (faint fill + crisp outline).
+    let body_pts = scale_pts(
+        c,
+        s,
+        &[
+            (-3.2, -0.7),
+            (3.2, -0.7),
+            (3.85, 0.05),
+            (3.85, 3.85),
+            (3.0, 4.65),
+            (-3.0, 4.65),
+            (-3.85, 3.85),
+            (-3.85, 0.05),
+        ],
+    );
+    p.add(Shape::convex_polygon(
+        body_pts.clone(),
+        theme::with_alpha(primary, 36),
+        Stroke::NONE,
+    ));
+    p.add(Shape::Path(egui::epaint::PathShape {
+        points: body_pts,
+        closed: true,
+        fill: Color32::TRANSPARENT,
+        stroke: egui::epaint::PathStroke::new((1.05 * s).max(0.95), primary),
+    }));
+
+    // 3. Crisp checkmark inside the hollow vault body.
+    let check_pts = vec![
+        Pos2::new(c.x - 1.85 * s, c.y + 1.95 * s),
+        Pos2::new(c.x - 0.35 * s, c.y + 3.35 * s),
+        Pos2::new(c.x + 2.15 * s, c.y + 0.65 * s),
+    ];
+    p.add(Shape::line(
+        check_pts,
+        Stroke::new((1.15 * s).max(1.0), check_col),
+    ));
+}
+
 // -------------------------------------------------------------------------
 // Geometry & drawing helpers
 // -------------------------------------------------------------------------
@@ -2026,6 +2251,8 @@ mod tests {
             IconId::Transport,
             IconId::Anomaly,
             IconId::ResourceZone,
+            IconId::VaultClosed,
+            IconId::VaultOpened,
         ];
         let faction_colors = [
             Color32::from_rgb(56, 189, 248),  // Argon / Cyan
@@ -2042,11 +2269,13 @@ mod tests {
             Color32::from_rgb(245, 158, 11),  // Transport
             Color32::from_rgb(176, 132, 252), // Anomaly
             Color32::from_rgb(132, 168, 198), // ResourceZone
+            theme::VAULT_CLOSED,              // VaultClosed
+            theme::VAULT_OPENED,              // VaultOpened
         ];
 
         let ctx = egui::Context::default();
         let raw_input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 260.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(860.0, 260.0))),
             ..Default::default()
         };
         let mut output = ctx.run_ui(raw_input, |ui| {
@@ -2063,13 +2292,24 @@ mod tests {
                 let c0 = Pos2::new(x, 38.0);
                 if ic == IconId::Anomaly {
                     draw_anomaly_pulse(&painter, c0, HALF_NORMAL, 0.35, false);
+                } else if ic == IconId::VaultClosed {
+                    draw_vault_beacon(&painter, c0, HALF_NORMAL, 0.35, false);
                 }
                 match ic.super_category() {
                     SuperCategory::Station => {
                         draw_station_frame(&painter, c0, HALF_NORMAL, STROKE_NORMAL, col);
                     }
                     SuperCategory::Static => {
-                        draw_static_frame(&painter, c0, HALF_NORMAL, STROKE_NORMAL, false);
+                        draw_icon_frame(
+                            &painter,
+                            ic,
+                            c0,
+                            HALF_NORMAL,
+                            STROKE_NORMAL,
+                            col,
+                            false,
+                            false,
+                        );
                     }
                     SuperCategory::Ship => {}
                 }
@@ -2079,6 +2319,8 @@ mod tests {
                 let c1 = Pos2::new(x, 102.0);
                 if ic == IconId::Anomaly {
                     draw_anomaly_pulse(&painter, c1, HALF_SELECTED, 0.35, true);
+                } else if ic == IconId::VaultClosed {
+                    draw_vault_beacon(&painter, c1, HALF_SELECTED, 0.35, true);
                 }
                 draw_selection_reticle(&painter, c1, HALF_SELECTED, SELECTION_COLOR, 0.5);
                 match ic.super_category() {

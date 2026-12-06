@@ -61,6 +61,10 @@ pub const WARN_AMBER: Color32 = Color32::from_rgb(245, 158, 11);
 pub const DANGER_RED: Color32 = Color32::from_rgb(248, 113, 113);
 /// Wreck / derelict neutral slate.
 pub const WRECK_SLATE: Color32 = Color32::from_rgb(148, 163, 184);
+/// Unopened / closed Data Vault or Erlking Vault (vibrant treasure amber-gold).
+pub const VAULT_CLOSED: Color32 = Color32::from_rgb(255, 168, 38);
+/// Opened / looted Data Vault or Erlking Vault (muted patina slate-teal).
+pub const VAULT_OPENED: Color32 = Color32::from_rgb(108, 154, 152);
 
 // ── Colour utilities ───────────────────────────────────────────────────────
 /// Return `c` with a new unmultiplied alpha byte (always valid RGBA).
@@ -151,15 +155,32 @@ pub fn section_label(ui: &mut egui::Ui, text: &str) {
 }
 
 /// Render a compact rounded pill badge with tinted fill and crisp stroke.
+///
+/// Allocates an exact widget size from the shaped text galley so
+/// `ui.horizontal_wrapped` wraps pills cleanly onto the next line before
+/// overflowing narrow panels.
 pub fn pill_badge(ui: &mut egui::Ui, text: &str, color: Color32) {
-    egui::Frame::new()
-        .fill(with_alpha(color, 30))
-        .stroke(Stroke::new(1.0, with_alpha(color, 110)))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(7, 2))
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(10.5).strong().color(color));
-        });
+    let font = FontId::proportional(10.5);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, color);
+    let pad = Vec2::new(7.0, 2.0);
+    let size = galley.size() + pad * 2.0;
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let cr = CornerRadius::same(10);
+        let painter = ui.painter();
+        painter.rect_filled(rect, cr, with_alpha(color, 30));
+        painter.rect_stroke(
+            rect,
+            cr,
+            Stroke::new(1.0, with_alpha(color, 110)),
+            egui::StrokeKind::Inside,
+        );
+        let text_pos = egui::Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, galley, color);
+    }
 }
 
 // ── Shared formatting helpers ──────────────────────────────────────────────
@@ -654,11 +675,13 @@ mod tests {
                     );
                 }
             }
-            let swap_w = ui.fonts_mut(|f| f.glyph_width(&font, '⇄'));
-            assert!(
-                swap_w.is_finite() && swap_w > 0.0,
-                "swap glyph width {swap_w}"
-            );
+            for ch in ['⇄', '✓', '◆', '●'] {
+                let w = ui.fonts_mut(|f| f.glyph_width(&font, ch));
+                assert!(
+                    w.is_finite() && w > 0.0,
+                    "glyph '{ch}' has invalid width {w}"
+                );
+            }
         });
         out.textures_delta.clear();
     }

@@ -66,6 +66,9 @@ struct CachedSectorData {
     faction_tint: [f32; 3],
     header_station_count: usize,
     header_ship_count: usize,
+    header_vault_closed_count: usize,
+    header_vault_opened_count: usize,
+    has_unopened_vaults: bool,
     has_anomalies: bool,
     has_any_active_gates: bool,
     live_entities: Vec<CachedLiveEntity>,
@@ -128,6 +131,9 @@ impl CachedSectorData {
 
         let mut header_station_count = 0usize;
         let mut header_ship_count = 0usize;
+        let mut header_vault_closed_count = 0usize;
+        let mut header_vault_opened_count = 0usize;
+        let mut has_unopened_vaults = false;
         let mut live_entities = Vec::new();
         let mut live_entity_index = HashMap::new();
 
@@ -151,6 +157,14 @@ impl CachedSectorData {
                 if !is_wreck {
                     match kind_opt {
                         Some(LiveObjectKind::Station) => header_station_count += 1,
+                        Some(LiveObjectKind::Vault) => {
+                            if world.vault_state_of(eid).is_some_and(|v| v.is_opened) {
+                                header_vault_opened_count += 1;
+                            } else {
+                                header_vault_closed_count += 1;
+                                has_unopened_vaults = true;
+                            }
+                        }
                         Some(_) => header_ship_count += 1,
                         None => {}
                     }
@@ -176,9 +190,17 @@ impl CachedSectorData {
                     0
                 };
                 let icon = classify_live_entity(world, eid, kind.clone(), macro_name, owner_str);
-                let color = faction_id
-                    .map(|f| crate::colors::faction_color(universe, f))
-                    .unwrap_or(theme::TEXT_MUTED);
+                let color = if kind.is_vault() {
+                    if icon == IconId::VaultOpened {
+                        theme::VAULT_OPENED
+                    } else {
+                        theme::VAULT_CLOSED
+                    }
+                } else {
+                    faction_id
+                        .map(|f| crate::colors::faction_color(universe, f))
+                        .unwrap_or(theme::TEXT_MUTED)
+                };
 
                 let idx = live_entities.len();
                 live_entity_index.insert(eid, idx);
@@ -201,6 +223,9 @@ impl CachedSectorData {
             faction_tint,
             header_station_count,
             header_ship_count,
+            header_vault_closed_count,
+            header_vault_opened_count,
+            has_unopened_vaults,
             has_anomalies,
             has_any_active_gates,
             live_entities,
@@ -488,14 +513,18 @@ impl SectorView3D {
             }
         }
 
-        // Smooth camera damping tick + gentle 50ms shimmer only when active portals or anomalies
-        // are present AND the window has OS focus (avoids 20Hz background wakeups while playing X4).
+        // Smooth camera damping tick + gentle 50ms shimmer only when active portals, anomalies,
+        // or unopened vaults are present AND the window has OS focus (avoids 20Hz background wakeups while playing X4).
         let has_anomalies = cached_sector.is_some_and(|c| c.has_anomalies);
         let has_active_gates =
             settings.show_3d_gates && cached_sector.is_some_and(|c| c.has_any_active_gates);
+        let has_unopened_vaults =
+            settings.show_3d_vaults && cached_sector.is_some_and(|c| c.has_unopened_vaults);
         if camera.tick(dt) {
             ui.ctx().request_repaint();
-        } else if (has_anomalies || has_active_gates) && ui.ctx().input(|i| i.focused) {
+        } else if (has_anomalies || has_active_gates || has_unopened_vaults)
+            && ui.ctx().input(|i| i.focused)
+        {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
@@ -597,7 +626,26 @@ impl SectorView3D {
                 {
                     let stations = cache.header_station_count;
                     let ships = cache.header_ship_count;
+                    let vaults_closed = cache.header_vault_closed_count;
+                    let vaults_opened = cache.header_vault_opened_count;
                     ui.add_space(8.0);
+                    if vaults_opened > 0 {
+                        theme::pill_badge(
+                            ui,
+                            &format!("✓ {vaults_opened} opened",),
+                            theme::VAULT_OPENED,
+                        );
+                    }
+                    if vaults_closed > 0 {
+                        theme::pill_badge(
+                            ui,
+                            &format!(
+                                "◆ {vaults_closed} vault{}",
+                                if vaults_closed == 1 { "" } else { "s" }
+                            ),
+                            theme::VAULT_CLOSED,
+                        );
+                    }
                     ui.label(
                         egui::RichText::new(format!("{stations} stations · {ships} ships"))
                             .size(11.5)
@@ -618,7 +666,7 @@ impl SectorView3D {
         let hud_left = view_rect.left() + 100.0;
         let hud_right = view_rect.right() - 14.0;
         let hud_avail_w = (hud_right - hud_left).max(0.0);
-        let hud_two_row = hud_avail_w < 540.0;
+        let hud_two_row = hud_avail_w < 600.0;
         let hud_h = if hud_two_row { 74.0 } else { 44.0 };
         let hud_area_rect = Rect::from_min_max(
             Pos2::new(hud_left, view_rect.bottom() - 12.0 - hud_h),
@@ -1383,7 +1431,27 @@ fn draw_hud_layer_group_b(ui: &mut egui::Ui, settings: &mut AppSettings) -> bool
         settings.show_3d_wrecks = !settings.show_3d_wrecks;
         clicked = true;
     }
+    if hud_btn(ui, "Vaults", settings.show_3d_vaults)
+        .on_hover_text("Toggle Data & Erlking Vaults")
+        .clicked()
+    {
+        settings.show_3d_vaults = !settings.show_3d_vaults;
+        clicked = true;
+    }
     clicked
+}
+
+/// Centralized 3D visibility filter for live savegame entities so stations,
+/// ships, vaults, and wrecks respect independent HUD layer toggles.
+fn is_live_entity_visible(kind: &LiveObjectKind, is_wreck: bool, settings: &AppSettings) -> bool {
+    if is_wreck && !settings.show_3d_wrecks {
+        return false;
+    }
+    match kind {
+        LiveObjectKind::Station => settings.show_3d_stations,
+        LiveObjectKind::Vault => settings.show_3d_vaults,
+        _ => settings.show_3d_ships,
+    }
 }
 
 fn hud_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
@@ -1565,16 +1633,11 @@ fn build_stems_and_feet(
 
     // Live entities (iterated directly from the pre-classified cache)
     for ent in &cached.live_entities {
-        if ent.is_wreck && !settings.show_3d_wrecks {
+        if !is_live_entity_visible(&ent.kind, ent.is_wreck, settings) {
             continue;
         }
         let is_station = matches!(ent.kind, LiveObjectKind::Station);
-        if is_station && !settings.show_3d_stations {
-            continue;
-        }
-        if !is_station && !settings.show_3d_ships {
-            continue;
-        }
+        let is_closed_vault = ent.icon == IconId::VaultClosed;
         let is_sel = selected_entity == Some(ent.id);
         let is_hov = hovered == Some(ClickedTarget::Entity(ent.id));
         let col = if is_sel {
@@ -1587,7 +1650,7 @@ fn build_stems_and_feet(
 
         let (style, is_major, a_top, a_bot, fr, half_w_px) = if is_sel {
             (3.0, true, 0.92, 0.50, foot_r_major * 1.15, 2.35)
-        } else if is_station {
+        } else if is_station || is_closed_vault {
             (2.0, true, 0.78, 0.36, foot_r_major, 2.1)
         } else if !ent.is_wreck
             && matches!(
@@ -1654,14 +1717,7 @@ fn resolve_visible_target_pos(
             }
             let kind = w.kinds.get(&eid)?;
             let is_wreck = w.wreck_entities.contains(&eid);
-            if is_wreck && !settings.show_3d_wrecks {
-                return None;
-            }
-            let is_station = matches!(kind, LiveObjectKind::Station);
-            if is_station && !settings.show_3d_stations {
-                return None;
-            }
-            if !is_station && !settings.show_3d_ships {
+            if !is_live_entity_visible(kind, is_wreck, settings) {
                 return None;
             }
             w.positions.get(&eid).copied()
@@ -1863,6 +1919,10 @@ fn draw_icons_2d(
     let mut normal_statics: Vec<ProjectedIcon> = Vec::with_capacity(sector.static_objects.len());
     let mut normal_stations: Vec<ProjectedIcon> =
         Vec::with_capacity(cached.header_station_count + 4);
+    let mut normal_vaults_opened: Vec<ProjectedIcon> =
+        Vec::with_capacity(cached.header_vault_opened_count);
+    let mut normal_vaults_closed: Vec<ProjectedIcon> =
+        Vec::with_capacity(cached.header_vault_closed_count);
     let mut hovered_items: Vec<ProjectedIcon> = Vec::with_capacity(2);
     let mut selected_items: Vec<ProjectedIcon> = Vec::with_capacity(2);
 
@@ -1871,6 +1931,10 @@ fn draw_icons_2d(
             selected_items.push(item);
         } else if item.hovered {
             hovered_items.push(item);
+        } else if item.icon == IconId::VaultClosed {
+            normal_vaults_closed.push(item);
+        } else if item.icon == IconId::VaultOpened {
+            normal_vaults_opened.push(item);
         } else {
             match item.icon.super_category() {
                 SuperCategory::Ship => normal_ships.push(item),
@@ -1907,14 +1971,7 @@ fn draw_icons_2d(
 
     // Live entities (pre-classified top-level cache; settings applied cheaply here)
     for ent in &cached.live_entities {
-        if ent.is_wreck && !settings.show_3d_wrecks {
-            continue;
-        }
-        let is_station = matches!(ent.kind, LiveObjectKind::Station);
-        if is_station && !settings.show_3d_stations {
-            continue;
-        }
-        if !is_station && !settings.show_3d_ships {
+        if !is_live_entity_visible(&ent.kind, ent.is_wreck, settings) {
             continue;
         }
         let Some(screen) = project_point(vp, view_rect, ent.pos, 1.35) else {
@@ -1943,6 +2000,8 @@ fn draw_icons_2d(
     sort_far_to_near(&mut normal_ships);
     sort_far_to_near(&mut normal_statics);
     sort_far_to_near(&mut normal_stations);
+    sort_far_to_near(&mut normal_vaults_opened);
+    sort_far_to_near(&mut normal_vaults_closed);
     sort_far_to_near(&mut hovered_items);
     sort_far_to_near(&mut selected_items);
 
@@ -2006,6 +2065,8 @@ fn draw_icons_2d(
 
         if item.icon == IconId::Anomaly {
             icons::draw_anomaly_pulse(painter, item.screen, half, time, item.selected);
+        } else if item.icon == IconId::VaultClosed {
+            icons::draw_vault_beacon(painter, item.screen, half, time, item.selected);
         }
 
         if item.selected {
@@ -2044,11 +2105,18 @@ fn draw_icons_2d(
         }
     };
 
-    // 2. Normal static landmarks, then 3. Normal stations, then 4. Hovered, then 5. Selected on top.
+    // 2. Normal static landmarks, 3. Normal stations, 4. Vaults (opened then closed),
+    // 5. Hovered, 6. Selected on top.
     for item in &normal_statics {
         draw_single(item);
     }
     for item in &normal_stations {
+        draw_single(item);
+    }
+    for item in &normal_vaults_opened {
+        draw_single(item);
+    }
+    for item in &normal_vaults_closed {
         draw_single(item);
     }
     for item in &hovered_items {
@@ -2163,20 +2231,16 @@ fn pick_target(
         }
     }
     for ent in &cached.live_entities {
-        if ent.is_wreck && !settings.show_3d_wrecks {
+        if !is_live_entity_visible(&ent.kind, ent.is_wreck, settings) {
             continue;
         }
         let is_station = matches!(ent.kind, LiveObjectKind::Station);
-        if is_station && !settings.show_3d_stations {
-            continue;
-        }
-        if !is_station && !settings.show_3d_ships {
-            continue;
-        }
         if let Some(sp) = project_point(vp, rect, ent.pos, 1.2) {
             let depth = (ent.pos - cam_eye).dot(cam_forward);
             let rank = if selected_entity == Some(ent.id) {
                 3
+            } else if ent.kind.is_vault() {
+                2
             } else if is_station {
                 1
             } else {
@@ -2400,60 +2464,130 @@ fn draw_hover_card(
                 }
                 let code_part = world.codes.get(&eid).cloned().unwrap_or_default();
                 let cached_ent = cached.live_entity(eid);
-                let kind_part = if let Some(ent) = cached_ent {
-                    if matches!(ent.kind, LiveObjectKind::Station) {
-                        ent.icon.role_label()
-                    } else {
-                        live_kind_label(&ent.kind)
-                    }
-                } else {
-                    world
-                        .kinds
-                        .get(&eid)
-                        .map(live_kind_label)
-                        .unwrap_or("Object")
-                };
+                let is_vault = cached_ent.is_some_and(|e| e.kind.is_vault())
+                    || world.kinds.get(&eid).is_some_and(LiveObjectKind::is_vault)
+                    || world.vault_state_of(eid).is_some();
                 let is_wreck =
                     cached_ent.map_or_else(|| world.wreck_entities.contains(&eid), |e| e.is_wreck);
-                let wreck_tag = if is_wreck { " · WRECK" } else { "" };
-                let sub = if code_part.is_empty() {
-                    format!("{kind_part}{wreck_tag}")
-                } else {
-                    format!("{code_part} · {kind_part}{wreck_tag}")
-                };
-                lines.push((
-                    sub,
-                    if is_wreck {
-                        theme::DANGER_RED
-                    } else {
-                        theme::TEXT_SECONDARY
-                    },
-                    false,
-                ));
 
-                if let Some(&fid) = world.factions.get(&eid) {
-                    let f_name = crate::colors::faction_name(universe, fid);
-                    let f_color = crate::colors::faction_color(universe, fid);
-                    let alt = cached_ent
+                if is_vault {
+                    let vs = world.vault_state_of(eid);
+                    let is_opened = vs.is_some_and(|v| v.is_opened);
+                    let subtype = vs.map(|v| v.kind.label()).unwrap_or("Data Vault");
+                    let state_tag = if is_opened { "OPENED" } else { "CLOSED" };
+                    let state_col = if is_wreck {
+                        theme::DANGER_RED
+                    } else if is_opened {
+                        theme::VAULT_OPENED
+                    } else {
+                        theme::VAULT_CLOSED
+                    };
+                    let sub = if code_part.is_empty() {
+                        format!("{subtype} · {state_tag}")
+                    } else {
+                        format!("{code_part} · {subtype} · {state_tag}")
+                    };
+                    lines.push((sub, state_col, true));
+
+                    if let Some(vs) = vs {
+                        let mut details = Vec::new();
+                        if vs.remaining_pickups > 0 {
+                            details.push(format!(
+                                "{} pickup{}",
+                                vs.remaining_pickups,
+                                if vs.remaining_pickups == 1 { "" } else { "s" }
+                            ));
+                        }
+                        if vs.has_data_leak {
+                            details.push("Data leak".to_string());
+                        }
+                        if !vs.blueprint_ids.is_empty() {
+                            details.push(format!(
+                                "{} blueprint{}",
+                                vs.blueprint_ids.len(),
+                                if vs.blueprint_ids.len() == 1 { "" } else { "s" }
+                            ));
+                        }
+                        if !details.is_empty() {
+                            lines.push((details.join(" · "), theme::TEXT_SECONDARY, false));
+                        } else if is_opened {
+                            lines.push(("Unlocked / looted".to_string(), theme::TEXT_MUTED, false));
+                        }
+                    }
+
+                    let alt_part = cached_ent
                         .map(|e| e.pos)
                         .or_else(|| world.positions.get(&eid).copied())
-                        .map(|p| format!("  ·  Y {:+.1} km", p.y))
-                        .unwrap_or_default();
-                    lines.push((format!("● {f_name}{alt}"), f_color, false));
-                }
+                        .map(|p| format!("Y {:+.1} km", p.y));
+                    let disc_part = vs.map(|v| {
+                        if v.known_to_player {
+                            "Discovered"
+                        } else {
+                            "Undiscovered"
+                        }
+                    });
+                    match (disc_part, alt_part) {
+                        (Some(d), Some(a)) => {
+                            lines.push((format!("{d}  ·  {a}"), theme::TEXT_MUTED, false));
+                        }
+                        (Some(d), None) => lines.push((d.to_string(), theme::TEXT_MUTED, false)),
+                        (None, Some(a)) => lines.push((a, theme::TEXT_MUTED, false)),
+                        (None, None) => {}
+                    }
+                } else {
+                    let kind_part = if let Some(ent) = cached_ent {
+                        if matches!(ent.kind, LiveObjectKind::Station) {
+                            ent.icon.role_label()
+                        } else {
+                            live_kind_label(&ent.kind)
+                        }
+                    } else {
+                        world
+                            .kinds
+                            .get(&eid)
+                            .map(live_kind_label)
+                            .unwrap_or("Object")
+                    };
+                    let wreck_tag = if is_wreck { " · WRECK" } else { "" };
+                    let sub = if code_part.is_empty() {
+                        format!("{kind_part}{wreck_tag}")
+                    } else {
+                        format!("{code_part} · {kind_part}{wreck_tag}")
+                    };
+                    lines.push((
+                        sub,
+                        if is_wreck {
+                            theme::DANGER_RED
+                        } else {
+                            theme::TEXT_SECONDARY
+                        },
+                        false,
+                    ));
 
-                // Compact trade / docked summary line
-                let trades = world.trade_offers.get(&eid).map(Vec::len).unwrap_or(0);
-                let docked = world.children_of(eid).len();
-                if trades > 0 || docked > 0 {
-                    let mut parts = Vec::new();
-                    if trades > 0 {
-                        parts.push(format!("{trades} trade offers"));
+                    if let Some(&fid) = world.factions.get(&eid) {
+                        let f_name = crate::colors::faction_name(universe, fid);
+                        let f_color = crate::colors::faction_color(universe, fid);
+                        let alt = cached_ent
+                            .map(|e| e.pos)
+                            .or_else(|| world.positions.get(&eid).copied())
+                            .map(|p| format!("  ·  Y {:+.1} km", p.y))
+                            .unwrap_or_default();
+                        lines.push((format!("● {f_name}{alt}"), f_color, false));
                     }
-                    if docked > 0 {
-                        parts.push(format!("{docked} docked"));
+
+                    // Compact trade / docked summary line
+                    let trades = world.trade_offers.get(&eid).map(Vec::len).unwrap_or(0);
+                    let docked = world.children_of(eid).len();
+                    if trades > 0 || docked > 0 {
+                        let mut parts = Vec::new();
+                        if trades > 0 {
+                            parts.push(format!("{trades} trade offers"));
+                        }
+                        if docked > 0 {
+                            parts.push(format!("{docked} docked"));
+                        }
+                        lines.push((parts.join(" · "), theme::TEXT_MUTED, false));
                     }
-                    lines.push((parts.join(" · "), theme::TEXT_MUTED, false));
                 }
 
                 cached_ent
@@ -4077,6 +4211,182 @@ mod tests {
         assert!(
             focused_delay <= std::time::Duration::from_millis(60),
             "focused window with active gate should schedule 50ms shimmer repaint, got {focused_delay:?}"
+        );
+    }
+
+    #[test]
+    fn vault_visibility_cache_counts_colors_and_pick_priority() {
+        use map_domain::world::{VaultKind, VaultState};
+
+        let hide_ships = AppSettings {
+            show_3d_ships: false,
+            show_3d_stations: true,
+            show_3d_vaults: true,
+            ..Default::default()
+        };
+        assert!(is_live_entity_visible(
+            &LiveObjectKind::Vault,
+            false,
+            &hide_ships
+        ));
+        assert!(!is_live_entity_visible(
+            &LiveObjectKind::ShipSmall,
+            false,
+            &hide_ships
+        ));
+
+        let hide_vaults = AppSettings {
+            show_3d_ships: true,
+            show_3d_stations: true,
+            show_3d_vaults: false,
+            ..Default::default()
+        };
+        assert!(!is_live_entity_visible(
+            &LiveObjectKind::Vault,
+            false,
+            &hide_vaults
+        ));
+        assert!(is_live_entity_visible(
+            &LiveObjectKind::ShipSmall,
+            false,
+            &hide_vaults
+        ));
+
+        let mut universe = Universe::default();
+        universe
+            .faction_strings
+            .insert("ownerless".into(), FactionId(9));
+        let sector = Sector {
+            id: SectorId(1),
+            name: "Vault Sector".into(),
+            faction: None,
+            map_position: glam::Vec2::ZERO,
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+            static_objects: vec![],
+        };
+        let mut world = World::new();
+        world.insert_entity(
+            10,
+            "station_arg_wharf_01_macro".into(),
+            LiveObjectKind::Station,
+            None,
+            Vec3::new(0.0, 0.0, 0.0),
+            SectorId(1),
+            None,
+            Some("STA-001".into()),
+        );
+        world.insert_entity(
+            20,
+            "landmarks_vault_01_macro".into(),
+            LiveObjectKind::Vault,
+            Some(FactionId(9)),
+            Vec3::new(0.0, 12.0, 0.0),
+            SectorId(1),
+            None,
+            Some("VLT-001".into()),
+        );
+        world.vault_states.insert(
+            20,
+            VaultState {
+                kind: VaultKind::DataVault,
+                is_opened: false,
+                has_unlocked_tag: false,
+                known_to_player: true,
+                remaining_pickups: 2,
+                has_data_leak: true,
+                blueprint_ids: Vec::new(),
+            },
+        );
+        world.insert_entity(
+            21,
+            "landmarks_erlking_vault_02_macro".into(),
+            LiveObjectKind::Vault,
+            Some(FactionId(9)),
+            Vec3::new(40.0, 0.0, 0.0),
+            SectorId(1),
+            None,
+            Some("VLT-002".into()),
+        );
+        world.vault_states.insert(
+            21,
+            VaultState {
+                kind: VaultKind::ErlkingVault,
+                is_opened: true,
+                has_unlocked_tag: true,
+                known_to_player: true,
+                remaining_pickups: 0,
+                has_data_leak: false,
+                blueprint_ids: Vec::new(),
+            },
+        );
+
+        let key = SectorCacheKey {
+            sector_id: SectorId(1),
+            snapshot_revision: 1,
+            galaxy_revision: 1,
+            has_world: true,
+            entity_count: 3,
+        };
+        let cached = CachedSectorData::build(key, &sector, Some(&world), &universe);
+        assert_eq!(cached.header_station_count, 1);
+        assert_eq!(
+            cached.header_ship_count, 0,
+            "vaults must not inflate ship count"
+        );
+        assert_eq!(cached.header_vault_closed_count, 1);
+        assert_eq!(cached.header_vault_opened_count, 1);
+        assert!(cached.has_unopened_vaults);
+        assert_eq!(cached.live_entity(20).unwrap().color, theme::VAULT_CLOSED);
+        assert_eq!(cached.live_entity(20).unwrap().icon, IconId::VaultClosed);
+        assert_eq!(cached.live_entity(21).unwrap().color, theme::VAULT_OPENED);
+        assert_eq!(cached.live_entity(21).unwrap().icon, IconId::VaultOpened);
+
+        // Vault (rank 2) beats overlapping station (rank 1) during pick_target.
+        let mut cam = OrbitCamera::default();
+        cam.target = Vec3::ZERO;
+        cam.distance = 200.0;
+        cam.yaw = 0.0;
+        cam.pitch = 1.4;
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let aspect = rect.width() / rect.height();
+        let vp = cam.proj_matrix(aspect) * cam.view_matrix();
+        let cam_eye = cam.eye();
+        let (_, _, cam_forward) = cam.basis();
+        let sp_vault = project_point(vp, rect, Vec3::new(0.0, 12.0, 0.0), 1.2).unwrap();
+        assert_eq!(
+            pick_target(
+                sp_vault,
+                rect,
+                vp,
+                cam_eye,
+                cam_forward,
+                cached.sector_radius,
+                &sector,
+                &cached,
+                None,
+                None,
+                &hide_ships,
+            ),
+            Some(ClickedTarget::Entity(20))
+        );
+        // When vaults are hidden, station underneath is picked instead.
+        assert_eq!(
+            pick_target(
+                sp_vault,
+                rect,
+                vp,
+                cam_eye,
+                cam_forward,
+                cached.sector_radius,
+                &sector,
+                &cached,
+                None,
+                None,
+                &hide_vaults,
+            ),
+            Some(ClickedTarget::Entity(10))
         );
     }
 }

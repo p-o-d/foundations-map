@@ -173,6 +173,9 @@ pub fn search_universe(
             let code_strong = code_match && q.len() >= 3;
 
             let is_station = matches!(world.kinds.get(&eid), Some(LiveObjectKind::Station));
+            let vault_state = world.vault_state_of(eid);
+            let is_vault = matches!(world.kinds.get(&eid), Some(LiveObjectKind::Vault))
+                || vault_state.is_some();
             let is_wreck = world.wreck_entities.contains(&eid);
 
             // Fast upper-bound score check: if we already have `keep_k` better
@@ -181,9 +184,17 @@ pub fn search_universe(
             let max_base: u8 = if code_exact {
                 98
             } else if code_strong {
-                if is_station { 90 } else { 88 }
+                if is_station {
+                    90
+                } else if is_vault {
+                    89
+                } else {
+                    88
+                }
             } else if is_station {
                 88
+            } else if is_vault {
+                86
             } else {
                 76
             };
@@ -198,19 +209,39 @@ pub fn search_universe(
 
             let label = crate::colors::resolve_entity_label_without_code(world, universe, eid);
             let label_lc = label.to_lowercase();
-            let label_match = label_lc.contains(&q);
+            let vault_kind_lc = if is_vault {
+                vault_state
+                    .map(|v| v.kind.label().to_lowercase())
+                    .unwrap_or_else(|| "data vault".to_string())
+            } else {
+                String::new()
+            };
+            let vault_kw_match = is_vault
+                && (vault_kind_lc.contains(&q)
+                    || "data vault".contains(&q)
+                    || "vault".contains(&q));
+            let label_match = label_lc.contains(&q) || vault_kw_match;
 
             if !code_match && !label_match {
                 continue;
             }
 
+            let vault_opened = vault_state.is_some_and(|v| v.is_opened);
             let base_score: u8 = if code_exact {
                 98
             } else if code_strong {
-                if is_station { 90 } else { 88 }
+                if is_station {
+                    90
+                } else if is_vault {
+                    89
+                } else {
+                    88
+                }
             } else if is_station && label_lc.starts_with(&q) {
                 88
-            } else if is_station && code_match {
+            } else if is_vault && (label_lc.starts_with(&q) || vault_kind_lc.starts_with(&q)) {
+                86
+            } else if (is_station && code_match) || is_vault {
                 80
             } else if is_station {
                 78
@@ -223,7 +254,7 @@ pub fn search_universe(
             };
             let score = if is_wreck {
                 base_score.saturating_sub(if code_exact { 3 } else { 4 })
-            } else if is_docked {
+            } else if (is_vault && vault_opened && !code_exact) || is_docked {
                 base_score.saturating_sub(1)
             } else {
                 base_score
@@ -239,6 +270,12 @@ pub fn search_universe(
                 .unwrap_or("Unknown Sector");
             let f_col = if is_wreck {
                 theme::WRECK_SLATE
+            } else if is_vault {
+                if vault_opened {
+                    theme::VAULT_OPENED
+                } else {
+                    theme::VAULT_CLOSED
+                }
             } else {
                 world
                     .factions
@@ -251,7 +288,9 @@ pub fn search_universe(
             if !code.is_empty() {
                 sub_parts.push(code);
             }
-            if is_docked {
+            if is_vault {
+                sub_parts.push(if vault_opened { "Opened" } else { "Closed" });
+            } else if is_docked {
                 sub_parts.push("Docked");
             }
             sub_parts.push(sec_name);
@@ -259,6 +298,8 @@ pub fn search_universe(
 
             let badge = if is_wreck {
                 "WRECK"
+            } else if is_vault {
+                "VAULT"
             } else if is_station {
                 "STATION"
             } else if is_docked {
@@ -1738,7 +1779,7 @@ impl TopBar {
                                 ("F / 0", "Fit universe map or 3D sector"),
                                 ("T", "3D Top-Down tactical view"),
                                 ("R / F5", "Reload latest X4 save"),
-                                ("1 – 6", "Switch 2D map filter mode"),
+                                ("1 – 7", "Switch 2D map filter mode"),
                                 ("+ / -", "Zoom map or 3D camera"),
                                 ("L-Drag (3D)", "Orbit sector camera"),
                                 ("R-Drag (3D)", "Pan sector camera"),
@@ -2282,5 +2323,104 @@ mod tests {
 
         let docked_npc = search_universe("NPC-888", &u, Some(&w), 8);
         assert!(docked_npc.is_empty());
+    }
+
+    #[test]
+    fn search_universe_finds_vaults_by_keyword_and_code_with_closed_opened_subtitles() {
+        use map_domain::ids::FactionId;
+        use map_domain::world::{VaultKind, VaultState};
+
+        let mut u = Universe::default();
+        u.faction_strings.insert("ownerless".into(), FactionId(9));
+        u.sectors.push(Sector {
+            id: SectorId(1),
+            name: "Windfall III".into(),
+            map_position: glam::Vec2::ZERO,
+            faction: None,
+            static_objects: vec![],
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+        });
+
+        let mut w = World::new();
+        w.insert_entity(
+            500,
+            "landmarks_erlking_vault_01_macro".into(),
+            LiveObjectKind::Vault,
+            Some(FactionId(9)),
+            glam::Vec3::new(120.0, 15.0, -80.0),
+            SectorId(1),
+            None,
+            Some("KHM-143".into()),
+        );
+        w.vault_states.insert(
+            500,
+            VaultState {
+                kind: VaultKind::ErlkingVault,
+                is_opened: false,
+                has_unlocked_tag: false,
+                known_to_player: true,
+                remaining_pickups: 2,
+                has_data_leak: true,
+                blueprint_ids: vec!["engine_pir_xl_battleship_01_allround_01_mk1".into()],
+            },
+        );
+        w.insert_entity(
+            501,
+            "landmarks_vault_02_macro".into(),
+            LiveObjectKind::Vault,
+            Some(FactionId(9)),
+            glam::Vec3::new(-90.0, 0.0, 40.0),
+            SectorId(1),
+            None,
+            Some("LHT-192".into()),
+        );
+        w.vault_states.insert(
+            501,
+            VaultState {
+                kind: VaultKind::DataVault,
+                is_opened: true,
+                has_unlocked_tag: true,
+                known_to_player: true,
+                remaining_pickups: 0,
+                has_data_leak: false,
+                blueprint_ids: Vec::new(),
+            },
+        );
+
+        let hits = search_universe("vault", &u, Some(&w), 12);
+        assert_eq!(hits.len(), 2);
+        // Closed vault ranks ahead of opened vault.
+        assert_eq!(
+            hits[0].target,
+            SearchTarget::LiveEntity {
+                sector: SectorId(1),
+                entity: 500
+            }
+        );
+        assert_eq!(hits[0].badge, "VAULT");
+        assert_eq!(hits[0].accent, theme::VAULT_CLOSED);
+        assert_eq!(hits[0].subtitle, "KHM-143 · Closed · Windfall III");
+
+        assert_eq!(
+            hits[1].target,
+            SearchTarget::LiveEntity {
+                sector: SectorId(1),
+                entity: 501
+            }
+        );
+        assert_eq!(hits[1].badge, "VAULT");
+        assert_eq!(hits[1].accent, theme::VAULT_OPENED);
+        assert_eq!(hits[1].subtitle, "LHT-192 · Opened · Windfall III");
+
+        let erlking_hits = search_universe("erlking", &u, Some(&w), 8);
+        assert_eq!(erlking_hits.len(), 1);
+        assert_eq!(erlking_hits[0].title, "Erlking Vault");
+
+        let code_hits = search_universe("LHT-192", &u, Some(&w), 8);
+        assert_eq!(code_hits.len(), 1);
+        assert_eq!(code_hits[0].badge, "VAULT");
+        assert_eq!(code_hits[0].score, 98);
     }
 }

@@ -20,6 +20,8 @@ pub enum IconId {
     Transport,
     Anomaly,
     ResourceZone,
+    VaultClosed,
+    VaultOpened,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -45,7 +47,9 @@ impl IconId {
                 SuperCategory::Ship
             }
 
-            IconId::Anomaly | IconId::ResourceZone => SuperCategory::Static,
+            IconId::Anomaly | IconId::ResourceZone | IconId::VaultClosed | IconId::VaultOpened => {
+                SuperCategory::Static
+            }
         }
     }
 
@@ -66,6 +70,8 @@ impl IconId {
             IconId::Transport => "Transport / Miner",
             IconId::Anomaly => "Anomaly",
             IconId::ResourceZone => "Resource Zone",
+            IconId::VaultClosed => "Vault (Closed)",
+            IconId::VaultOpened => "Vault (Opened)",
         }
     }
 }
@@ -74,6 +80,7 @@ impl IconId {
 pub fn live_kind_label(kind: &LiveObjectKind) -> &'static str {
     match kind {
         LiveObjectKind::Station => "Station",
+        LiveObjectKind::Vault => "Data Vault",
         LiveObjectKind::ShipExtraLarge => "XL Capital Ship",
         LiveObjectKind::ShipLarge => "L Capital Ship",
         LiveObjectKind::ShipMedium => "Medium Ship",
@@ -123,6 +130,7 @@ pub fn classify_live(kind: LiveObjectKind, macro_name: &str, owner: Option<&str>
             }
             IconId::GenericStation
         }
+        LiveObjectKind::Vault => IconId::VaultClosed,
         // Keep XS drones & mass traffic as Small even when their macro mentions
         // cargo/mining/repair roles.
         LiveObjectKind::ShipExtraSmall => IconId::Small,
@@ -156,6 +164,13 @@ pub fn classify_live_entity(
     macro_name: &str,
     owner: Option<&str>,
 ) -> IconId {
+    if matches!(kind, LiveObjectKind::Vault) {
+        return if world.vault_state_of(eid).is_some_and(|v| v.is_opened) {
+            IconId::VaultOpened
+        } else {
+            IconId::VaultClosed
+        };
+    }
     if matches!(kind, LiveObjectKind::Station) {
         if world.wharf_stations.contains(&eid) || world.shipyard_stations.contains(&eid) {
             return IconId::WharfShipyard;
@@ -324,9 +339,79 @@ mod tests {
 
     #[test]
     fn super_category_static_variants() {
-        for v in [IconId::Anomaly, IconId::ResourceZone] {
+        for v in [
+            IconId::Anomaly,
+            IconId::ResourceZone,
+            IconId::VaultClosed,
+            IconId::VaultOpened,
+        ] {
             assert_eq!(v.super_category(), SuperCategory::Static, "{:?}", v);
         }
+    }
+
+    #[test]
+    fn classify_live_entity_distinguishes_closed_and_opened_vaults() {
+        use map_domain::world::{VaultKind, VaultState};
+
+        let mut w = World::new();
+        w.vault_states.insert(
+            100,
+            VaultState {
+                kind: VaultKind::DataVault,
+                is_opened: false,
+                has_unlocked_tag: false,
+                known_to_player: true,
+                remaining_pickups: 3,
+                has_data_leak: true,
+                blueprint_ids: Vec::new(),
+            },
+        );
+        w.vault_states.insert(
+            101,
+            VaultState {
+                kind: VaultKind::ErlkingVault,
+                is_opened: true,
+                has_unlocked_tag: true,
+                known_to_player: true,
+                remaining_pickups: 0,
+                has_data_leak: false,
+                blueprint_ids: Vec::new(),
+            },
+        );
+        assert_eq!(
+            classify_live_entity(
+                &w,
+                100,
+                LiveObjectKind::Vault,
+                "landmarks_vault_01_macro",
+                Some("ownerless")
+            ),
+            IconId::VaultClosed
+        );
+        assert_eq!(
+            classify_live_entity(
+                &w,
+                101,
+                LiveObjectKind::Vault,
+                "landmarks_erlking_vault_02_macro",
+                Some("ownerless")
+            ),
+            IconId::VaultOpened
+        );
+        // Without explicit state, defaults to VaultClosed.
+        assert_eq!(
+            classify_live_entity(
+                &w,
+                102,
+                LiveObjectKind::Vault,
+                "landmarks_vault_03_macro",
+                Some("ownerless")
+            ),
+            IconId::VaultClosed
+        );
+        assert_eq!(IconId::VaultClosed.role_label(), "Vault (Closed)");
+        assert_eq!(IconId::VaultOpened.role_label(), "Vault (Opened)");
+        assert_eq!(live_kind_label(&LiveObjectKind::Vault), "Data Vault");
     }
 
     #[test]

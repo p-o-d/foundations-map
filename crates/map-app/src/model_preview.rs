@@ -277,12 +277,23 @@ pub fn resolve_selected_object(
             display_name = "Selected Object".to_string();
         }
         let is_wreck = world.wreck_entities.contains(&eid);
-        let faction_color = world
-            .factions
-            .get(&eid)
-            .copied()
-            .map(|fid| crate::colors::faction_color(universe, fid))
-            .unwrap_or(theme::ACCENT);
+        let vault_state = world.vault_state_of(eid);
+        let is_vault =
+            matches!(world.kinds.get(&eid), Some(LiveObjectKind::Vault)) || vault_state.is_some();
+        let faction_color = if is_vault {
+            if vault_state.is_some_and(|v| v.is_opened) {
+                theme::VAULT_OPENED
+            } else {
+                theme::VAULT_CLOSED
+            }
+        } else {
+            world
+                .factions
+                .get(&eid)
+                .copied()
+                .map(|fid| crate::colors::faction_color(universe, fid))
+                .unwrap_or(theme::ACCENT)
+        };
         let accent_color = if is_wreck {
             theme::WRECK_SLATE
         } else {
@@ -290,12 +301,13 @@ pub fn resolve_selected_object(
         };
         let macro_candidates = macro_candidates_for_entity(world, eid);
         let is_station = matches!(world.kinds.get(&eid), Some(LiveObjectKind::Station));
+        let is_ship = world.kinds.get(&eid).is_some_and(LiveObjectKind::is_ship);
         let station_modules = if is_station {
             world.station_modules_of(eid).to_vec()
         } else {
             Vec::new()
         };
-        let ship_modules = if !is_station {
+        let ship_modules = if is_ship {
             world.ship_modules_of(eid).to_vec()
         } else {
             Vec::new()
@@ -2210,5 +2222,77 @@ mod tests {
             (clamped_step - max_allowed).abs() < 1e-4,
             "stall dt must clamp to {MAX_SPIN_DT_SECS}s ({max_allowed} rad), got {clamped_step}"
         );
+    }
+
+    #[test]
+    fn resolve_selected_object_tints_vaults_and_excludes_ship_modules() {
+        use map_domain::world::{ShipModuleAttachment, VaultKind, VaultState};
+
+        let mut u = Universe::default();
+        u.faction_strings.insert("ownerless".into(), FactionId(9));
+        let mut w = World::new();
+        w.insert_entity(
+            801,
+            "landmarks_vault_01_macro".into(),
+            LiveObjectKind::Vault,
+            Some(FactionId(9)),
+            glam::Vec3::ZERO,
+            SectorId(1),
+            None,
+            Some("VLT-101".into()),
+        );
+        w.vault_states.insert(
+            801,
+            VaultState {
+                kind: VaultKind::DataVault,
+                is_opened: false,
+                has_unlocked_tag: false,
+                known_to_player: true,
+                remaining_pickups: 1,
+                has_data_leak: false,
+                blueprint_ids: Vec::new(),
+            },
+        );
+        w.ship_modules.insert(
+            801,
+            vec![ShipModuleAttachment {
+                parent_connection: "con_engine_01".into(),
+                macro_name: "engine_arg_l_allround_01_mk1_macro".into(),
+                child_connection: "engineconnection01".into(),
+            }],
+        );
+        w.insert_entity(
+            802,
+            "landmarks_erlking_vault_02_macro".into(),
+            LiveObjectKind::Vault,
+            Some(FactionId(9)),
+            glam::Vec3::ZERO,
+            SectorId(1),
+            None,
+            Some("VLT-102".into()),
+        );
+        w.vault_states.insert(
+            802,
+            VaultState {
+                kind: VaultKind::ErlkingVault,
+                is_opened: true,
+                has_unlocked_tag: true,
+                known_to_player: true,
+                remaining_pickups: 0,
+                has_data_leak: false,
+                blueprint_ids: Vec::new(),
+            },
+        );
+
+        let closed = resolve_selected_object(None, Some(&w), &u, None, Some(801)).unwrap();
+        assert_eq!(closed.accent_color, theme::VAULT_CLOSED);
+        assert_eq!(closed.faction_tint, color32_to_rgb_f32(theme::VAULT_CLOSED));
+        assert!(closed.ship_modules.is_empty());
+        assert_eq!(closed.macro_candidates, vec!["landmarks_vault_01_macro"]);
+
+        let opened = resolve_selected_object(None, Some(&w), &u, None, Some(802)).unwrap();
+        assert_eq!(opened.accent_color, theme::VAULT_OPENED);
+        assert_eq!(opened.faction_tint, color32_to_rgb_f32(theme::VAULT_OPENED));
+        assert!(opened.ship_modules.is_empty());
     }
 }

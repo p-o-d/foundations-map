@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Stroke, Vec2};
 use glam::Vec2 as GVec2;
-use map_domain::filter::{FilterHit, MapFilterMode, SectorTradeHeatmap, TradeHeatmap};
+use map_domain::filter::{
+    FilterHit, MapFilterMode, SectorTradeHeatmap, TradeHeatmap, sector_vault_counts,
+};
 use map_domain::ids::{ClusterId, FactionId, SectorId};
 use map_domain::resources::ResourceTier;
 use map_domain::universe::{GateType, Universe};
@@ -445,31 +447,102 @@ fn filter_tooltip_ui(
             FilterHit::Entity(eid) => {
                 let Some(world) = world else { continue };
                 let name = crate::colors::resolve_entity_label_without_code(world, universe, *eid);
-                if !name.is_empty() {
-                    ui.label(
-                        egui::RichText::new(name)
-                            .size(12.0)
-                            .color(theme::TEXT_PRIMARY),
-                    );
-                }
-                ui.horizontal(|ui| {
-                    if let Some(code) = world.codes.get(eid) {
+                let vault_state = world.vault_state_of(*eid);
+                let is_vault = matches!(world.kinds.get(eid), Some(LiveObjectKind::Vault))
+                    || vault_state.is_some();
+                if is_vault {
+                    let is_opened = vault_state.is_some_and(|v| v.is_opened);
+                    let display = if name.is_empty() {
+                        vault_state
+                            .map(|v| v.kind.label().to_string())
+                            .unwrap_or_else(|| "Data Vault".to_string())
+                    } else {
+                        name
+                    };
+                    ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new(code)
-                                .size(10.5)
-                                .monospace()
-                                .color(theme::TEXT_MUTED),
+                            egui::RichText::new(display)
+                                .size(12.0)
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        theme::pill_badge(
+                            ui,
+                            if is_opened { "OPENED" } else { "CLOSED" },
+                            if is_opened {
+                                theme::VAULT_OPENED
+                            } else {
+                                theme::VAULT_CLOSED
+                            },
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        if let Some(code) = world.codes.get(eid) {
+                            ui.label(
+                                egui::RichText::new(code)
+                                    .size(10.5)
+                                    .monospace()
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        }
+                        if let Some(vs) = vault_state {
+                            let mut hints = Vec::new();
+                            if vs.remaining_pickups > 0 {
+                                hints.push(format!(
+                                    "{} pickup{}",
+                                    vs.remaining_pickups,
+                                    if vs.remaining_pickups == 1 { "" } else { "s" }
+                                ));
+                            }
+                            if vs.has_data_leak {
+                                hints.push("Data leak".to_string());
+                            }
+                            if !vs.blueprint_ids.is_empty() {
+                                hints.push(format!(
+                                    "{} blueprint{}",
+                                    vs.blueprint_ids.len(),
+                                    if vs.blueprint_ids.len() == 1 { "" } else { "s" }
+                                ));
+                            }
+                            if !hints.is_empty() {
+                                if world.codes.contains_key(eid) {
+                                    ui.label(egui::RichText::new("·").color(theme::TEXT_FAINT));
+                                }
+                                ui.label(
+                                    egui::RichText::new(hints.join(" · "))
+                                        .size(10.5)
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                            }
+                        }
+                    });
+                } else {
+                    if !name.is_empty() {
+                        ui.label(
+                            egui::RichText::new(name)
+                                .size(12.0)
+                                .color(theme::TEXT_PRIMARY),
                         );
                     }
-                    if let Some(fid) = world.factions.get(eid)
-                        && Some(*fid) != ownerless_fid
-                    {
-                        let f_col = crate::colors::faction_color(universe, *fid);
-                        let f_name = crate::colors::faction_name(universe, *fid);
-                        ui.label(egui::RichText::new("·").color(theme::TEXT_FAINT));
-                        ui.label(egui::RichText::new(f_name).size(11.0).color(f_col));
-                    }
-                });
+                    ui.horizontal(|ui| {
+                        if let Some(code) = world.codes.get(eid) {
+                            ui.label(
+                                egui::RichText::new(code)
+                                    .size(10.5)
+                                    .monospace()
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        }
+                        if let Some(fid) = world.factions.get(eid)
+                            && Some(*fid) != ownerless_fid
+                        {
+                            let f_col = crate::colors::faction_color(universe, *fid);
+                            let f_name = crate::colors::faction_name(universe, *fid);
+                            ui.label(egui::RichText::new("·").color(theme::TEXT_FAINT));
+                            ui.label(egui::RichText::new(f_name).size(11.0).color(f_col));
+                        }
+                    });
+                }
             }
             FilterHit::Resource(res) => {
                 let ware = crate::colors::resolve_ware_name(universe, &res.ware);
@@ -703,6 +776,7 @@ fn normal_tooltip_ui(
 
     if let Some(w) = world {
         let (mut stations, mut ships, mut player_assets) = (0usize, 0usize, 0usize);
+        let (mut vaults_closed, mut vaults_opened) = (0usize, 0usize);
         let (mut has_wharf, mut has_shipyard, mut has_trade) = (false, false, false);
         for &eid in w.entities_in_sector(sector.id) {
             if w.wreck_entities.contains(&eid) {
@@ -727,6 +801,13 @@ fn normal_tooltip_ui(
                         has_trade = true;
                     }
                 }
+                Some(LiveObjectKind::Vault) => {
+                    if w.vault_state_of(eid).is_some_and(|v| v.is_opened) {
+                        vaults_opened += 1;
+                    } else {
+                        vaults_closed += 1;
+                    }
+                }
                 Some(_) => ships += 1,
                 None => {}
             }
@@ -746,8 +827,8 @@ fn normal_tooltip_ui(
                 .color(theme::TEXT_SECONDARY),
             );
         }
-        if has_shipyard || has_wharf || has_trade {
-            ui.horizontal(|ui| {
+        if has_shipyard || has_wharf || has_trade || vaults_closed > 0 || vaults_opened > 0 {
+            ui.horizontal_wrapped(|ui| {
                 if has_shipyard {
                     theme::pill_badge(ui, "Shipyard", theme::ACCENT);
                 }
@@ -756,6 +837,24 @@ fn normal_tooltip_ui(
                 }
                 if has_trade {
                     theme::pill_badge(ui, "Trade", theme::WARN_AMBER);
+                }
+                if vaults_closed > 0 {
+                    theme::pill_badge(
+                        ui,
+                        &format!(
+                            "◆ {} Vault{}",
+                            vaults_closed,
+                            if vaults_closed == 1 { "" } else { "s" }
+                        ),
+                        theme::VAULT_CLOSED,
+                    );
+                }
+                if vaults_opened > 0 {
+                    theme::pill_badge(
+                        ui,
+                        &format!("✓ {vaults_opened} Opened"),
+                        theme::VAULT_OPENED,
+                    );
                 }
             });
         }
@@ -1667,7 +1766,7 @@ impl MapView {
                 total_count += 1;
                 if let Some(pid) = player_fid
                     && w.factions.get(&eid).copied() == Some(pid)
-                    && !matches!(w.kinds.get(&eid), Some(LiveObjectKind::Station) | None)
+                    && w.kinds.get(&eid).is_some_and(LiveObjectKind::is_ship)
                 {
                     player_count += 1;
                 }
@@ -2208,12 +2307,27 @@ impl MapView {
                 filter.map(|f| !f.contains_key(&sector.id)).unwrap_or(false)
             };
             let is_filter_match = !heatmap_active && filter.is_some() && !filtered_out;
+            let vault_counts = if is_filter_match
+                && filter_mode == MapFilterMode::Vaults
+                && let (Some(fmap), Some(w)) = (filter, world)
+                && let Some(hits) = fmap.get(&sector.id)
+            {
+                Some(sector_vault_counts(w, hits))
+            } else {
+                None
+            };
 
             // Preserve faction, heatmap, or filter fill even when selected!
             let fill_color = if filtered_out {
                 Color32::from_rgba_unmultiplied(18, 24, 34, 128)
             } else if let Some((_, _, heat_col)) = heatmap_hit {
                 theme::with_alpha(heat_col, if is_hovered { 215 } else { 170 })
+            } else if let Some((closed, _opened)) = vault_counts {
+                if closed > 0 {
+                    theme::with_alpha(theme::VAULT_CLOSED, if is_hovered { 205 } else { 165 })
+                } else {
+                    theme::with_alpha(theme::VAULT_OPENED, if is_hovered { 120 } else { 82 })
+                }
             } else if is_filter_match {
                 theme::with_alpha(theme::FILTER_MATCH, if is_hovered { 185 } else { 145 })
             } else if let Some(fid) = sector.faction {
@@ -2235,6 +2349,12 @@ impl MapView {
                 (theme::ACCENT, 2.0)
             } else if let Some((_, _, heat_col)) = heatmap_hit {
                 (heat_col, 1.9)
+            } else if let Some((closed, _opened)) = vault_counts {
+                if closed > 0 {
+                    (theme::VAULT_CLOSED, 2.0)
+                } else {
+                    (theme::VAULT_OPENED, 1.3)
+                }
             } else if is_filter_match {
                 (theme::FILTER_MATCH, 1.8)
             } else if filtered_out {
@@ -2248,7 +2368,7 @@ impl MapView {
                 (theme::BORDER, (sec_r * 0.07).clamp(0.75, 1.1))
             };
 
-            // Outer glow ring for selected, player, or top-tier profitable sector
+            // Outer glow ring for selected, player, top-tier profitable, or unopened-vault sector
             if is_selected {
                 let outer_r = sec_r + (sec_r * 0.22).clamp(2.0, 4.5);
                 painter.add(egui::Shape::convex_polygon(
@@ -2271,6 +2391,15 @@ impl MapView {
                     hex_polygon(screen_pos, outer_r),
                     theme::with_alpha(heat_col, 24),
                     Stroke::new(1.2, theme::with_alpha(heat_col, 160)),
+                ));
+            } else if let Some((closed, _)) = vault_counts
+                && closed > 0
+            {
+                let outer_r = sec_r + (sec_r * 0.20).clamp(1.8, 3.8);
+                painter.add(egui::Shape::convex_polygon(
+                    hex_polygon(screen_pos, outer_r),
+                    theme::with_alpha(theme::VAULT_CLOSED, 24),
+                    Stroke::new(1.2, theme::with_alpha(theme::VAULT_CLOSED, 165)),
                 ));
             }
 
@@ -2490,6 +2619,36 @@ impl MapView {
                     egui::StrokeKind::Inside,
                 );
                 painter.galley(chip_rect.min + Vec2::new(3.5, 1.5), chip_galley, heat_col);
+            } else if filter_mode == MapFilterMode::Vaults
+                && !filtered_out
+                && (sec_r >= 20.0 || is_hovered || is_selected)
+                && let (Some(fmap), Some(w)) = (filter, world)
+                && let Some(hits) = fmap.get(&sector.id)
+            {
+                let (closed, opened) = sector_vault_counts(w, hits);
+                if closed > 0 || opened > 0 {
+                    let (chip_txt, chip_col) = if closed > 0 {
+                        (format!("◆ {closed}"), theme::VAULT_CLOSED)
+                    } else {
+                        ("✓".to_string(), theme::VAULT_OPENED)
+                    };
+                    let chip_font = FontId::monospace((sec_r * 0.34).clamp(8.5, 11.0));
+                    let chip_galley = painter.layout_no_wrap(chip_txt, chip_font, chip_col);
+                    let chip_sz = chip_galley.size() + Vec2::new(7.0, 3.0);
+                    let chip_rect = Rect::from_center_size(screen_pos, chip_sz);
+                    painter.rect_filled(
+                        chip_rect,
+                        CornerRadius::same(4),
+                        theme::with_alpha(theme::BG_VOID, 216),
+                    );
+                    painter.rect_stroke(
+                        chip_rect,
+                        CornerRadius::same(4),
+                        Stroke::new(0.85, theme::with_alpha(chip_col, 175)),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.galley(chip_rect.min + Vec2::new(3.5, 1.5), chip_galley, chip_col);
+                }
             }
 
             // Cached count badges (collision-free spacing, LOD at low zoom, hidden on filtered-out hexes)
@@ -2739,7 +2898,12 @@ impl MapView {
             });
             hud_rects.push(hud_resp.response.rect);
         } else if let Some(fmap) = filter {
-            let banner_w = (rect.width() - 28.0).clamp(180.0, 380.0);
+            let max_w = if filter_mode == MapFilterMode::Vaults {
+                460.0
+            } else {
+                380.0
+            };
+            let banner_w = (rect.width() - 28.0).clamp(180.0, max_w);
             let banner_rect = Rect::from_center_size(
                 Pos2::new(rect.center().x, rect.top() + 26.0),
                 Vec2::new(banner_w, 32.0),
@@ -2751,21 +2915,60 @@ impl MapView {
             );
             let hud_resp = theme::hud_frame().show(&mut banner_ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("●")
-                            .size(9.0)
-                            .color(theme::FILTER_MATCH),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} filter: {} matching sectors",
-                            filter_mode.label(),
-                            fmap.len()
-                        ))
-                        .size(11.5)
-                        .strong()
-                        .color(theme::TEXT_PRIMARY),
-                    );
+                    if filter_mode == MapFilterMode::Vaults {
+                        let (total_closed, total_opened) = if let Some(w) = world {
+                            fmap.values().fold((0usize, 0usize), |(c, o), hits| {
+                                let (sc, so) = sector_vault_counts(w, hits);
+                                (c + sc, o + so)
+                            })
+                        } else {
+                            (0, 0)
+                        };
+                        ui.label(
+                            egui::RichText::new("●")
+                                .size(9.0)
+                                .color(theme::VAULT_CLOSED),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("{total_closed} closed"))
+                                .size(11.5)
+                                .strong()
+                                .color(theme::VAULT_CLOSED),
+                        );
+                        ui.label(egui::RichText::new("·").size(11.5).color(theme::TEXT_FAINT));
+                        ui.label(
+                            egui::RichText::new("●")
+                                .size(9.0)
+                                .color(theme::VAULT_OPENED),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("{total_opened} opened"))
+                                .size(11.5)
+                                .strong()
+                                .color(theme::VAULT_OPENED),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("({} sectors)", fmap.len()))
+                                .size(11.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new("●")
+                                .size(9.0)
+                                .color(theme::FILTER_MATCH),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} filter: {} matching sectors",
+                                filter_mode.label(),
+                                fmap.len()
+                            ))
+                            .size(11.5)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                        );
+                    }
                     if ui
                         .add(
                             egui::Button::new(
@@ -3843,5 +4046,123 @@ mod tests {
         // Changing layout revision invalidates and rebuilds
         u.route_revision += 1;
         assert!(mv.ensure_cluster_pack_cache(&u, 36.0));
+    }
+
+    #[test]
+    fn badge_cache_excludes_vaults_from_player_ship_count_and_vaults_filter_renders() {
+        use map_domain::filter::matched_sectors;
+        use map_domain::universe::Sector;
+        use map_domain::world::{VaultKind, VaultState};
+
+        let mut u = Universe::default();
+        u.faction_strings.insert("player".into(), FactionId(1));
+        u.faction_strings.insert("ownerless".into(), FactionId(9));
+        u.sectors.push(Sector {
+            id: SectorId(1),
+            name: "Closed Vault Sector".into(),
+            faction: None,
+            map_position: GVec2::new(0.0, 0.0),
+            static_objects: vec![],
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+        });
+        u.sectors.push(Sector {
+            id: SectorId(2),
+            name: "Opened Vault Sector".into(),
+            faction: None,
+            map_position: GVec2::new(100.0, 0.0),
+            static_objects: vec![],
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+        });
+
+        let mut w = World::new();
+        // Even if a vault somehow had player faction, it must never count as a player ship.
+        w.insert_entity(
+            10,
+            "landmarks_vault_01_macro".into(),
+            LiveObjectKind::Vault,
+            Some(FactionId(1)),
+            glam::Vec3::ZERO,
+            SectorId(1),
+            None,
+            Some("VLT-001".into()),
+        );
+        w.vault_states.insert(
+            10,
+            VaultState {
+                kind: VaultKind::DataVault,
+                is_opened: false,
+                has_unlocked_tag: false,
+                known_to_player: true,
+                remaining_pickups: 2,
+                has_data_leak: true,
+                blueprint_ids: Vec::new(),
+            },
+        );
+        w.insert_entity(
+            11,
+            "landmarks_erlking_vault_01_macro".into(),
+            LiveObjectKind::Vault,
+            Some(FactionId(9)),
+            glam::Vec3::ZERO,
+            SectorId(2),
+            None,
+            Some("VLT-002".into()),
+        );
+        w.vault_states.insert(
+            11,
+            VaultState {
+                kind: VaultKind::ErlkingVault,
+                is_opened: true,
+                has_unlocked_tag: true,
+                known_to_player: true,
+                remaining_pickups: 0,
+                has_data_leak: false,
+                blueprint_ids: Vec::new(),
+            },
+        );
+
+        let mut mv = MapView::default();
+        mv.ensure_badge_cache(&u, Some(&w), 1);
+        assert_eq!(mv.cached_badges.get(&SectorId(1)), Some(&(1, 0)));
+
+        let filter_map = matched_sectors(MapFilterMode::Vaults, &u, Some(&w));
+        assert_eq!(
+            sector_vault_counts(&w, filter_map.get(&SectorId(1)).unwrap()),
+            (1, 0)
+        );
+        assert_eq!(
+            sector_vault_counts(&w, filter_map.get(&SectorId(2)).unwrap()),
+            (0, 1)
+        );
+
+        // Smoke-render the 2D map with MapFilterMode::Vaults active and verify no panic.
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let settings = AppSettings::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                mv.show(
+                    ui,
+                    &u,
+                    Some(&w),
+                    1,
+                    None,
+                    None,
+                    MapFilterMode::Vaults,
+                    Some(&filter_map),
+                    None,
+                    &settings,
+                );
+            });
+        });
+        out.textures_delta.clear();
     }
 }

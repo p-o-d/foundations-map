@@ -40,6 +40,7 @@ struct CachedEntityRow {
 
 struct SectorEntityCache {
     key: (SectorId, String, bool, u64),
+    vaults: Vec<CachedEntityRow>,
     stations: Vec<CachedEntityRow>,
     capitals: Vec<CachedEntityRow>,
     mediums: Vec<CachedEntityRow>,
@@ -404,6 +405,7 @@ impl SectorPanel {
                 .as_ref()
                 .is_none_or(|c| c.key != cache_key);
             if needs_rebuild {
+                let mut vaults: Vec<CachedEntityRow> = Vec::new();
                 let mut stations = Vec::new();
                 let mut capitals = Vec::new();
                 let mut mediums = Vec::new();
@@ -420,29 +422,27 @@ impl SectorPanel {
                         continue;
                     }
                     let label = crate::colors::resolve_entity_label(world, universe, eid);
-                    if !q.is_empty() && !label.to_lowercase().contains(&q) {
-                        continue;
-                    }
-                    let f_meta = world
-                        .factions
-                        .get(&eid)
-                        .and_then(|fid| universe.faction_table.get(fid));
-                    let f_col = world
-                        .factions
-                        .get(&eid)
-                        .copied()
-                        .map(|fid| crate::colors::faction_color(universe, fid))
-                        .unwrap_or(theme::TEXT_MUTED);
-                    let f_short = f_meta
-                        .map(|m| m.short_name.as_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("")
-                        .to_string();
                     let kind = world
                         .kinds
                         .get(&eid)
                         .cloned()
                         .unwrap_or(LiveObjectKind::ShipSmall);
+                    let vault_state = world.vault_state_of(eid);
+                    let is_vault = kind.is_vault() || vault_state.is_some();
+                    if !q.is_empty() {
+                        let label_hit = label.to_lowercase().contains(&q);
+                        let vault_hit = is_vault
+                            && (vault_state
+                                .is_some_and(|v| v.kind.label().to_lowercase().contains(&q))
+                                || "vault".contains(&q)
+                                || (vault_state.is_some_and(|v| v.is_opened)
+                                    && "opened".contains(&q))
+                                || (!vault_state.is_some_and(|v| v.is_opened)
+                                    && "closed".contains(&q)));
+                        if !label_hit && !vault_hit {
+                            continue;
+                        }
+                    }
                     let macro_name = world.names.get(&eid).map(String::as_str).unwrap_or("");
                     let owner_str = world
                         .factions
@@ -450,6 +450,31 @@ impl SectorPanel {
                         .and_then(|f| fid_to_str.get(f).copied());
                     let icon =
                         classify_live_entity(world, eid, kind.clone(), macro_name, owner_str);
+                    let (f_short, f_col) = if is_vault {
+                        let is_opened = vault_state.is_some_and(|v| v.is_opened);
+                        if is_opened {
+                            ("OPENED".to_string(), theme::VAULT_OPENED)
+                        } else {
+                            ("CLOSED".to_string(), theme::VAULT_CLOSED)
+                        }
+                    } else {
+                        let f_meta = world
+                            .factions
+                            .get(&eid)
+                            .and_then(|fid| universe.faction_table.get(fid));
+                        let col = world
+                            .factions
+                            .get(&eid)
+                            .copied()
+                            .map(|fid| crate::colors::faction_color(universe, fid))
+                            .unwrap_or(theme::TEXT_MUTED);
+                        let short = f_meta
+                            .map(|m| m.short_name.as_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("")
+                            .to_string();
+                        (short, col)
+                    };
                     let row = CachedEntityRow {
                         eid,
                         label,
@@ -462,6 +487,7 @@ impl SectorPanel {
                         continue;
                     }
                     match kind {
+                        LiveObjectKind::Vault => vaults.push(row),
                         LiveObjectKind::Station => stations.push(row),
                         LiveObjectKind::ShipExtraLarge | LiveObjectKind::ShipLarge => {
                             capitals.push(row)
@@ -473,6 +499,13 @@ impl SectorPanel {
                     }
                 }
 
+                vaults.sort_by(|a, b| {
+                    let oa = a.icon == IconId::VaultOpened;
+                    let ob = b.icon == IconId::VaultOpened;
+                    oa.cmp(&ob)
+                        .then_with(|| a.label.cmp(&b.label))
+                        .then_with(|| a.eid.cmp(&b.eid))
+                });
                 for list in [
                     &mut stations,
                     &mut capitals,
@@ -485,6 +518,7 @@ impl SectorPanel {
 
                 self.entity_cache = Some(SectorEntityCache {
                     key: cache_key,
+                    vaults,
                     stations,
                     capitals,
                     mediums,
@@ -494,7 +528,8 @@ impl SectorPanel {
             }
 
             if let Some(cache) = self.entity_cache.as_ref() {
-                let groups: [(&str, &[CachedEntityRow], bool, bool); 5] = [
+                let groups: [(&str, &[CachedEntityRow], bool, bool); 6] = [
+                    ("VAULTS", &cache.vaults, true, false),
                     ("STATIONS", &cache.stations, true, false),
                     ("CAPITALS", &cache.capitals, false, false),
                     ("MEDIUM SHIPS", &cache.mediums, false, false),
@@ -509,15 +544,22 @@ impl SectorPanel {
                     if items.is_empty() {
                         continue;
                     }
+                    let header_color = if is_wreck_group {
+                        theme::WRECK_SLATE
+                    } else if title == "VAULTS" {
+                        if items.iter().any(|i| i.icon == IconId::VaultClosed) {
+                            theme::VAULT_CLOSED
+                        } else {
+                            theme::VAULT_OPENED
+                        }
+                    } else {
+                        theme::TEXT_SECONDARY
+                    };
                     egui::CollapsingHeader::new(
                         egui::RichText::new(format!("{title} ({})", items.len()))
                             .size(11.0)
                             .strong()
-                            .color(if is_wreck_group {
-                                theme::WRECK_SLATE
-                            } else {
-                                theme::TEXT_SECONDARY
-                            }),
+                            .color(header_color),
                     )
                     .id_salt(format!("group-{title}"))
                     .default_open(default_open || !q.is_empty())
@@ -563,6 +605,8 @@ fn show_2d_sector_dashboard(
         let player_fid = universe.faction_strings.get("player").copied();
         let (mut stations, mut ships, mut player_assets) = (0usize, 0usize, 0usize);
         let (mut wharfs, mut shipyards, mut trades) = (0usize, 0usize, 0usize);
+        let (mut vaults_closed, mut vaults_opened) = (0usize, 0usize);
+        let mut sector_vaults: Vec<(EntityId, bool)> = Vec::new();
 
         for &eid in w.entities_in_sector(sector.id) {
             if w.wreck_entities.contains(&eid) {
@@ -587,6 +631,15 @@ fn show_2d_sector_dashboard(
                         trades += 1;
                     }
                 }
+                Some(LiveObjectKind::Vault) => {
+                    let is_opened = w.vault_state_of(eid).is_some_and(|v| v.is_opened);
+                    if is_opened {
+                        vaults_opened += 1;
+                    } else {
+                        vaults_closed += 1;
+                    }
+                    sector_vaults.push((eid, is_opened));
+                }
                 Some(_) => ships += 1,
                 None => {}
             }
@@ -607,7 +660,7 @@ fn show_2d_sector_dashboard(
             );
         });
 
-        if shipyards > 0 || wharfs > 0 || trades > 0 {
+        if shipyards > 0 || wharfs > 0 || trades > 0 || vaults_closed > 0 || vaults_opened > 0 {
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 if shipyards > 0 {
@@ -651,6 +704,46 @@ fn show_2d_sector_dashboard(
                         ),
                         theme::WARN_AMBER,
                     );
+                }
+                if vaults_closed > 0 {
+                    theme::pill_badge(
+                        ui,
+                        &format!(
+                            "◆ {} Vault{}",
+                            vaults_closed,
+                            if vaults_closed == 1 { "" } else { "s" }
+                        ),
+                        theme::VAULT_CLOSED,
+                    );
+                }
+                if vaults_opened > 0 {
+                    theme::pill_badge(
+                        ui,
+                        &format!("✓ {vaults_opened} Opened"),
+                        theme::VAULT_OPENED,
+                    );
+                }
+            });
+        }
+
+        if !sector_vaults.is_empty() {
+            sector_vaults.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            ui.add_space(8.0);
+            theme::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                theme::section_label(ui, &format!("VAULTS ({})", sector_vaults.len()));
+                ui.add_space(4.0);
+                for &(eid, is_opened) in &sector_vaults {
+                    let label = crate::colors::resolve_entity_label(w, universe, eid);
+                    let (tag, col, icon) = if is_opened {
+                        ("OPENED", theme::VAULT_OPENED, IconId::VaultOpened)
+                    } else {
+                        ("CLOSED", theme::VAULT_CLOSED, IconId::VaultClosed)
+                    };
+                    if selectable_object_row(ui, &label, tag, col, false, Some(icon), false) {
+                        resp.open_3d_clicked = true;
+                        resp.entity_clicked = Some(eid);
+                    }
                 }
             });
         }
@@ -1008,13 +1101,36 @@ fn render_selected_entity_card(
                 .color(theme::TEXT_PRIMARY),
         );
 
-        // Badges row: code + role/kind + wreck + faction
+        // Badges row: code + role/kind + wreck + vault status/discovery
         ui.add_space(3.0);
+        let vault_state = world.vault_state_of(eid);
+        let is_vault =
+            matches!(world.kinds.get(&eid), Some(LiveObjectKind::Vault)) || vault_state.is_some();
         ui.horizontal_wrapped(|ui| {
             if let Some(c) = code {
                 theme::pill_badge(ui, c, theme::TEXT_SECONDARY);
             }
-            if let Some(kind) = world.kinds.get(&eid) {
+            if is_vault {
+                let is_opened = vault_state.is_some_and(|v| v.is_opened);
+                theme::pill_badge(
+                    ui,
+                    if is_opened { "OPENED" } else { "CLOSED" },
+                    if is_opened {
+                        theme::VAULT_OPENED
+                    } else {
+                        theme::VAULT_CLOSED
+                    },
+                );
+                let subtype = vault_state.map(|v| v.kind.label()).unwrap_or("Data Vault");
+                theme::pill_badge(ui, subtype, theme::ACCENT);
+                if let Some(vs) = vault_state {
+                    if vs.known_to_player {
+                        theme::pill_badge(ui, "Discovered", theme::SUCCESS_GREEN);
+                    } else {
+                        theme::pill_badge(ui, "Undiscovered", theme::TEXT_MUTED);
+                    }
+                }
+            } else if let Some(kind) = world.kinds.get(&eid) {
                 let macro_name = world.names.get(&eid).map(String::as_str).unwrap_or("");
                 let owner_str = world
                     .factions
@@ -1034,7 +1150,7 @@ fn render_selected_entity_card(
         });
 
         ui.add_space(5.0);
-        if let Some(&fid) = world.factions.get(&eid) {
+        if !is_vault && let Some(&fid) = world.factions.get(&eid) {
             let f_col = crate::colors::faction_color(universe, fid);
             let f_name = crate::colors::faction_name(universe, fid);
             ui.horizontal(|ui| {
@@ -1043,20 +1159,28 @@ fn render_selected_entity_card(
             });
         }
         if let Some(&pos) = world.positions.get(&eid) {
-            ui.label(
-                egui::RichText::new(format!(
-                    "X {:+.1}   Y {:+.1}   Z {:+.1} km",
-                    pos.x, pos.y, pos.z
-                ))
-                .size(11.0)
-                .monospace()
-                .color(theme::TEXT_MUTED),
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!(
+                        "X {:+.1}  Y {:+.1}  Z {:+.1} km",
+                        pos.x, pos.y, pos.z
+                    ))
+                    .size(11.0)
+                    .monospace()
+                    .color(theme::TEXT_MUTED),
+                )
+                .wrap(),
             );
         }
 
-        // Wrecks show salvageable scrap instead of hull/shield/cargo bars;
-        // operational ships and stations show Shield & Hull bars (+ Cargo for ships).
-        if world.wreck_entities.contains(&eid) {
+        // Vaults show their dedicated VAULT STATUS section; wrecks show salvageable
+        // scrap; operational ships and stations show Shield & Hull bars (+ Cargo for ships).
+        if is_vault {
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            render_vault_status_section(ui, vault_state, universe);
+        } else if world.wreck_entities.contains(&eid) {
             let scrap = world.resolve_wreck_scrap(eid, universe);
             ui.add_space(8.0);
             ui.separator();
@@ -1274,22 +1398,41 @@ fn selectable_object_row(
                 } else {
                     theme::TEXT_PRIMARY
                 };
-                ui.add(
-                    egui::Label::new(egui::RichText::new(label).size(12.0).color(text_col))
-                        .truncate()
-                        .selectable(false),
-                );
-
                 if !tag.is_empty() {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(tag)
-                                .size(9.5)
-                                .monospace()
-                                .strong()
-                                .color(theme::with_alpha(accent, 210)),
-                        );
-                    });
+                    let rest_w = ui.available_width().max(1.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(rest_w, 16.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.label(
+                                egui::RichText::new(tag)
+                                    .size(9.5)
+                                    .monospace()
+                                    .strong()
+                                    .color(theme::with_alpha(accent, 210)),
+                            );
+                            let label_w = ui.available_width().max(0.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(label_w, 16.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(label).size(12.0).color(text_col),
+                                        )
+                                        .truncate()
+                                        .selectable(false),
+                                    );
+                                },
+                            );
+                        },
+                    );
+                } else {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(label).size(12.0).color(text_col))
+                            .truncate()
+                            .selectable(false),
+                    );
                 }
             });
         });
@@ -1443,25 +1586,142 @@ fn render_health_bars(ui: &mut egui::Ui, health: ResolvedHealth) {
     }
 }
 
+fn render_vault_status_section(
+    ui: &mut egui::Ui,
+    vault_state: Option<&map_domain::world::VaultState>,
+    universe: &Universe,
+) {
+    theme::section_label(ui, "VAULT STATUS");
+    ui.add_space(4.0);
+
+    let Some(vs) = vault_state else {
+        ui.label(
+            egui::RichText::new("No live vault details available")
+                .size(11.5)
+                .color(theme::TEXT_MUTED),
+        );
+        return;
+    };
+
+    let kv_row = |ui: &mut egui::Ui, key: &str, val: &str, val_col: Color32| {
+        let row_w = ui.available_width().max(1.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(row_w, 17.0),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(val).size(11.0).strong().color(val_col))
+                        .truncate()
+                        .selectable(false),
+                );
+                let left_w = ui.available_width().max(0.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_w, 17.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(key).size(11.0).color(theme::TEXT_MUTED),
+                            )
+                            .truncate()
+                            .selectable(false),
+                        );
+                    },
+                );
+            },
+        );
+    };
+
+    let (state_txt, state_col) = if vs.is_opened {
+        (
+            if vs.has_unlocked_tag {
+                "Opened (Unlocked)"
+            } else {
+                "Opened (Cleared)"
+            },
+            theme::VAULT_OPENED,
+        )
+    } else {
+        ("Closed (Sealed)", theme::VAULT_CLOSED)
+    };
+    kv_row(ui, "State", state_txt, state_col);
+
+    let pickups_txt = if vs.remaining_pickups == 0 {
+        "None".to_string()
+    } else {
+        format!("{} remaining", vs.remaining_pickups)
+    };
+    kv_row(
+        ui,
+        "Pickups",
+        &pickups_txt,
+        if vs.remaining_pickups > 0 {
+            theme::VAULT_CLOSED
+        } else {
+            theme::TEXT_MUTED
+        },
+    );
+
+    kv_row(
+        ui,
+        "Data leak",
+        if vs.has_data_leak {
+            "Active"
+        } else {
+            "Cleared"
+        },
+        if vs.has_data_leak {
+            theme::ACCENT
+        } else {
+            theme::TEXT_MUTED
+        },
+    );
+
+    if !vs.blueprint_ids.is_empty() {
+        ui.add_space(5.0);
+        ui.label(
+            egui::RichText::new(format!("BLUEPRINTS ({})", vs.blueprint_ids.len()))
+                .size(10.0)
+                .strong()
+                .color(theme::TEXT_MUTED),
+        );
+        ui.add_space(2.0);
+        for bp_id in &vs.blueprint_ids {
+            let bp_name = crate::colors::resolve_ware_name(universe, bp_id);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!("◆ {bp_name}"))
+                        .size(11.0)
+                        .color(theme::VAULT_CLOSED),
+                )
+                .wrap(),
+            );
+        }
+    }
+}
+
 fn render_wreck_scrap_section(
     ui: &mut egui::Ui,
     scrap: &[WreckScrapEntry],
     kind: Option<&LiveObjectKind>,
     universe: &Universe,
 ) {
-    let salvage_mode = kind.map(|k| match k {
+    let salvage_mode = kind.and_then(|k| match k {
         LiveObjectKind::ShipExtraSmall | LiveObjectKind::ShipSmall | LiveObjectKind::ShipMedium => {
-            (
+            Some((
                 "TOWABLE",
                 theme::SUCCESS_GREEN,
                 "Small/Medium wreck — can be towed directly by a Manticore tug.",
-            )
+            ))
         }
-        LiveObjectKind::ShipLarge | LiveObjectKind::ShipExtraLarge | LiveObjectKind::Station => (
-            "DISMANTLE",
-            theme::WARN_AMBER,
-            "Capital/Station wreck — break into Scrap Cubes with a Teuta compactor first.",
-        ),
+        LiveObjectKind::ShipLarge | LiveObjectKind::ShipExtraLarge | LiveObjectKind::Station => {
+            Some((
+                "DISMANTLE",
+                theme::WARN_AMBER,
+                "Capital/Station wreck — break into Scrap Cubes with a Teuta compactor first.",
+            ))
+        }
+        LiveObjectKind::Vault => None,
     });
 
     ui.horizontal(|ui| {
@@ -2507,6 +2767,135 @@ mod tests {
         assert!(
             observed_w <= max_width + 1.0,
             "health/cargo section width {observed_w} overflowed narrow {max_width}px panel"
+        );
+    }
+
+    #[test]
+    fn selected_vault_cards_and_2d_dashboard_fit_narrow_204px_panel() {
+        use map_domain::world::{VaultKind, VaultState};
+
+        let mut u = Universe::default();
+        u.faction_strings.insert("ownerless".into(), FactionId(9));
+        u.ware_names.insert(
+            "engine_pir_xl_battleship_01_allround_01_mk1".into(),
+            "Erlking XL All-Round Engine Mk1".into(),
+        );
+        let sector = Sector {
+            id: SectorId(7),
+            name: "Windfall III The Hoard".into(),
+            faction: None,
+            map_position: glam::Vec2::ZERO,
+            static_objects: vec![],
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+        };
+        u.sectors.push(sector.clone());
+
+        let mut w = World::new();
+        w.insert_entity(
+            701,
+            "landmarks_erlking_vault_01_macro".into(),
+            LiveObjectKind::Vault,
+            Some(FactionId(9)),
+            glam::Vec3::new(145.2, -18.5, 220.4),
+            SectorId(7),
+            None,
+            Some("KHM-143".into()),
+        );
+        w.vault_states.insert(
+            701,
+            VaultState {
+                kind: VaultKind::ErlkingVault,
+                is_opened: false,
+                has_unlocked_tag: false,
+                known_to_player: false,
+                remaining_pickups: 3,
+                has_data_leak: true,
+                blueprint_ids: vec!["engine_pir_xl_battleship_01_allround_01_mk1".into()],
+            },
+        );
+        w.insert_entity(
+            702,
+            "landmarks_vault_03_macro".into(),
+            LiveObjectKind::Vault,
+            Some(FactionId(9)),
+            glam::Vec3::new(-40.0, 5.0, 90.0),
+            SectorId(7),
+            None,
+            Some("LHT-192".into()),
+        );
+        w.vault_states.insert(
+            702,
+            VaultState {
+                kind: VaultKind::DataVault,
+                is_opened: true,
+                has_unlocked_tag: true,
+                known_to_player: true,
+                remaining_pickups: 0,
+                has_data_leak: false,
+                blueprint_ids: Vec::new(),
+            },
+        );
+
+        let mut fid_to_str: HashMap<FactionId, &str> = HashMap::new();
+        fid_to_str.insert(FactionId(9), "ownerless");
+
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let max_width = 204.0_f32;
+        let mut observed_closed_w = 0.0_f32;
+        let mut observed_opened_w = 0.0_f32;
+        let mut observed_dash_w = 0.0_f32;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let c = ui.allocate_ui_with_layout(
+                    Vec2::new(max_width, 500.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_max_width(max_width);
+                        let mut resp = SectorPanelResponse::default();
+                        render_selected_entity_card(ui, 701, &w, &u, &fid_to_str, &mut resp);
+                    },
+                );
+                observed_closed_w = c.response.rect.width();
+
+                let o = ui.allocate_ui_with_layout(
+                    Vec2::new(max_width, 500.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_max_width(max_width);
+                        let mut resp = SectorPanelResponse::default();
+                        render_selected_entity_card(ui, 702, &w, &u, &fid_to_str, &mut resp);
+                    },
+                );
+                observed_opened_w = o.response.rect.width();
+
+                let d = ui.allocate_ui_with_layout(
+                    Vec2::new(max_width, 500.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_max_width(max_width);
+                        let mut resp = SectorPanelResponse::default();
+                        show_2d_sector_dashboard(ui, &sector, &u, Some(&w), &mut resp);
+                    },
+                );
+                observed_dash_w = d.response.rect.width();
+            });
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            observed_closed_w <= max_width + 1.0,
+            "closed vault card width {observed_closed_w} overflowed {max_width}px panel"
+        );
+        assert!(
+            observed_opened_w <= max_width + 1.0,
+            "opened vault card width {observed_opened_w} overflowed {max_width}px panel"
+        );
+        assert!(
+            observed_dash_w <= max_width + 1.0,
+            "2D sector dashboard with vaults width {observed_dash_w} overflowed {max_width}px panel"
         );
     }
 }
