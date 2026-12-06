@@ -1568,7 +1568,8 @@ fn build_pending_with_class(
     } else if class.eq_ignore_ascii_case("ship_xl") {
         LiveObjectKind::ShipExtraLarge
     } else if class.eq_ignore_ascii_case("datavault")
-        || (class.eq_ignore_ascii_case("object")
+        || (parent_id.is_none()
+            && class.eq_ignore_ascii_case("object")
             && attr_raw_str(e, "macro")
                 .as_deref()
                 .is_some_and(is_vault_macro))

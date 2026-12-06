@@ -735,12 +735,34 @@ fn show_2d_sector_dashboard(
                 ui.add_space(4.0);
                 for &(eid, is_opened) in &sector_vaults {
                     let label = crate::colors::resolve_entity_label(w, universe, eid);
+                    let remaining_pickups =
+                        w.vault_state_of(eid).map_or(0, |v| v.remaining_pickups);
                     let (tag, col, icon) = if is_opened {
-                        ("OPENED", theme::VAULT_OPENED, IconId::VaultOpened)
+                        if remaining_pickups > 0 {
+                            (
+                                format!(
+                                    "OPENED · {} pickup{}",
+                                    remaining_pickups,
+                                    if remaining_pickups == 1 { "" } else { "s" }
+                                ),
+                                theme::VAULT_CLOSED,
+                                IconId::VaultOpened,
+                            )
+                        } else {
+                            (
+                                "OPENED".to_string(),
+                                theme::VAULT_OPENED,
+                                IconId::VaultOpened,
+                            )
+                        }
                     } else {
-                        ("CLOSED", theme::VAULT_CLOSED, IconId::VaultClosed)
+                        (
+                            "CLOSED".to_string(),
+                            theme::VAULT_CLOSED,
+                            IconId::VaultClosed,
+                        )
                     };
-                    if selectable_object_row(ui, &label, tag, col, false, Some(icon), false) {
+                    if selectable_object_row(ui, &label, &tag, col, false, Some(icon), false) {
                         resp.open_3d_clicked = true;
                         resp.entity_clicked = Some(eid);
                     }

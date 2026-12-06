@@ -2509,7 +2509,12 @@ fn draw_hover_card(
                             ));
                         }
                         if !details.is_empty() {
-                            lines.push((details.join(" · "), theme::TEXT_SECONDARY, false));
+                            let detail_col = if is_opened {
+                                theme::VAULT_CLOSED
+                            } else {
+                                theme::TEXT_SECONDARY
+                            };
+                            lines.push((details.join(" · "), detail_col, false));
                         } else if is_opened {
                             lines.push(("Unlocked / looted".to_string(), theme::TEXT_MUTED, false));
                         }

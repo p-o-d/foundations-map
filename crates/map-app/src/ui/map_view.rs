@@ -508,10 +508,15 @@ fn filter_tooltip_ui(
                                 if world.codes.contains_key(eid) {
                                     ui.label(egui::RichText::new("·").color(theme::TEXT_FAINT));
                                 }
+                                let hint_col = if is_opened {
+                                    theme::VAULT_CLOSED
+                                } else {
+                                    theme::TEXT_SECONDARY
+                                };
                                 ui.label(
                                     egui::RichText::new(hints.join(" · "))
                                         .size(10.5)
-                                        .color(theme::TEXT_SECONDARY),
+                                        .color(hint_col),
                                 );
                             }
                         }
@@ -777,6 +782,7 @@ fn normal_tooltip_ui(
     if let Some(w) = world {
         let (mut stations, mut ships, mut player_assets) = (0usize, 0usize, 0usize);
         let (mut vaults_closed, mut vaults_opened) = (0usize, 0usize);
+        let mut opened_vault_pickups: u32 = 0;
         let (mut has_wharf, mut has_shipyard, mut has_trade) = (false, false, false);
         for &eid in w.entities_in_sector(sector.id) {
             if w.wreck_entities.contains(&eid) {
@@ -802,8 +808,14 @@ fn normal_tooltip_ui(
                     }
                 }
                 Some(LiveObjectKind::Vault) => {
-                    if w.vault_state_of(eid).is_some_and(|v| v.is_opened) {
-                        vaults_opened += 1;
+                    if let Some(vs) = w.vault_state_of(eid) {
+                        if vs.is_opened {
+                            vaults_opened += 1;
+                            opened_vault_pickups = opened_vault_pickups
+                                .saturating_add(u32::from(vs.remaining_pickups));
+                        } else {
+                            vaults_closed += 1;
+                        }
                     } else {
                         vaults_closed += 1;
                     }
@@ -854,6 +866,17 @@ fn normal_tooltip_ui(
                         ui,
                         &format!("✓ {vaults_opened} Opened"),
                         theme::VAULT_OPENED,
+                    );
+                }
+                if opened_vault_pickups > 0 {
+                    theme::pill_badge(
+                        ui,
+                        &format!(
+                            "{} pickup{} left",
+                            opened_vault_pickups,
+                            if opened_vault_pickups == 1 { "" } else { "s" }
+                        ),
+                        theme::VAULT_CLOSED,
                     );
                 }
             });
