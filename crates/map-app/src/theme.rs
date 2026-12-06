@@ -1,3 +1,7 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
 use egui::{
     Color32, CornerRadius, FontFamily, FontId, Margin, Shadow, Stroke, Style, TextStyle, Vec2,
     Visuals,
@@ -449,23 +453,740 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// Apply the global Foundations Map design system to the egui context.
-pub fn apply(ctx: &egui::Context) {
-    // Install DejaVuSansMono as a fallback font so Unicode glyphs (arrows,
-    // search icon, close marks, geometric symbols) never render as tofu.
-    static FONT_BYTES: &[u8] = include_bytes!("../assets/font.ttf");
+// ── Cross-platform Unicode & locale-aware CJK font loading ─────────────────
+
+/// Bundled DejaVuSansMono fallback font providing all geometric UI symbols
+/// (arrows, search reticle, close marks, deal-tier triangles, etc.).
+static DEJAVU_MONO_ICONS_BYTES: &[u8] = include_bytes!("../assets/font.ttf");
+
+const DEJAVU_MONO_ICONS_KEY: &str = "dejavu_mono_icons";
+const ACTIVE_FONT_BUCKET_ID: &str = "foundations_map_active_font_bucket";
+const CJK_PROVIDER_INSTALLED_ID: &str = "foundations_map_cjk_provider_installed";
+
+/// CJK regional font variants corresponding to X4: Foundations locale IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CjkRegion {
+    /// Japanese (`81`)
+    Japanese,
+    /// Korean (`82`)
+    Korean,
+    /// Simplified Chinese (`86`)
+    SimplifiedChinese,
+    /// Traditional Chinese (`88`)
+    TraditionalChinese,
+}
+
+impl CjkRegion {
+    fn from_locale_id(locale_id: u32) -> Option<Self> {
+        match locale_id {
+            81 => Some(Self::Japanese),
+            82 => Some(Self::Korean),
+            86 => Some(Self::SimplifiedChinese),
+            88 => Some(Self::TraditionalChinese),
+            _ => None,
+        }
+    }
+
+    fn locale_id(self) -> u32 {
+        match self {
+            Self::Japanese => 81,
+            Self::Korean => 82,
+            Self::SimplifiedChinese => 86,
+            Self::TraditionalChinese => 88,
+        }
+    }
+
+    fn font_key(self) -> &'static str {
+        match self {
+            Self::Japanese => "cjk_system_jp",
+            Self::Korean => "cjk_system_kr",
+            Self::SimplifiedChinese => "cjk_system_sc",
+            Self::TraditionalChinese => "cjk_system_tc",
+        }
+    }
+
+    fn lazy_font_key(self) -> &'static str {
+        match self {
+            Self::Japanese => "lazy_cjk_system_jp",
+            Self::Korean => "lazy_cjk_system_kr",
+            Self::SimplifiedChinese => "lazy_cjk_system_sc",
+            Self::TraditionalChinese => "lazy_cjk_system_tc",
+        }
+    }
+
+    /// Face index inside the standard `NotoSansCJK-Regular.ttc` super-TTC.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn noto_super_ttc_index(self) -> u32 {
+        match self {
+            Self::Japanese => 0,
+            Self::Korean => 1,
+            Self::SimplifiedChinese => 2,
+            Self::TraditionalChinese => 3,
+        }
+    }
+}
+
+/// Active font-configuration bucket stored per `egui::Context` so switching
+/// between non-CJK locales (e.g. English ↔ German) does not trigger redundant
+/// `ctx.set_fonts(...)` calls or glyph-atlas rebuilds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum FontLocaleBucket {
+    Default,
+    Cjk(CjkRegion),
+}
+
+impl FontLocaleBucket {
+    fn from_locale_id(locale_id: u32) -> Self {
+        match CjkRegion::from_locale_id(locale_id) {
+            Some(region) => Self::Cjk(region),
+            None => Self::Default,
+        }
+    }
+}
+
+/// Shared cache of raw font file bytes keyed by path so switching between
+/// SC/TC/JP/KR faces inside a `.ttc` super-collection performs zero redundant
+/// disk I/O and shares one `Arc<Vec<u8>>` blob across face indices.
+fn font_blob_cache() -> &'static Mutex<HashMap<PathBuf, Arc<Vec<u8>>>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Vec<u8>>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+type ResolvedFontFace = (PathBuf, u32);
+type CjkResolutionCache = Mutex<HashMap<CjkRegion, Option<ResolvedFontFace>>>;
+
+/// Cached resolved `(path, face_index)` per `CjkRegion` so repeated lookups
+/// avoid re-running `fc-match` or scanning font directories.
+fn cjk_resolution_cache() -> &'static CjkResolutionCache {
+    static CACHE: OnceLock<CjkResolutionCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Validate an SFNT font face starting at `face_offset` inside `bytes`.
+///
+/// Checks SFNT magic (`0x00010000`, `OTTO`, `true`), non-zero table count,
+/// in-bounds table directory, in-bounds table payloads, and presence of
+/// required `head` and `cmap` tables.
+fn validate_sfnt_face(bytes: &[u8], face_offset: usize) -> bool {
+    let Some(header_end) = face_offset.checked_add(12) else {
+        return false;
+    };
+    if header_end > bytes.len() {
+        return false;
+    }
+    let tag = &bytes[face_offset..face_offset + 4];
+    if tag != [0x00, 0x01, 0x00, 0x00] && tag != b"OTTO" && tag != b"true" {
+        return false;
+    }
+    let num_tables = u16::from_be_bytes([bytes[face_offset + 4], bytes[face_offset + 5]]) as usize;
+    if num_tables == 0 {
+        return false;
+    }
+    let Some(records_end) = num_tables
+        .checked_mul(16)
+        .and_then(|n| header_end.checked_add(n))
+    else {
+        return false;
+    };
+    if records_end > bytes.len() {
+        return false;
+    }
+
+    let mut has_head = false;
+    let mut has_cmap = false;
+    for i in 0..num_tables {
+        let rec = header_end + i * 16;
+        let rec_tag = &bytes[rec..rec + 4];
+        let offset = u32::from_be_bytes([
+            bytes[rec + 8],
+            bytes[rec + 9],
+            bytes[rec + 10],
+            bytes[rec + 11],
+        ]) as usize;
+        let length = u32::from_be_bytes([
+            bytes[rec + 12],
+            bytes[rec + 13],
+            bytes[rec + 14],
+            bytes[rec + 15],
+        ]) as usize;
+        let Some(end) = offset.checked_add(length) else {
+            return false;
+        };
+        if end > bytes.len() {
+            return false;
+        }
+        if rec_tag == b"head" {
+            has_head = true;
+        } else if rec_tag == b"cmap" {
+            has_cmap = true;
+        }
+    }
+    has_head && has_cmap
+}
+
+/// Validate raw TrueType/OpenType font bytes and face `index` before passing
+/// them to `egui::FontDefinitions` (where invalid bytes would panic `Family::new`).
+///
+/// Accepts single-face SFNT fonts (`0x00010000`, `OTTO`, `true` with `index == 0`)
+/// and TrueType/OpenType Collections (`ttcf` v1/v2 with `index < num_fonts`).
+fn validate_font_bytes(bytes: &[u8], index: u32) -> bool {
+    if bytes.len() < 12 {
+        return false;
+    }
+    if &bytes[0..4] == b"ttcf" {
+        let major = u16::from_be_bytes([bytes[4], bytes[5]]);
+        let minor = u16::from_be_bytes([bytes[6], bytes[7]]);
+        if !((major == 1 || major == 2) && minor == 0) {
+            return false;
+        }
+        let num_fonts = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        if num_fonts == 0 || index >= num_fonts {
+            return false;
+        }
+        let Some(offsets_end) = (num_fonts as usize)
+            .checked_mul(4)
+            .and_then(|n| 12usize.checked_add(n))
+        else {
+            return false;
+        };
+        if offsets_end > bytes.len() {
+            return false;
+        }
+        let pos = 12 + (index as usize) * 4;
+        let face_offset =
+            u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                as usize;
+        validate_sfnt_face(bytes, face_offset)
+    } else {
+        index == 0 && validate_sfnt_face(bytes, 0)
+    }
+}
+
+/// Read (or retrieve from cache) `path`, validate `(bytes, index)`, and wrap
+/// the shared `Arc<Vec<u8>>` into an [`egui::FontData`].
+fn load_validated_font_data(path: &Path, index: u32) -> Option<egui::FontData> {
+    let cached = {
+        let guard = font_blob_cache().lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(path).cloned()
+    };
+    let blob = if let Some(existing) = cached {
+        existing
+    } else {
+        let bytes = std::fs::read(path).ok()?;
+        if !validate_font_bytes(&bytes, index) {
+            return None;
+        }
+        let arc = Arc::new(bytes);
+        let mut guard = font_blob_cache().lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(guard.entry(path.to_path_buf()).or_insert(arc))
+    };
+    if !validate_font_bytes(&blob, index) {
+        return None;
+    }
+    Some(egui::FontData::from_blob(blob, index))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn run_fc_match(query: &str) -> Option<(PathBuf, u32, String, String)> {
+    use std::process::Command;
+
+    let output = Command::new("fc-match")
+        .args(["-f", "%{file}\t%{index}\t%{family}\t%{lang}\n", query])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    let line = stdout.lines().find(|l| !l.trim().is_empty())?;
+    let mut parts = line.split('\t');
+    let file = parts.next()?.trim();
+    let index_str = parts.next()?.trim();
+    let families = parts.next()?.trim().to_string();
+    let langs = parts.next().unwrap_or("").trim().to_string();
+    if file.is_empty() {
+        return None;
+    }
+    let index = index_str.parse::<u32>().ok()?;
+    Some((PathBuf::from(file), index, families, langs))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn resolve_cjk_region_uncached(region: CjkRegion) -> Option<(PathBuf, u32)> {
+    // 1. Named fontconfig queries (verified by exact family match so fontconfig's
+    //    default fallback cannot silently substitute the wrong CJK region or a
+    //    non-CJK Latin font).
+    let named_queries: &[(&str, &str)] = match region {
+        CjkRegion::SimplifiedChinese => &[
+            ("Noto Sans CJK SC:style=Regular", "Noto Sans CJK SC"),
+            ("Noto Sans SC:style=Regular", "Noto Sans SC"),
+            ("Source Han Sans SC:style=Regular", "Source Han Sans SC"),
+            ("Source Han Sans CN:style=Regular", "Source Han Sans CN"),
+            ("WenQuanYi Micro Hei:style=Regular", "WenQuanYi Micro Hei"),
+            ("WenQuanYi Zen Hei:style=Regular", "WenQuanYi Zen Hei"),
+            ("Droid Sans Fallback", "Droid Sans Fallback"),
+        ],
+        CjkRegion::TraditionalChinese => &[
+            ("Noto Sans CJK TC:style=Regular", "Noto Sans CJK TC"),
+            ("Noto Sans TC:style=Regular", "Noto Sans TC"),
+            ("Source Han Sans TC:style=Regular", "Source Han Sans TC"),
+            ("Source Han Sans TW:style=Regular", "Source Han Sans TW"),
+            ("Noto Sans CJK HK:style=Regular", "Noto Sans CJK HK"),
+            ("WenQuanYi Micro Hei:style=Regular", "WenQuanYi Micro Hei"),
+            ("WenQuanYi Zen Hei:style=Regular", "WenQuanYi Zen Hei"),
+            ("Droid Sans Fallback", "Droid Sans Fallback"),
+        ],
+        CjkRegion::Japanese => &[
+            ("Noto Sans CJK JP:style=Regular", "Noto Sans CJK JP"),
+            ("Noto Sans JP:style=Regular", "Noto Sans JP"),
+            ("Source Han Sans JP:style=Regular", "Source Han Sans JP"),
+            ("Source Han Sans:style=Regular", "Source Han Sans"),
+            ("IPAexGothic", "IPAexGothic"),
+            ("IPAGothic", "IPAGothic"),
+            ("VL Gothic", "VL Gothic"),
+            ("TakaoPGothic", "TakaoPGothic"),
+        ],
+        CjkRegion::Korean => &[
+            ("Noto Sans CJK KR:style=Regular", "Noto Sans CJK KR"),
+            ("Noto Sans KR:style=Regular", "Noto Sans KR"),
+            ("Source Han Sans KR:style=Regular", "Source Han Sans KR"),
+            ("Source Han Sans K:style=Regular", "Source Han Sans K"),
+            ("NanumGothic:style=Regular", "NanumGothic"),
+            ("UnDotum", "UnDotum"),
+        ],
+    };
+
+    for &(query, expected_family) in named_queries {
+        if let Some((path, index, families, _langs)) = run_fc_match(query)
+            && families
+                .split(',')
+                .any(|f| f.trim().eq_ignore_ascii_case(expected_family))
+            && load_validated_font_data(&path, index).is_some()
+        {
+            return Some((path, index));
+        }
+    }
+
+    // 2. Direct filesystem scan across standard Linux font directories (handles
+    //    environments without `fc-match` and preserves exact super-TTC indices).
+    let mut roots = vec![
+        PathBuf::from("/usr/share/fonts"),
+        PathBuf::from("/usr/local/share/fonts"),
+    ];
+    if let Some(user_fonts) = dirs::font_dir()
+        && !roots.contains(&user_fonts)
+    {
+        roots.push(user_fonts);
+    }
+
+    let super_ttc_idx = region.noto_super_ttc_index();
+    let super_ttc_rel_paths = [
+        "noto-cjk/NotoSansCJK-Regular.ttc",
+        "opentype/noto/NotoSansCJK-Regular.ttc",
+        "google-noto-cjk/NotoSansCJK-Regular.ttc",
+        "noto/NotoSansCJK-Regular.ttc",
+        "NotoSansCJK-Regular.ttc",
+    ];
+    for root in &roots {
+        for rel in super_ttc_rel_paths {
+            let path = root.join(rel);
+            if path.is_file() && load_validated_font_data(&path, super_ttc_idx).is_some() {
+                return Some((path, super_ttc_idx));
+            }
+        }
+    }
+
+    let direct_rel_paths: &[&str] = match region {
+        CjkRegion::SimplifiedChinese => &[
+            "noto-cjk/NotoSansSC-Regular.otf",
+            "noto-cjk/NotoSansSC-Regular.ttf",
+            "opentype/noto/NotoSansSC-Regular.otf",
+            "truetype/noto/NotoSansSC-Regular.ttf",
+            "noto/NotoSansSC-Regular.otf",
+            "noto/NotoSansSC-Regular.ttf",
+            "wenquanyi/wqy-microhei/wqy-microhei.ttc",
+            "truetype/wqy/wqy-microhei.ttc",
+            "wqy-microhei/wqy-microhei.ttc",
+            "wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
+            "truetype/wqy/wqy-zenhei.ttc",
+            "truetype/droid/DroidSansFallbackFull.ttf",
+            "droid/DroidSansFallbackFull.ttf",
+        ],
+        CjkRegion::TraditionalChinese => &[
+            "noto-cjk/NotoSansTC-Regular.otf",
+            "noto-cjk/NotoSansTC-Regular.ttf",
+            "opentype/noto/NotoSansTC-Regular.otf",
+            "truetype/noto/NotoSansTC-Regular.ttf",
+            "noto/NotoSansTC-Regular.otf",
+            "noto/NotoSansTC-Regular.ttf",
+            "wenquanyi/wqy-microhei/wqy-microhei.ttc",
+            "truetype/wqy/wqy-microhei.ttc",
+            "wqy-microhei/wqy-microhei.ttc",
+            "truetype/droid/DroidSansFallbackFull.ttf",
+            "droid/DroidSansFallbackFull.ttf",
+        ],
+        CjkRegion::Japanese => &[
+            "noto-cjk/NotoSansJP-Regular.otf",
+            "noto-cjk/NotoSansJP-Regular.ttf",
+            "opentype/noto/NotoSansJP-Regular.otf",
+            "truetype/noto/NotoSansJP-Regular.ttf",
+            "noto/NotoSansJP-Regular.otf",
+            "noto/NotoSansJP-Regular.ttf",
+            "opentype/ipafont-gothic/ipagp.ttf",
+            "ipaexfont/ipaexg.ttf",
+            "truetype/fonts-japanese-gothic.ttf",
+            "vlgothic/VL-Gothic-Regular.ttf",
+        ],
+        CjkRegion::Korean => &[
+            "noto-cjk/NotoSansKR-Regular.otf",
+            "noto-cjk/NotoSansKR-Regular.ttf",
+            "opentype/noto/NotoSansKR-Regular.otf",
+            "truetype/noto/NotoSansKR-Regular.ttf",
+            "noto/NotoSansKR-Regular.otf",
+            "noto/NotoSansKR-Regular.ttf",
+            "truetype/nanum/NanumGothic.ttf",
+            "nanum/NanumGothic.ttf",
+            "truetype/unfonts-core/UnDotum.ttf",
+        ],
+    };
+    for root in &roots {
+        for rel in direct_rel_paths {
+            let path = root.join(rel);
+            if path.is_file() && load_validated_font_data(&path, 0).is_some() {
+                return Some((path, 0));
+            }
+        }
+    }
+
+    // 3. Generic `:lang=` fontconfig fallback, verified via `%{lang}` so a host
+    //    with zero CJK fonts (where `fc-match` returns a Latin font like DejaVu)
+    //    cleanly returns `None`.
+    let (lang_query, required_langs): (&str, &[&str]) = match region {
+        CjkRegion::SimplifiedChinese => ("sans-serif:lang=zh-cn", &["zh-cn", "zh-sg"]),
+        CjkRegion::TraditionalChinese => ("sans-serif:lang=zh-tw", &["zh-tw", "zh-hk"]),
+        CjkRegion::Japanese => ("sans-serif:lang=ja", &["ja"]),
+        CjkRegion::Korean => ("sans-serif:lang=ko", &["ko"]),
+    };
+    if let Some((path, index, _families, langs)) = run_fc_match(lang_query)
+        && langs.split('|').any(|l| {
+            required_langs
+                .iter()
+                .any(|w| l.trim().eq_ignore_ascii_case(w))
+        })
+        && load_validated_font_data(&path, index).is_some()
+    {
+        return Some((path, index));
+    }
+
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_cjk_region_uncached(region: CjkRegion) -> Option<(PathBuf, u32)> {
+    let mut dirs = Vec::with_capacity(2);
+    let windir = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    dirs.push(windir.join("Fonts"));
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(
+            PathBuf::from(local_app_data)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Fonts"),
+        );
+    }
+
+    let candidates: &[(&str, u32)] = match region {
+        CjkRegion::SimplifiedChinese => &[
+            ("msyh.ttc", 0),
+            ("msyh.ttf", 0),
+            ("simhei.ttf", 0),
+            ("simsun.ttc", 0),
+            ("NotoSansSC-Regular.ttf", 0),
+            ("NotoSansSC-Regular.otf", 0),
+        ],
+        CjkRegion::TraditionalChinese => &[
+            ("msjh.ttc", 0),
+            ("msjh.ttf", 0),
+            ("mingliu.ttc", 0),
+            ("NotoSansTC-Regular.ttf", 0),
+            ("NotoSansTC-Regular.otf", 0),
+        ],
+        CjkRegion::Japanese => &[
+            ("YuGothR.ttc", 1),
+            ("YuGothR.ttc", 0),
+            ("YuGothM.ttc", 1),
+            ("YuGothM.ttc", 0),
+            ("meiryo.ttc", 0),
+            ("msgothic.ttc", 1),
+            ("msgothic.ttc", 0),
+            ("NotoSansJP-Regular.ttf", 0),
+            ("NotoSansJP-Regular.otf", 0),
+        ],
+        CjkRegion::Korean => &[
+            ("malgun.ttf", 0),
+            ("gulim.ttc", 0),
+            ("batang.ttc", 0),
+            ("NotoSansKR-Regular.ttf", 0),
+            ("NotoSansKR-Regular.otf", 0),
+        ],
+    };
+
+    for &(filename, index) in candidates {
+        for dir in &dirs {
+            let path = dir.join(filename);
+            if path.is_file() && load_validated_font_data(&path, index).is_some() {
+                return Some((path, index));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_cjk_region_uncached(region: CjkRegion) -> Option<(PathBuf, u32)> {
+    let candidates: &[(&str, u32)] = match region {
+        CjkRegion::SimplifiedChinese => &[
+            ("/System/Library/Fonts/PingFang.ttc", 2),
+            ("/System/Library/Fonts/PingFang.ttc", 0),
+            ("/System/Library/Fonts/STHeiti Light.ttc", 0),
+        ],
+        CjkRegion::TraditionalChinese => &[
+            ("/System/Library/Fonts/PingFang.ttc", 1),
+            ("/System/Library/Fonts/PingFang.ttc", 0),
+            ("/System/Library/Fonts/STHeiti Light.ttc", 0),
+        ],
+        CjkRegion::Japanese => &[
+            ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
+            ("/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc", 0),
+        ],
+        CjkRegion::Korean => &[("/System/Library/Fonts/AppleSDGothicNeo.ttc", 0)],
+    };
+
+    for &(raw_path, index) in candidates {
+        let path = PathBuf::from(raw_path);
+        if path.is_file() && load_validated_font_data(&path, index).is_some() {
+            return Some((path, index));
+        }
+    }
+    None
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
+fn resolve_cjk_region_uncached(_region: CjkRegion) -> Option<(PathBuf, u32)> {
+    None
+}
+
+fn resolve_cjk_region(region: CjkRegion) -> Option<(PathBuf, u32)> {
+    if let Some(cached) = {
+        let guard = cjk_resolution_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(&region).cloned()
+    } {
+        return cached;
+    }
+
+    let resolved = resolve_cjk_region_uncached(region);
+    let mut guard = cjk_resolution_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(region)
+        .or_insert_with(|| resolved.clone())
+        .clone()
+}
+
+/// Resolve the best available native OS CJK font `(path, face_index)` for an
+/// X4 CJK locale ID (`81` JP, `82` KR, `86` SC, `88` TC).
+///
+/// Returns `None` for non-CJK locales or when no valid CJK system font is
+/// installed on the host.
+pub fn resolve_cjk_system_font(locale_id: u32) -> Option<(PathBuf, u32)> {
+    let region = CjkRegion::from_locale_id(locale_id)?;
+    resolve_cjk_region(region)
+}
+
+fn load_cjk_font_data(region: CjkRegion) -> Option<egui::FontData> {
+    let (path, index) = resolve_cjk_system_font(region.locale_id())?;
+    load_validated_font_data(&path, index)
+}
+
+/// Map a CJK/Kana/Hangul character to the ordered `CjkRegion`s most likely to
+/// contain its glyph, or `None` for non-CJK scripts.
+fn cjk_regions_for_char(ch: char) -> Option<&'static [CjkRegion]> {
+    let cp = ch as u32;
+    // Hangul Jamo, Compatibility Jamo, Jamo Extended-A/B, Hangul Syllables
+    if matches!(
+        cp,
+        0x1100..=0x11FF
+            | 0x3130..=0x318F
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7AF
+            | 0xD7B0..=0xD7FF
+    ) {
+        return Some(&[
+            CjkRegion::Korean,
+            CjkRegion::SimplifiedChinese,
+            CjkRegion::Japanese,
+            CjkRegion::TraditionalChinese,
+        ]);
+    }
+    // Hiragana, Katakana, Katakana Phonetic Extensions, Halfwidth Katakana
+    if matches!(
+        cp,
+        0x3040..=0x309F | 0x30A0..=0x30FF | 0x31F0..=0x31FF | 0xFF65..=0xFF9F
+    ) {
+        return Some(&[
+            CjkRegion::Japanese,
+            CjkRegion::SimplifiedChinese,
+            CjkRegion::TraditionalChinese,
+            CjkRegion::Korean,
+        ]);
+    }
+    // CJK Radicals, Symbols & Punctuation, Bopomofo, Enclosed/Compat CJK,
+    // CJK Unified Ideographs (BMP + Ext A..G), Halfwidth & Fullwidth Forms.
+    if matches!(
+        cp,
+        0x2E80..=0x2FFF
+            | 0x3000..=0x303F
+            | 0x3100..=0x312F
+            | 0x3190..=0x31EF
+            | 0x3200..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x2FA1F
+    ) {
+        return Some(&[
+            CjkRegion::SimplifiedChinese,
+            CjkRegion::TraditionalChinese,
+            CjkRegion::Japanese,
+            CjkRegion::Korean,
+        ]);
+    }
+    None
+}
+
+/// On-demand cached CJK [`egui::FontProvider`] so CJK strings rendered in
+/// non-CJK UI modes (e.g., the Settings → Language dropdown displaying `日本語`,
+/// `한국어`, `中文(简体)`, `中文(繁體)` — and headless tests without `eframe`)
+/// still resolve cleanly with zero tofu squares and zero startup I/O.
+struct LazyCjkFontProvider;
+
+impl egui::FontProvider for LazyCjkFontProvider {
+    fn font_for(&self, request: &egui::FallbackRequest<'_>) -> Option<egui::FontInsert> {
+        let base_char = request.cluster.chars().next()?;
+        let regions = cjk_regions_for_char(base_char)?;
+        for &region in regions {
+            if let Some(font_data) = load_cjk_font_data(region) {
+                let mut families = vec![
+                    egui::InsertFontFamily {
+                        family: FontFamily::Proportional,
+                        priority: egui::FontPriority::Lowest,
+                    },
+                    egui::InsertFontFamily {
+                        family: FontFamily::Monospace,
+                        priority: egui::FontPriority::Lowest,
+                    },
+                ];
+                if !families.iter().any(|f| f.family == *request.family) {
+                    families.push(egui::InsertFontFamily {
+                        family: request.family.clone(),
+                        priority: egui::FontPriority::Lowest,
+                    });
+                }
+                return Some(egui::FontInsert::new(
+                    region.lazy_font_key(),
+                    font_data,
+                    families,
+                ));
+            }
+        }
+        None
+    }
+}
+
+/// Build `egui::FontDefinitions` for `bucket`:
+/// - `Proportional`: `Ubuntu-Light` → `egui-icons` → `dejavu_mono_icons` (→ regional CJK)
+/// - `Monospace`: `Hack` → `Ubuntu-Light` → `egui-icons` → `dejavu_mono_icons` (→ regional CJK)
+///
+/// Keeping `Ubuntu-Light` / `Hack` first preserves primary line-height metrics,
+/// and keeping `dejavu_mono_icons` ahead of CJK fonts ensures bundled geometric
+/// UI symbols are never shadowed by wide CJK symbol glyphs.
+fn build_font_definitions(bucket: FontLocaleBucket) -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
-        "dejavu_mono_icons".into(),
-        std::sync::Arc::new(egui::FontData::from_static(FONT_BYTES)),
+        DEJAVU_MONO_ICONS_KEY.into(),
+        Arc::new(egui::FontData::from_static(DEJAVU_MONO_ICONS_BYTES)),
     );
     if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
-        prop.push("dejavu_mono_icons".into());
+        prop.push(DEJAVU_MONO_ICONS_KEY.into());
     }
     if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
-        mono.push("dejavu_mono_icons".into());
+        mono.push(DEJAVU_MONO_ICONS_KEY.into());
     }
-    ctx.set_fonts(fonts);
+
+    if let FontLocaleBucket::Cjk(region) = bucket
+        && let Some(cjk_font) = load_cjk_font_data(region)
+    {
+        let key = region.font_key();
+        fonts.font_data.insert(key.into(), Arc::new(cjk_font));
+        if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
+            prop.push(key.into());
+        }
+        if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
+            mono.push(key.into());
+        }
+    }
+
+    fonts
+}
+
+/// Configure fonts on `ctx` for the given X4 `locale_id`, appending a validated
+/// locale-exact native OS CJK fallback face for `81` (JP), `82` (KR), `86` (SC),
+/// and `88` (TC) and registering a cached on-demand [`LazyCjkFontProvider`].
+///
+/// Cheap and idempotent: repeated calls within the same font-locale bucket
+/// (e.g. English ↔ German, or re-applying the active locale) are a no-op and
+/// avoid rebuilding the glyph atlas.
+pub fn apply_fonts_for_locale(ctx: &egui::Context, locale_id: u32) {
+    let provider_id = egui::Id::unique(CJK_PROVIDER_INSTALLED_ID);
+    let need_provider = ctx.data_mut(|d| {
+        if d.get_temp::<bool>(provider_id).unwrap_or(false) {
+            false
+        } else {
+            d.insert_temp(provider_id, true);
+            true
+        }
+    });
+    if need_provider {
+        ctx.add_font_provider(Arc::new(LazyCjkFontProvider));
+    }
+
+    let bucket = FontLocaleBucket::from_locale_id(locale_id);
+    let bucket_id = egui::Id::unique(ACTIVE_FONT_BUCKET_ID);
+    let changed = ctx.data_mut(|d| {
+        if d.get_temp::<FontLocaleBucket>(bucket_id) == Some(bucket) {
+            false
+        } else {
+            d.insert_temp(bucket_id, bucket);
+            true
+        }
+    });
+    if !changed {
+        return;
+    }
+
+    ctx.set_fonts(build_font_definitions(bucket));
+}
+
+/// Apply the global Foundations Map design system and locale-appropriate fonts
+/// to the egui context.
+pub fn apply_with_locale(ctx: &egui::Context, locale_id: u32) {
+    apply_fonts_for_locale(ctx, locale_id);
 
     let mut style = Style {
         visuals: dark_visuals(),
@@ -510,6 +1231,12 @@ pub fn apply(ctx: &egui::Context) {
     };
 
     ctx.set_global_style(style);
+}
+
+/// Apply the global Foundations Map design system to the egui context using the
+/// default (English) font configuration.
+pub fn apply(ctx: &egui::Context) {
+    apply_with_locale(ctx, 44);
 }
 
 fn dark_visuals() -> Visuals {
@@ -827,5 +1554,312 @@ mod tests {
         assert_eq!(heatmap_color(-99.0), poor);
         assert_eq!(heatmap_color(99.0), great);
         assert_eq!(heatmap_color(f32::NAN), avg);
+    }
+
+    const ALL_UI_SYMBOLS: &str = "°±²³·×–—…›←→↺↻⇄⇐⇒⇔−≈≥⊘⌕─═■▲▸▼▾◆◈◎●★⚙⚠✓✕";
+
+    fn assert_all_glyphs_render(ctx: &egui::Context, samples: &[(&str, &str)], check_mono: bool) {
+        ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Panic);
+        let prop = FontId::proportional(13.0);
+        let mono = FontId::monospace(12.0);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.layer_painter(egui::LayerId::background());
+            for &(label, sample) in samples {
+                let prop_ok = ui.fonts_mut(|f| f.has_glyphs(&prop, sample));
+                if !prop_ok {
+                    let missing: Vec<String> = sample
+                        .chars()
+                        .filter(|&c| !ui.fonts_mut(|f| f.has_glyphs(&prop, &c.to_string())))
+                        .map(|c| format!("'{c}' (U+{:04X})", c as u32))
+                        .collect();
+                    panic!("Proportional missing glyphs for {label}: {missing:?}");
+                }
+                let _ = painter.layout_no_wrap(sample.to_string(), prop.clone(), TEXT_PRIMARY);
+
+                if check_mono {
+                    let mono_ok = ui.fonts_mut(|f| f.has_glyphs(&mono, sample));
+                    if !mono_ok {
+                        let missing: Vec<String> = sample
+                            .chars()
+                            .filter(|&c| !ui.fonts_mut(|f| f.has_glyphs(&mono, &c.to_string())))
+                            .map(|c| format!("'{c}' (U+{:04X})", c as u32))
+                            .collect();
+                        panic!("Monospace missing glyphs for {label}: {missing:?}");
+                    }
+                    let _ = painter.layout_no_wrap(sample.to_string(), mono.clone(), TEXT_PRIMARY);
+                }
+            }
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn european_locales_and_ui_symbols_have_100_percent_glyph_coverage() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+
+        let samples: &[(&str, &str)] = &[
+            ("EN (44)", "Argon Prime — Grand Exchange I (0123456789)"),
+            ("DE (49)", "Argon Prime — Großer Profit, ÄÖÜäöüß"),
+            (
+                "FR (33)",
+                "Argon Prime — Cœur de l'Empire, ÀÂÆÇÉÈÊËÎÏÔŒÙÛÜŸàâæçéèêëîïôœùûüÿ",
+            ),
+            (
+                "ES (34)",
+                "Argon Prime — Elección de Hatikvah, ÁÉÍÓÚÜÑáéíóúüñ¡¿",
+            ),
+            (
+                "IT (39)",
+                "Argon Prime — Scelta di Hatikvah, ÀÈÉÌÒÓÙàèéìòóù",
+            ),
+            (
+                "PT-BR (55)",
+                "Argon Prime — Escolha de Hatikvah, ÁÂÃÀÇÉÊÍÓÔÕÚáâãàçéêíóôõú",
+            ),
+            ("PL (48)", "Argon Prime — Wybór Hatikvy, ĄĆĘŁŃÓŚŹŻąćęłńóśźż"),
+            (
+                "CS (42)",
+                "Argon Prime — Volba Hatikvy, ÁČĎÉĚÍŇÓŘŠŤÚŮÝŽáčďéěíňóřšťúůýž",
+            ),
+            (
+                "TR (90)",
+                "Argon Prime — Hatikvah'ın Seçimi, ÇĞİÖŞÜçğıöşüÂÎÛâîû₺",
+            ),
+            (
+                "RU (7)",
+                "Аргон Прайм — Великий Обмен I, АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюя₽",
+            ),
+            ("UK (380)", "Аргон Прайм — Вибір Гатікви, ЄєІіЇїҐґ₴ʼ"),
+            (
+                "BG (359)",
+                "Аргон Прайм — Голям обмен, АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЬЮЯабвгдежзийклмнопрстуфхцчшщъьюя",
+            ),
+            ("UI symbols (all 39)", ALL_UI_SYMBOLS),
+        ];
+
+        assert_all_glyphs_render(&ctx, samples, true);
+
+        // Verify bundled primary faces stay first and dejavu_mono_icons is appended.
+        let defs = build_font_definitions(FontLocaleBucket::Default);
+        let prop_chain = &defs.families[&FontFamily::Proportional];
+        let mono_chain = &defs.families[&FontFamily::Monospace];
+        assert_eq!(prop_chain.first().map(String::as_str), Some("Ubuntu-Light"));
+        assert_eq!(mono_chain.first().map(String::as_str), Some("Hack"));
+        assert_eq!(
+            prop_chain.last().map(String::as_str),
+            Some(DEJAVU_MONO_ICONS_KEY)
+        );
+        assert_eq!(
+            mono_chain.last().map(String::as_str),
+            Some(DEJAVU_MONO_ICONS_KEY)
+        );
+    }
+
+    #[test]
+    fn cjk_locale_fonts_and_lazy_provider_have_zero_tofu_when_host_has_cjk_fonts() {
+        // Non-CJK locales must never trigger eager CJK resolution.
+        for non_cjk in [7, 33, 34, 39, 42, 44, 48, 49, 55, 90, 359, 380] {
+            assert!(
+                resolve_cjk_system_font(non_cjk).is_none(),
+                "non-CJK locale {non_cjk} should not resolve a CJK system font"
+            );
+        }
+
+        let cjk_cases: &[(u32, &str, &str)] = &[
+            (
+                81,
+                "JP (81)",
+                "アルゴン・プライム ステーション 交易ルート エネルギーセル 造船所 採掘区域（）「」『』、。！？：；・〜ー【】",
+            ),
+            (
+                82,
+                "KR (82)",
+                "아르곤 프라임 우주 정거장 무역 경로 에너지 셀 조선소 채굴 구역（）「」『』、。！？：；【】",
+            ),
+            (
+                86,
+                "SC (86)",
+                "阿尔贡主星 空间站 贸易路线 能源电池 舰船船坞 采矿区（）「」『』、。！？：；【】《》",
+            ),
+            (
+                88,
+                "TC (88)",
+                "阿爾貢主星 空間站 貿易路線 能源電池 艦船船塢 採礦區（）「」『』、。！？：；【】《》",
+            ),
+        ];
+
+        let resolved: Vec<(u32, PathBuf, u32, &str, &str)> = cjk_cases
+            .iter()
+            .filter_map(|&(locale_id, label, sample)| {
+                let (path, index) = resolve_cjk_system_font(locale_id)?;
+                assert!(
+                    path.is_file(),
+                    "resolved CJK font path does not exist for {label}: {}",
+                    path.display()
+                );
+                Some((locale_id, path, index, label, sample))
+            })
+            .collect();
+
+        if resolved.is_empty() {
+            // Gracefully skip on minimal hosts (e.g. bare CI images) with zero CJK fonts.
+            return;
+        }
+
+        // Verify per-locale font loading, fallback order, and zero tofu in both families.
+        for &(locale_id, _, _, label, sample) in &resolved {
+            let region = CjkRegion::from_locale_id(locale_id).unwrap();
+            let defs = build_font_definitions(FontLocaleBucket::Cjk(region));
+            for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                let chain = &defs.families[&family];
+                let icons_pos = chain
+                    .iter()
+                    .position(|k| k == DEJAVU_MONO_ICONS_KEY)
+                    .expect("dejavu_mono_icons must be in fallback chain");
+                let cjk_pos = chain
+                    .iter()
+                    .position(|k| k == region.font_key())
+                    .expect("regional CJK font must be in fallback chain");
+                assert!(
+                    icons_pos < cjk_pos,
+                    "dejavu_mono_icons must precede CJK font in {family:?} for {label}"
+                );
+            }
+
+            let ctx = egui::Context::default();
+            apply_with_locale(&ctx, locale_id);
+            assert_all_glyphs_render(
+                &ctx,
+                &[(label, sample), ("UI symbols", ALL_UI_SYMBOLS)],
+                true,
+            );
+        }
+
+        // Verify zero-copy Arc blob reuse when multiple CJK regions share a .ttc collection.
+        if let (Some((sc_path, sc_idx)), Some((tc_path, tc_idx))) =
+            (resolve_cjk_system_font(86), resolve_cjk_system_font(88))
+            && sc_path == tc_path
+        {
+            let sc_font = load_validated_font_data(&sc_path, sc_idx).unwrap();
+            let tc_font = load_validated_font_data(&tc_path, tc_idx).unwrap();
+            assert!(
+                Arc::ptr_eq(&sc_font.font, &tc_font.font),
+                "SC and TC from the same TTC must share one cached Arc blob"
+            );
+            assert_ne!(
+                sc_font.index, tc_font.index,
+                "SC and TC faces inside a super-TTC must use distinct face indices"
+            );
+        }
+
+        // Verify live locale switching (including idempotent repeat calls) on one context.
+        let switch_ctx = egui::Context::default();
+        apply(&switch_ctx);
+        apply_fonts_for_locale(&switch_ctx, 49); // same Default bucket -> no-op
+        for &(locale_id, _, _, label, sample) in &resolved {
+            apply_fonts_for_locale(&switch_ctx, locale_id);
+            apply_fonts_for_locale(&switch_ctx, locale_id); // idempotent repeat
+            assert_all_glyphs_render(&switch_ctx, &[(label, sample)], true);
+        }
+        apply_fonts_for_locale(&switch_ctx, 44);
+        assert_all_glyphs_render(&switch_ctx, &[("EN after switch", "Argon Prime ★")], true);
+
+        // Verify LazyCjkFontProvider resolves all 16 Settings -> Language dropdown names
+        // even in English mode (locale 44) with no eframe SystemFontProvider attached.
+        let dropdown_ctx = egui::Context::default();
+        apply(&dropdown_ctx);
+        let all_locales: [u32; 16] = [
+            7, 33, 34, 39, 42, 44, 48, 49, 55, 81, 82, 86, 88, 90, 359, 380,
+        ];
+        let dropdown_samples: Vec<(String, &'static str)> = all_locales
+            .into_iter()
+            .filter(|&id| {
+                CjkRegion::from_locale_id(id).is_none() || resolve_cjk_system_font(id).is_some()
+            })
+            .map(|id| {
+                (
+                    format!("locale_display_name({id})"),
+                    map_io::game_path::locale_display_name(id),
+                )
+            })
+            .collect();
+        let dropdown_refs: Vec<(&str, &str)> = dropdown_samples
+            .iter()
+            .map(|(k, v)| (k.as_str(), *v))
+            .collect();
+        assert_all_glyphs_render(&dropdown_ctx, &dropdown_refs, true);
+    }
+
+    #[test]
+    fn validate_font_bytes_rejects_corrupt_and_out_of_range_indices() {
+        // Empty, short, and non-font payloads must be rejected cleanly.
+        assert!(!validate_font_bytes(b"", 0));
+        assert!(!validate_font_bytes(b"short", 0));
+        assert!(!validate_font_bytes(b"not a valid font payload at all!", 0));
+
+        // Bundled DejaVuSansMono SFNT font is valid only at face index 0.
+        assert!(validate_font_bytes(DEJAVU_MONO_ICONS_BYTES, 0));
+        assert!(!validate_font_bytes(DEJAVU_MONO_ICONS_BYTES, 1));
+        assert!(!validate_font_bytes(&DEJAVU_MONO_ICONS_BYTES[..64], 0));
+
+        let mut bad_magic = DEJAVU_MONO_ICONS_BYTES[..256].to_vec();
+        bad_magic[0..4].copy_from_slice(b"XXXX");
+        assert!(!validate_font_bytes(&bad_magic, 0));
+
+        // Synthetic TTC: zero fonts, out-of-range index, and u32::MAX overflow guard.
+        let mut ttc_zero = Vec::new();
+        ttc_zero.extend_from_slice(b"ttcf");
+        ttc_zero.extend_from_slice(&1u16.to_be_bytes());
+        ttc_zero.extend_from_slice(&0u16.to_be_bytes());
+        ttc_zero.extend_from_slice(&0u32.to_be_bytes());
+        assert!(!validate_font_bytes(&ttc_zero, 0));
+
+        let mut ttc_overflow = Vec::new();
+        ttc_overflow.extend_from_slice(b"ttcf");
+        ttc_overflow.extend_from_slice(&1u16.to_be_bytes());
+        ttc_overflow.extend_from_slice(&0u16.to_be_bytes());
+        ttc_overflow.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(!validate_font_bytes(&ttc_overflow, 0));
+
+        // Minimal synthetic valid TTC with 1 SFNT face containing `head` + `cmap`.
+        let face_offset: u32 = 16; // 12-byte TTC header + 1 * 4-byte face offset
+        let table_data_offset: u32 = face_offset + 12 + 2 * 16; // header + 2 table records = 60
+        let mut valid_ttc = Vec::new();
+        valid_ttc.extend_from_slice(b"ttcf");
+        valid_ttc.extend_from_slice(&1u16.to_be_bytes()); // major 1
+        valid_ttc.extend_from_slice(&0u16.to_be_bytes()); // minor 0
+        valid_ttc.extend_from_slice(&1u32.to_be_bytes()); // num_fonts = 1
+        valid_ttc.extend_from_slice(&face_offset.to_be_bytes());
+        // SFNT face header (OTTO, 2 tables)
+        valid_ttc.extend_from_slice(b"OTTO");
+        valid_ttc.extend_from_slice(&2u16.to_be_bytes());
+        valid_ttc.extend_from_slice(&[0u8; 6]);
+        // Table record 0: `head`
+        valid_ttc.extend_from_slice(b"head");
+        valid_ttc.extend_from_slice(&0u32.to_be_bytes()); // checksum
+        valid_ttc.extend_from_slice(&table_data_offset.to_be_bytes());
+        valid_ttc.extend_from_slice(&4u32.to_be_bytes());
+        // Table record 1: `cmap`
+        valid_ttc.extend_from_slice(b"cmap");
+        valid_ttc.extend_from_slice(&0u32.to_be_bytes());
+        valid_ttc.extend_from_slice(&(table_data_offset + 4).to_be_bytes());
+        valid_ttc.extend_from_slice(&4u32.to_be_bytes());
+        // Table payload bytes (8 bytes)
+        valid_ttc.extend_from_slice(&[0u8; 8]);
+
+        assert!(validate_font_bytes(&valid_ttc, 0));
+        assert!(!validate_font_bytes(&valid_ttc, 1));
+        assert!(!validate_font_bytes(&valid_ttc, 99));
+
+        // Corrupt the SFNT magic inside the TTC face -> must reject.
+        let mut bad_face_ttc = valid_ttc.clone();
+        bad_face_ttc[face_offset as usize..face_offset as usize + 4].copy_from_slice(b"BAD!");
+        assert!(!validate_font_bytes(&bad_face_ttc, 0));
+
+        // Loading corrupt bytes from disk returns None and never panics.
+        let tmp = tempfile::NamedTempFile::new().expect("temp file");
+        std::fs::write(tmp.path(), b"corrupt font bytes").expect("write corrupt bytes");
+        assert!(load_validated_font_data(tmp.path(), 0).is_none());
     }
 }
