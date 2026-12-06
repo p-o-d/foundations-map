@@ -34,6 +34,10 @@ pub struct AppSettings {
     #[serde(default = "default_locale")]
     pub locale: u32,
 
+    /// Optional independent UI language override (`None` = match `locale` / game language).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_locale: Option<u32>,
+
     // ── 2D Map preferences ────────────────────────────────────────────────
     #[serde(default = "default_true")]
     pub show_map_badges: bool,
@@ -71,6 +75,7 @@ impl Default for AppSettings {
             game_dir: None,
             save_dir: None,
             locale: 44,
+            ui_locale: None,
             show_map_badges: true,
             show_cluster_labels: true,
             animate_highways: true,
@@ -85,6 +90,21 @@ impl Default for AppSettings {
             show_3d_vaults: true,
             show_3d_model_preview: true,
         }
+    }
+}
+
+impl AppSettings {
+    /// Return the active UI locale ID, falling back to `game_locale` when
+    /// `ui_locale` is `None` ("Match game language").
+    #[allow(dead_code)]
+    pub fn effective_ui_locale(&self, game_locale: u32) -> u32 {
+        self.ui_locale.unwrap_or(game_locale)
+    }
+
+    /// Resolve the active [`crate::i18n::UiLang`] for this settings state.
+    #[allow(dead_code)]
+    pub fn effective_ui_lang(&self) -> crate::i18n::UiLang {
+        crate::i18n::UiLang::from_locale_id(self.effective_ui_locale(self.locale))
     }
 }
 
@@ -187,12 +207,46 @@ mod tests {
     fn legacy_locale_only_json_deserializes_with_defaults() {
         let back: AppSettings = serde_json::from_str(r#"{"locale":33}"#).unwrap();
         assert_eq!(back.locale, 33);
+        assert!(back.ui_locale.is_none());
+        assert_eq!(back.effective_ui_locale(back.locale), 33);
+        assert_eq!(back.effective_ui_lang(), crate::i18n::UiLang::Fr);
         assert!(back.game_dir.is_none());
         assert!(back.save_dir.is_none());
         assert!(back.show_map_badges);
         assert!(back.show_3d_starfield);
         assert!(back.show_3d_vaults);
         assert!(back.show_3d_model_preview);
+    }
+
+    #[test]
+    fn ui_locale_none_and_some_roundtrip_and_effective_resolution() {
+        // 1. Default (`ui_locale: None`) omits `ui_locale` from JSON and follows `game_locale`.
+        let follow = AppSettings {
+            locale: 33,
+            ui_locale: None,
+            ..Default::default()
+        };
+        let follow_json = serde_json::to_string(&follow).unwrap();
+        assert!(!follow_json.contains("ui_locale"));
+        let follow_back: AppSettings = serde_json::from_str(&follow_json).unwrap();
+        assert_eq!(follow_back, follow);
+        assert_eq!(follow_back.effective_ui_locale(33), 33);
+        assert_eq!(follow_back.effective_ui_locale(81), 81);
+        assert_eq!(follow_back.effective_ui_lang(), crate::i18n::UiLang::Fr);
+
+        // 2. Explicit `ui_locale: Some(49)` round-trips and overrides `game_locale`.
+        let override_de = AppSettings {
+            locale: 44,
+            ui_locale: Some(49),
+            ..Default::default()
+        };
+        let de_json = serde_json::to_string(&override_de).unwrap();
+        assert!(de_json.contains("\"ui_locale\":49"));
+        let de_back: AppSettings = serde_json::from_str(&de_json).unwrap();
+        assert_eq!(de_back, override_de);
+        assert_eq!(de_back.effective_ui_locale(44), 49);
+        assert_eq!(de_back.effective_ui_locale(86), 49);
+        assert_eq!(de_back.effective_ui_lang(), crate::i18n::UiLang::De);
     }
 
     #[test]

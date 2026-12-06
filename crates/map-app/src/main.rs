@@ -3,6 +3,7 @@
 mod app;
 pub mod colors;
 mod folder_picker;
+pub mod i18n;
 mod model_preview;
 mod renderer;
 mod settings;

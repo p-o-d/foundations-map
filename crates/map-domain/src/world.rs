@@ -237,11 +237,33 @@ pub struct ResolvedCargoItem {
     pub total_volume: u64,
 }
 
+/// Transport storage class of a ship's cargo bay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StorageClass {
+    Universal,
+    Container,
+    Solid,
+    Liquid,
+}
+
+impl StorageClass {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Universal => "Universal",
+            Self::Container => "Container",
+            Self::Solid => "Solid",
+            Self::Liquid => "Liquid",
+        }
+    }
+}
+
 /// Resolved ship cargo capacity (`m³`), storage tags, and sorted items ready for UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedShipCargo {
     pub used_volume: u64,
     pub max_volume: u64,
+    /// Structured storage classes (e.g. `[StorageClass::Container]`, `[StorageClass::Universal]`).
+    pub storage_classes: Vec<StorageClass>,
     /// Human-readable storage classes (e.g. `["Container"]`, `["Solid"]`, `["Universal"]`).
     pub storage_labels: Vec<String>,
     pub items: Vec<ResolvedCargoItem>,
@@ -676,21 +698,25 @@ impl World {
             }
         }
 
-        let storage_labels = if has_container && has_solid && has_liquid {
-            vec!["Universal".to_string()]
+        let storage_classes = if has_container && has_solid && has_liquid {
+            vec![StorageClass::Universal]
         } else {
-            let mut labels = Vec::new();
+            let mut classes = Vec::new();
             if has_container {
-                labels.push("Container".to_string());
+                classes.push(StorageClass::Container);
             }
             if has_solid {
-                labels.push("Solid".to_string());
+                classes.push(StorageClass::Solid);
             }
             if has_liquid {
-                labels.push("Liquid".to_string());
+                classes.push(StorageClass::Liquid);
             }
-            labels
+            classes
         };
+        let storage_labels = storage_classes
+            .iter()
+            .map(|c| c.label().to_string())
+            .collect();
 
         let mut used_volume: u64 = 0;
         let mut items: Vec<ResolvedCargoItem> = Vec::with_capacity(cargo.items.len());
@@ -716,6 +742,7 @@ impl World {
         Some(ResolvedShipCargo {
             used_volume,
             max_volume,
+            storage_classes,
             storage_labels,
             items,
         })
@@ -1545,9 +1572,41 @@ mod tests {
         assert_eq!(cargo.max_volume, 8_200);
         assert_eq!(cargo.used_volume, 4_100);
         assert!((cargo.fill_fraction().unwrap() - 0.5).abs() < 1e-5);
+        assert_eq!(cargo.storage_classes, vec![StorageClass::Container]);
         assert_eq!(cargo.storage_labels, vec!["Container".to_string()]);
         assert_eq!(cargo.items.len(), 2);
         assert_eq!(cargo.items[0].total_volume, 3_600);
+
+        // Universal (container + solid + liquid) collapses to StorageClass::Universal.
+        u.macro_storage.insert(
+            "storage_uni".into(),
+            StorageSpec {
+                max_volume: 1_000,
+                tags: "container solid liquid".into(),
+            },
+        );
+        w.insert_entity(
+            11,
+            "ship_uni".into(),
+            LiveObjectKind::ShipLarge,
+            None,
+            Vec3::ZERO,
+            sector_a(),
+            None,
+            None,
+        );
+        w.ship_cargo.insert(
+            11,
+            ShipCargo {
+                storage_macros: vec!["storage_uni".into()],
+                items: vec![],
+            },
+        );
+        let uni_cargo = w.resolve_ship_cargo(11, &u).unwrap();
+        assert_eq!(uni_cargo.storage_classes, vec![StorageClass::Universal]);
+        assert_eq!(uni_cargo.storage_labels, vec!["Universal".to_string()]);
+        assert_eq!(StorageClass::Solid.label(), "Solid");
+        assert_eq!(StorageClass::Liquid.label(), "Liquid");
     }
 
     #[test]

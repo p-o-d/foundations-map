@@ -2749,6 +2749,7 @@ mod tests {
         let cargo = ResolvedShipCargo {
             used_volume: 6_800,
             max_volume: 8_200,
+            storage_classes: vec![map_domain::world::StorageClass::Container],
             storage_labels: vec!["Container".into()],
             items: vec![map_domain::world::ResolvedCargoItem {
                 ware_id: "computronicsubstrate".into(),
