@@ -3479,6 +3479,7 @@ fn parse_god_xml_with_graph(
                     if entry_obj_depth == Some(obj_depth) {
                         if let (Some(sec), Some((x, y, z)), Some(mac)) =
                             (loc_sec.take(), obj_pos.take(), obj_mac.take())
+                            && !crate::save_parser::sector_chunk::is_vault_macro(&mac)
                         {
                             let kind = classify_static_object(&mac);
                             let name = macro_to_display_name(&mac);
@@ -5228,5 +5229,41 @@ mod tests {
         assert!((objs[0].2 - 2.5).abs() < 1e-4);
         assert!((objs[0].3 - (-3.0)).abs() < 1e-4);
         assert_eq!(objs[0].6, "mod_dock_station_macro");
+    }
+
+    #[test]
+    fn parse_god_xml_skips_vault_macros() {
+        let graph = super::UniverseGraph::default();
+        let zp = HashMap::new();
+
+        let god_xml = r#"<god>
+          <objects>
+            <object id="erlking_blueprint_1">
+              <location class="sector" macro="cluster_504_sector001_macro"/>
+              <position max="250000"/>
+              <object macro="landmarks_erlking_vault_01_macro"/>
+            </object>
+            <object id="data_vault_01">
+              <location class="sector" macro="cluster_01_sector001_macro"/>
+              <position max="150000"/>
+              <object macro="landmarks_vault_01_macro"/>
+            </object>
+            <object id="timelines_vault_01">
+              <location class="sector" macro="cluster_700_sector001_macro"/>
+              <position x="1000" y="0" z="2000"/>
+              <object macro="landmarks_timelines_datavault_01_macro"/>
+            </object>
+            <object id="real_anomaly">
+              <location class="sector" macro="cluster_01_sector001_macro"/>
+              <position x="5000" y="0" z="5000"/>
+              <object macro="props_anomaly_01_macro"/>
+            </object>
+          </objects>
+        </god>"#;
+
+        let objs = super::parse_god_xml_with_graph(god_xml, &graph, &zp);
+        assert_eq!(objs.len(), 1);
+        assert_eq!(objs[0].6, "props_anomaly_01_macro");
+        assert_eq!(objs[0].4, map_domain::objects::StaticObjectKind::Anomaly);
     }
 }

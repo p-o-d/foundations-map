@@ -20,6 +20,7 @@ pub enum MapFilterMode {
     TradeStations,
     Resources,
     FreeShips,
+    Vaults,
 }
 
 impl MapFilterMode {
@@ -31,10 +32,11 @@ impl MapFilterMode {
             MapFilterMode::TradeStations => "Trade stations",
             MapFilterMode::Resources => "Resources",
             MapFilterMode::FreeShips => "Free ships",
+            MapFilterMode::Vaults => "Vaults",
         }
     }
 
-    pub fn all() -> [MapFilterMode; 6] {
+    pub fn all() -> [MapFilterMode; 7] {
         [
             MapFilterMode::Normal,
             MapFilterMode::Wharfs,
@@ -42,6 +44,7 @@ impl MapFilterMode {
             MapFilterMode::TradeStations,
             MapFilterMode::Resources,
             MapFilterMode::FreeShips,
+            MapFilterMode::Vaults,
         ]
     }
 }
@@ -113,9 +116,19 @@ pub fn matched_sectors(
                 if world.parent_of(eid).is_some() {
                     continue;
                 }
-                match world.kinds.get(&eid) {
-                    Some(LiveObjectKind::Station) | None => continue,
-                    Some(_) => {}
+                if !world.kinds.get(&eid).is_some_and(LiveObjectKind::is_ship) {
+                    continue;
+                }
+                if let Some(&sector) = world.sectors.get(&eid) {
+                    out.entry(sector).or_default().push(FilterHit::Entity(eid));
+                }
+            }
+        }
+        MapFilterMode::Vaults => {
+            let Some(world) = world else { return out };
+            for &eid in world.vault_states.keys() {
+                if world.wreck_entities.contains(&eid) {
+                    continue;
                 }
                 if let Some(&sector) = world.sectors.get(&eid) {
                     out.entry(sector).or_default().push(FilterHit::Entity(eid));
@@ -123,13 +136,46 @@ pub fn matched_sectors(
             }
         }
     }
-    for hits in out.values_mut() {
-        hits.sort_by(|a, b| match (a, b) {
-            (FilterHit::Entity(ea), FilterHit::Entity(eb)) => ea.cmp(eb),
-            _ => std::cmp::Ordering::Equal,
-        });
+    if mode == MapFilterMode::Vaults {
+        if let Some(world) = world {
+            for hits in out.values_mut() {
+                hits.sort_by(|a, b| match (a, b) {
+                    (FilterHit::Entity(ea), FilterHit::Entity(eb)) => {
+                        let oa = world.vault_state_of(*ea).is_some_and(|v| v.is_opened);
+                        let ob = world.vault_state_of(*eb).is_some_and(|v| v.is_opened);
+                        oa.cmp(&ob).then_with(|| ea.cmp(eb))
+                    }
+                    _ => std::cmp::Ordering::Equal,
+                });
+            }
+        }
+    } else {
+        for hits in out.values_mut() {
+            hits.sort_by(|a, b| match (a, b) {
+                (FilterHit::Entity(ea), FilterHit::Entity(eb)) => ea.cmp(eb),
+                _ => std::cmp::Ordering::Equal,
+            });
+        }
     }
     out
+}
+
+/// Count `(closed, opened)` vaults among `hits`.
+pub fn sector_vault_counts(world: &World, hits: &[FilterHit]) -> (usize, usize) {
+    let mut closed = 0usize;
+    let mut opened = 0usize;
+    for hit in hits {
+        if let FilterHit::Entity(eid) = hit
+            && let Some(vs) = world.vault_state_of(*eid)
+        {
+            if vs.is_opened {
+                opened += 1;
+            } else {
+                closed += 1;
+            }
+        }
+    }
+    (closed, opened)
 }
 
 /// Active ware profitability heat map query for the 2D universe map.
@@ -711,5 +757,142 @@ mod tests {
         assert!((hm.normalized_heat(&hm.sectors[&SectorId(3)]) - 1.0).abs() < 1e-5);
         assert!(hm.normalized_heat(&hm.sectors[&SectorId(2)]).abs() < 1e-5);
         assert!((hm.normalized_heat(&hm.sectors[&SectorId(1)]) + 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn vaults_filter_excludes_from_free_ships_sorts_closed_first_and_counts() {
+        use crate::world::{VaultKind, VaultState};
+
+        assert_eq!(MapFilterMode::all().len(), 7);
+        assert_eq!(MapFilterMode::all()[6], MapFilterMode::Vaults);
+        assert_eq!(MapFilterMode::Vaults.label(), "Vaults");
+
+        let mut u = uni();
+        u.faction_strings.insert("ownerless".into(), FactionId(9));
+
+        let mut w = World::new();
+        // Ownerless free ship — MUST appear in FreeShips, NOT in Vaults.
+        w.insert_entity(
+            50,
+            "Drifter".into(),
+            LiveObjectKind::ShipSmall,
+            Some(FactionId(9)),
+            Vec3::ZERO,
+            SectorId(1),
+            None,
+            None,
+        );
+        // Opened vault with smaller EntityId (10) — MUST sort AFTER closed vaults.
+        w.insert_entity(
+            10,
+            "landmarks_vault_01_macro".into(),
+            LiveObjectKind::Vault,
+            Some(FactionId(9)),
+            Vec3::ZERO,
+            SectorId(1),
+            None,
+            Some("GTW-678".into()),
+        );
+        w.vault_states.insert(
+            10,
+            VaultState {
+                kind: VaultKind::DataVault,
+                is_opened: true,
+                has_unlocked_tag: true,
+                known_to_player: true,
+                remaining_pickups: 0,
+                has_data_leak: false,
+                blueprint_ids: vec![],
+            },
+        );
+        // Closed vault (30) and Closed Erlking vault (20) — closed first, tie-broken by EntityId (20, 30).
+        w.insert_entity(
+            30,
+            "landmarks_vault_02_macro".into(),
+            LiveObjectKind::Vault,
+            Some(FactionId(9)),
+            Vec3::ZERO,
+            SectorId(1),
+            None,
+            Some("KHM-143".into()),
+        );
+        w.vault_states.insert(
+            30,
+            VaultState {
+                kind: VaultKind::DataVault,
+                is_opened: false,
+                has_unlocked_tag: false,
+                known_to_player: true,
+                remaining_pickups: 2,
+                has_data_leak: true,
+                blueprint_ids: vec![],
+            },
+        );
+        w.insert_entity(
+            20,
+            "landmarks_erlking_vault_01_macro".into(),
+            LiveObjectKind::Vault,
+            Some(FactionId(9)),
+            Vec3::ZERO,
+            SectorId(1),
+            None,
+            Some("LHT-192".into()),
+        );
+        w.vault_states.insert(
+            20,
+            VaultState {
+                kind: VaultKind::ErlkingVault,
+                is_opened: false,
+                has_unlocked_tag: false,
+                known_to_player: false,
+                remaining_pickups: 2,
+                has_data_leak: false,
+                blueprint_ids: vec!["engine_pir_xl_battleship_01_allround_01_mk1".into()],
+            },
+        );
+        // Wrecked vault (40) — defensively excluded from Vaults filter.
+        w.insert_entity(
+            40,
+            "landmarks_vault_03_macro".into(),
+            LiveObjectKind::Vault,
+            Some(FactionId(9)),
+            Vec3::ZERO,
+            SectorId(1),
+            None,
+            None,
+        );
+        w.vault_states.insert(
+            40,
+            VaultState {
+                kind: VaultKind::DataVault,
+                is_opened: false,
+                has_unlocked_tag: false,
+                known_to_player: false,
+                remaining_pickups: 1,
+                has_data_leak: false,
+                blueprint_ids: vec![],
+            },
+        );
+        w.wreck_entities.insert(40);
+
+        // FreeShips must NEVER include ownerless vaults!
+        let free = matched_sectors(MapFilterMode::FreeShips, &u, Some(&w));
+        assert_eq!(free[&SectorId(1)], vec![FilterHit::Entity(50)]);
+
+        // Vaults filter: closed (20, 30) before opened (10); wrecked (40) excluded.
+        let vaults = matched_sectors(MapFilterMode::Vaults, &u, Some(&w));
+        let hits = &vaults[&SectorId(1)];
+        assert_eq!(
+            hits,
+            &vec![
+                FilterHit::Entity(20),
+                FilterHit::Entity(30),
+                FilterHit::Entity(10),
+            ]
+        );
+        assert_eq!(sector_vault_counts(&w, hits), (2, 1));
+
+        // No world => empty.
+        assert!(matched_sectors(MapFilterMode::Vaults, &u, None).is_empty());
     }
 }

@@ -112,11 +112,17 @@ pub fn parse_save(
         world.gate_states.len(),
         world.live_gates.len()
     );
+    let total_vaults = world.vault_states.len();
+    let opened_vaults = world.vault_states.values().filter(|v| v.is_opened).count();
+    let closed_vaults = total_vaults - opened_vaults;
     eprintln!(
-        "[parse] wharfs={} shipyards={} trade_stations={}",
+        "[parse] wharfs={} shipyards={} trade_stations={} vaults={} (closed={}, opened={})",
         world.wharf_stations.len(),
         world.shipyard_stations.len(),
-        world.trade_stations.len()
+        world.trade_stations.len(),
+        total_vaults,
+        closed_vaults,
+        opened_vaults
     );
 
     Ok((scan_out.meta, world, scan_out.overrides))

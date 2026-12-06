@@ -2,7 +2,7 @@
 
 use map_domain::world::{
     EntityHealthState, EntityId, LiveGateState, LiveObjectKind, ShipCargo, ShipModuleAttachment,
-    StationModulePlacement, TradeOffer,
+    StationModulePlacement, TradeOffer, VaultState,
 };
 use std::ops::Range;
 
@@ -68,6 +68,8 @@ pub struct EntityRecord {
     pub health_state: Option<EntityHealthState>,
     /// Parsed ship storage macros & cargo items (ships only).
     pub ship_cargo: Option<ShipCargo>,
+    /// Parsed vault state (Data Vaults, Erlking Vaults, Timelines Vaults only).
+    pub vault_state: Option<VaultState>,
 }
 
 /// Live gate record extracted from one `<component class="gate">` inside a sector chunk.
@@ -133,6 +135,7 @@ mod tests {
             is_wreck: false,
             health_state: None,
             ship_cargo: None,
+            vault_state: None,
         };
         assert_eq!(e.id, 0x1_0000_0100);
         assert_eq!(e.display_name_ref.as_deref(), Some("{20102,1701}"));

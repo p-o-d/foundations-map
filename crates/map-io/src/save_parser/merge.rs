@@ -178,6 +178,9 @@ pub fn merge(
             if let Some(cargo) = r.ship_cargo {
                 world.ship_cargo.insert(entity_id, cargo);
             }
+            if let Some(vs) = r.vault_state {
+                world.vault_states.insert(entity_id, vs);
+            }
         }
     }
     if !unmapped_set.is_empty() {
@@ -225,6 +228,7 @@ mod tests {
                 is_wreck: false,
                 health_state: None,
                 ship_cargo: None,
+                vault_state: None,
             },
             EntityRecord {
                 id: 0x11,
@@ -251,6 +255,7 @@ mod tests {
                 is_wreck: false,
                 health_state: None,
                 ship_cargo: None,
+                vault_state: None,
             },
         ];
         let mut sm: HashMap<String, SectorId> = HashMap::new();
@@ -294,6 +299,7 @@ mod tests {
             is_wreck: false,
             health_state: None,
             ship_cargo: None,
+            vault_state: None,
         }];
         let sm: HashMap<String, SectorId> = HashMap::new();
         let mut fs = HashMap::new();
@@ -330,6 +336,7 @@ mod tests {
             is_wreck: false,
             health_state: None,
             ship_cargo: None,
+            vault_state: None,
         }];
         let mut fs = HashMap::new();
         let mut next = 1u32;
@@ -372,6 +379,7 @@ mod tests {
             is_wreck: false,
             health_state: None,
             ship_cargo: None,
+            vault_state: None,
         }];
         let mut sm: HashMap<String, SectorId> = HashMap::new();
         sm.insert("sa".into(), SectorId(1));
@@ -415,6 +423,7 @@ mod tests {
             is_wreck: false,
             health_state: None,
             ship_cargo: None,
+            vault_state: None,
         }];
         let mut sm: HashMap<String, SectorId> = HashMap::new();
         sm.insert("sa".into(), SectorId(1));
@@ -461,6 +470,7 @@ mod tests {
                 is_wreck: false,
                 health_state: None,
                 ship_cargo: None,
+                vault_state: None,
             },
             EntityRecord {
                 id: 0xA2,
@@ -487,6 +497,7 @@ mod tests {
                 is_wreck: false,
                 health_state: None,
                 ship_cargo: None,
+                vault_state: None,
             },
         ];
         let mut sm: HashMap<String, SectorId> = HashMap::new();
@@ -528,6 +539,7 @@ mod tests {
                 is_wreck: true,
                 health_state: None,
                 ship_cargo: None,
+                vault_state: None,
             },
             EntityRecord {
                 id: 0xA1,
@@ -554,6 +566,7 @@ mod tests {
                 is_wreck: false,
                 health_state: None,
                 ship_cargo: None,
+                vault_state: None,
             },
         ];
         let mut sm: HashMap<String, SectorId> = HashMap::new();
@@ -593,6 +606,7 @@ mod tests {
             is_wreck: false,
             health_state: None,
             ship_cargo: None,
+            vault_state: None,
         }];
         let mut sm: HashMap<String, SectorId> = HashMap::new();
         sm.insert("sa".into(), SectorId(1));
@@ -643,6 +657,7 @@ mod tests {
                 is_wreck: false,
                 health_state: None,
                 ship_cargo: None,
+                vault_state: None,
             },
             // Relocated zone with explicit save offset already folded into position -> do NOT add 100 km again!
             EntityRecord {
@@ -670,6 +685,7 @@ mod tests {
                 is_wreck: false,
                 health_state: None,
                 ship_cargo: None,
+                vault_state: None,
             },
         ];
 
@@ -717,6 +733,7 @@ mod tests {
                 is_wreck: true,
                 health_state: None,
                 ship_cargo: None,
+                vault_state: None,
             },
             EntityRecord {
                 id: 2,
@@ -743,6 +760,7 @@ mod tests {
                 is_wreck: false,
                 health_state: None,
                 ship_cargo: None,
+                vault_state: None,
             },
             EntityRecord {
                 id: 3,
@@ -769,6 +787,7 @@ mod tests {
                 is_wreck: false,
                 health_state: None,
                 ship_cargo: None,
+                vault_state: None,
             },
         ];
 
@@ -829,5 +848,59 @@ mod tests {
         assert!((world.live_gates[1].position.x - 50.0).abs() < 1e-3);
         assert_eq!(world.live_gates[0].connected_id, Some(0x2_0000_0001));
         assert_eq!(world.live_gates[1].connected_id, Some(0x3_0000_0002));
+    }
+
+    #[test]
+    fn vault_state_and_zone_inherited_position_propagated_to_world() {
+        use map_domain::world::{VaultKind, VaultState};
+
+        let mut sm = HashMap::new();
+        sm.insert("sa".into(), SectorId(1));
+        let mut zp = HashMap::new();
+        zp.insert("zone_erlking".into(), (120_000.0, -5_000.0, 40_000.0));
+        let mut fs = HashMap::new();
+        let mut next = 1u32;
+
+        let vs = VaultState {
+            kind: VaultKind::ErlkingVault,
+            is_opened: false,
+            has_unlocked_tag: false,
+            known_to_player: false,
+            remaining_pickups: 2,
+            has_data_leak: false,
+            blueprint_ids: vec!["engine_pir_xl_battleship_01_allround_01_mk1".into()],
+        };
+        let records = vec![EntityRecord {
+            id: 0x30113,
+            parent_id: None,
+            macro_name: "landmarks_erlking_vault_01_macro".into(),
+            code: Some("LHT-192".into()),
+            kind: LiveObjectKind::Vault,
+            owner: Some("ownerless".into()),
+            position: glam::Vec3::ZERO,
+            sector_macro: "sa".into(),
+            zone_macro: Some("zone_erlking".into()),
+            zone_has_save_offset: false,
+            trade_offers: vec![],
+            display_name_ref: None,
+            production_module_macros: vec![],
+            station_modules: vec![],
+            ship_modules: vec![],
+            is_wharf: false,
+            is_shipyard: false,
+            is_trade: false,
+            is_defence: false,
+            name_index: None,
+            job: None,
+            is_wreck: false,
+            health_state: None,
+            ship_cargo: None,
+            vault_state: Some(vs.clone()),
+        }];
+
+        let world = merge(vec![records], Some(&sm), &zp, &mut fs, &mut next);
+        assert_eq!(world.vault_state_of(0x30113), Some(&vs));
+        assert_eq!(world.kinds.get(&0x30113), Some(&LiveObjectKind::Vault));
+        assert!((world.positions[&0x30113] - glam::Vec3::new(120.0, -5.0, 40.0)).length() < 1e-3);
     }
 }

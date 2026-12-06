@@ -8,7 +8,8 @@ use std::collections::HashMap;
 use glam::{EulerRot, Quat, Vec3};
 use map_domain::world::{
     CargoItem, EntityHealthState, EntityId, LiveGateState, LiveObjectKind, ShipCargo,
-    ShipModuleAttachment, StationModuleHealth, StationModulePlacement, TradeOffer,
+    ShipModuleAttachment, StationModuleHealth, StationModulePlacement, TradeOffer, VaultKind,
+    VaultState,
 };
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
@@ -97,9 +98,9 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                         //    turrets, shields, dockareas, bridges) without allocating
                         //    temporary Strings for deeper nested sub-trees or station parts.
                         let capture_conn = stack.is_empty()
-                            || stack.last().is_some_and(|p| {
-                                p.kind != LiveObjectKind::Station && comp_depth == p.open_depth
-                            });
+                            || stack
+                                .last()
+                                .is_some_and(|p| p.kind.is_ship() && comp_depth == p.open_depth);
                         let conn_name = if capture_conn {
                             attr_str(e, "connection").map(|s| s.to_lowercase())
                         } else {
@@ -185,9 +186,10 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                                     pm.shield_macros.push(mac_lc);
                                 }
                             }
-                        } else if let Some(ship) = stack.last_mut().filter(|p| {
-                            p.kind != LiveObjectKind::Station && comp_depth == p.open_depth + 1
-                        }) {
+                        } else if let Some(ship) = stack
+                            .last_mut()
+                            .filter(|p| p.kind.is_ship() && comp_depth == p.open_depth + 1)
+                        {
                             let parent_conn = conn_stack.last().and_then(|c| c.as_deref());
                             apply_ship_subcomponent(ship, class_ref, parent_conn, e);
                             apply_ship_shield_or_storage_start(
@@ -197,7 +199,12 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                                 e,
                                 &mut ship_storage_scope,
                             );
+                        } else if let Some(vault) = stack.last_mut().filter(|p| p.kind.is_vault()) {
+                            apply_vault_subcomponent(vault, class_ref, e);
                         }
+                    }
+                    "unlock" => {
+                        apply_vault_unlock(stack.last_mut(), comp_depth, e);
                     }
                     "hull" => {
                         apply_hull_element(
@@ -212,6 +219,7 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                     "shields" => {
                         if shields_scope.is_none()
                             && let Some(top) = stack.last()
+                            && !top.kind.is_vault()
                             && comp_depth == top.open_depth
                             && comp_stack
                                 .last()
@@ -237,7 +245,7 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                         if let Some(g_xd) = main_shield_group_xml_depth
                             && xml_depth == g_xd + 1
                             && let Some(top) = stack.last_mut()
-                            && top.kind != LiveObjectKind::Station
+                            && top.kind.is_ship()
                             && let Some(cap) = attr_raw_str(e, "capacity")
                                 .and_then(|s| s.trim().parse::<f32>().ok())
                                 .filter(|v| v.is_finite() && *v > 0.0)
@@ -249,9 +257,9 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                         if ship_cargo_xml_depth.is_none()
                             && let Some((ship_od, stor_cd)) = ship_storage_scope
                             && comp_depth == stor_cd
-                            && stack.last().is_some_and(|p| {
-                                p.kind != LiveObjectKind::Station && p.open_depth == ship_od
-                            })
+                            && stack
+                                .last()
+                                .is_some_and(|p| p.kind.is_ship() && p.open_depth == ship_od)
                         {
                             ship_cargo_xml_depth = Some(xml_depth);
                         }
@@ -259,9 +267,9 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                     "ware" if ship_cargo_xml_depth.is_some() => {
                         if let Some((ship_od, stor_cd)) = ship_storage_scope
                             && comp_depth == stor_cd
-                            && let Some(ship) = stack.last_mut().filter(|p| {
-                                p.kind != LiveObjectKind::Station && p.open_depth == ship_od
-                            })
+                            && let Some(ship) = stack
+                                .last_mut()
+                                .filter(|p| p.kind.is_ship() && p.open_depth == ship_od)
                         {
                             apply_ship_cargo_ware(ship, e);
                         }
@@ -440,13 +448,19 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                                     pm.shield_macros.push(mac_lc);
                                 }
                             }
-                        } else if let Some(ship) = stack.last_mut().filter(|p| {
-                            p.kind != LiveObjectKind::Station && comp_depth == p.open_depth
-                        }) {
+                        } else if let Some(ship) = stack
+                            .last_mut()
+                            .filter(|p| p.kind.is_ship() && comp_depth == p.open_depth)
+                        {
                             let parent_conn = conn_stack.last().and_then(|c| c.as_deref());
                             apply_ship_subcomponent(ship, class_ref, parent_conn, e);
                             apply_ship_shield_or_storage_empty(ship, class_ref, e);
+                        } else if let Some(vault) = stack.last_mut().filter(|p| p.kind.is_vault()) {
+                            apply_vault_subcomponent(vault, class_ref, e);
                         }
+                    }
+                    "unlock" => {
+                        apply_vault_unlock(stack.last_mut(), comp_depth, e);
                     }
                     "hull" => {
                         apply_hull_element(
@@ -472,7 +486,7 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                         if let Some(g_xd) = main_shield_group_xml_depth
                             && elem_depth == g_xd + 1
                             && let Some(top) = stack.last_mut()
-                            && top.kind != LiveObjectKind::Station
+                            && top.kind.is_ship()
                             && let Some(cap) = attr_raw_str(e, "capacity")
                                 .and_then(|s| s.trim().parse::<f32>().ok())
                                 .filter(|v| v.is_finite() && *v > 0.0)
@@ -483,9 +497,9 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                     "ware" if ship_cargo_xml_depth.is_some() => {
                         if let Some((ship_od, stor_cd)) = ship_storage_scope
                             && comp_depth == stor_cd
-                            && let Some(ship) = stack.last_mut().filter(|p| {
-                                p.kind != LiveObjectKind::Station && p.open_depth == ship_od
-                            })
+                            && let Some(ship) = stack
+                                .last_mut()
+                                .filter(|p| p.kind.is_ship() && p.open_depth == ship_od)
                         {
                             apply_ship_cargo_ware(ship, e);
                         }
@@ -795,7 +809,7 @@ fn pending_to_record(
                 station_modules,
             })
         }
-    } else {
+    } else if p.kind.is_ship() {
         let hs = EntityHealthState {
             hull_value: p.hull_value,
             shield_value: p.shield_value,
@@ -804,14 +818,34 @@ fn pending_to_record(
             station_modules: Vec::new(),
         };
         (!hs.is_empty_for_ship()).then_some(hs)
+    } else {
+        None
     };
 
-    let ship_cargo = if p.kind != LiveObjectKind::Station {
+    let ship_cargo = if p.kind.is_ship() {
         let cargo = ShipCargo {
             storage_macros: std::mem::take(&mut p.ship_storage_macros),
             items: std::mem::take(&mut p.ship_cargo_items),
         };
         (!cargo.is_empty()).then_some(cargo)
+    } else {
+        None
+    };
+
+    let vault_state = if p.kind.is_vault() {
+        let has_unlocked_tag = p.vault_has_unlocked_tag;
+        let remaining_pickups = p.vault_remaining_pickups;
+        let has_data_leak = p.vault_has_data_leak;
+        let is_opened = has_unlocked_tag || (remaining_pickups == 0 && !has_data_leak);
+        Some(VaultState {
+            kind: p.vault_kind.unwrap_or(VaultKind::DataVault),
+            is_opened,
+            has_unlocked_tag,
+            known_to_player: p.vault_known_to_player,
+            remaining_pickups,
+            has_data_leak,
+            blueprint_ids: std::mem::take(&mut p.vault_blueprint_ids),
+        })
     } else {
         None
     };
@@ -841,6 +875,7 @@ fn pending_to_record(
         is_wreck: p.is_wreck,
         health_state,
         ship_cargo,
+        vault_state,
     }
 }
 
@@ -853,7 +888,7 @@ fn is_ship_main_shield_macro(kind: &LiveObjectKind, macro_lc: &str) -> bool {
         LiveObjectKind::ShipExtraSmall => {
             has_size_token(macro_lc, "xs") || has_size_token(macro_lc, "s")
         }
-        LiveObjectKind::Station => false,
+        LiveObjectKind::Station | LiveObjectKind::Vault => false,
     }
 }
 
@@ -963,6 +998,9 @@ fn apply_shield_group(top: &mut Pending, e: &BytesStart<'_>) -> bool {
                 entry.2 += v;
             }
         }
+        return false;
+    }
+    if !top.kind.is_ship() {
         return false;
     }
 
@@ -1355,6 +1393,12 @@ struct Pending {
     ship_cargo_items: Vec<CargoItem>,
     station_module_healths: Vec<(Option<EntityId>, StationModuleHealth)>,
     station_shield_groups: HashMap<EntityId, (u16, u16, f32)>,
+    vault_kind: Option<VaultKind>,
+    vault_has_unlocked_tag: bool,
+    vault_known_to_player: bool,
+    vault_remaining_pickups: u16,
+    vault_has_data_leak: bool,
+    vault_blueprint_ids: Vec<String>,
 }
 
 /// One open `<component>` while parsing. Tracks its XML element depth, its own
@@ -1428,6 +1472,82 @@ fn has_size_token(macro_lc: &str, token: &str) -> bool {
         .any(|part| part == token)
 }
 
+/// Zero-allocation ASCII case-insensitive substring check (`needle_lower` must be lowercase ASCII).
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+#[inline]
+fn ends_with_ascii_ci(haystack: &str, suffix_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let sb = suffix_lower.as_bytes();
+    hb.len() >= sb.len() && hb[hb.len() - sb.len()..].eq_ignore_ascii_case(sb)
+}
+
+/// Returns `true` if `macro_name` identifies an X4 vault landmark (Data Vault,
+/// Erlking Vault, or Timelines Vault) without allocating.
+pub(crate) fn is_vault_macro(macro_name: &str) -> bool {
+    contains_ascii_ci(macro_name, "datavault")
+        || contains_ascii_ci(macro_name, "_vault_")
+        || ends_with_ascii_ci(macro_name, "_vault")
+}
+
+fn classify_vault_kind(macro_name: &str) -> VaultKind {
+    if contains_ascii_ci(macro_name, "erlking") {
+        VaultKind::ErlkingVault
+    } else if contains_ascii_ci(macro_name, "timelines") {
+        VaultKind::TimelinesVault
+    } else {
+        VaultKind::DataVault
+    }
+}
+
+fn apply_vault_unlock(top: Option<&mut Pending>, comp_depth: u32, e: &BytesStart<'_>) {
+    if let Some(vault) = top.filter(|p| p.kind.is_vault() && comp_depth == p.open_depth)
+        && attr_raw_str(e, "state")
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("unlocked"))
+    {
+        vault.vault_has_unlocked_tag = true;
+    }
+}
+
+fn apply_vault_subcomponent(vault: &mut Pending, class_raw: Option<&str>, e: &BytesStart<'_>) {
+    let Some(class) = class_raw else {
+        return;
+    };
+    if class.eq_ignore_ascii_case("collectablewares")
+        || class.eq_ignore_ascii_case("collectableammo")
+    {
+        vault.vault_remaining_pickups = vault.vault_remaining_pickups.saturating_add(1);
+    } else if class.eq_ignore_ascii_case("collectableblueprints") {
+        vault.vault_remaining_pickups = vault.vault_remaining_pickups.saturating_add(1);
+        if let Some(bps) = attr_raw_str(e, "blueprints") {
+            for tok in bps.split(|c: char| c.is_ascii_whitespace() || c == ',') {
+                let bp = tok.trim();
+                if bp.is_empty() {
+                    continue;
+                }
+                let bp_lc = bp.to_ascii_lowercase();
+                if !vault.vault_blueprint_ids.contains(&bp_lc) {
+                    vault.vault_blueprint_ids.push(bp_lc);
+                }
+            }
+        }
+    } else if class.eq_ignore_ascii_case("signalleak") {
+        vault.vault_has_data_leak = true;
+    }
+}
+
 fn build_pending_with_class(
     e: &BytesStart<'_>,
     class_raw: Option<&str>,
@@ -1447,6 +1567,13 @@ fn build_pending_with_class(
         LiveObjectKind::ShipLarge
     } else if class.eq_ignore_ascii_case("ship_xl") {
         LiveObjectKind::ShipExtraLarge
+    } else if class.eq_ignore_ascii_case("datavault")
+        || (class.eq_ignore_ascii_case("object")
+            && attr_raw_str(e, "macro")
+                .as_deref()
+                .is_some_and(is_vault_macro))
+    {
+        LiveObjectKind::Vault
     } else {
         return None;
     };
@@ -1466,6 +1593,16 @@ fn build_pending_with_class(
     let is_wreck = attr_str(e, "state")
         .as_deref()
         .is_some_and(|s| s.eq_ignore_ascii_case("wreck"));
+
+    let (vault_kind, vault_known_to_player) = if kind.is_vault() {
+        let known = attr_raw_str(e, "knownto").is_some_and(|kt| {
+            kt.split_whitespace()
+                .any(|tok| tok.eq_ignore_ascii_case("player"))
+        });
+        (Some(classify_vault_kind(&macro_name)), known)
+    } else {
+        (None, false)
+    };
 
     // The station's own macro can already mark it (e.g. the Xenon shipyard or
     // trading stations).
@@ -1509,6 +1646,12 @@ fn build_pending_with_class(
         ship_cargo_items: Vec::new(),
         station_module_healths: Vec::new(),
         station_shield_groups: HashMap::new(),
+        vault_kind,
+        vault_has_unlocked_tag: false,
+        vault_known_to_player,
+        vault_remaining_pickups: 0,
+        vault_has_data_leak: false,
+        vault_blueprint_ids: Vec::new(),
     })
 }
 
@@ -2783,5 +2926,216 @@ mod tests {
             docked_h.ship_shield_macros,
             vec!["shield_arg_s_standard_01_mk2_macro".to_string()]
         );
+    }
+
+    #[test]
+    fn parses_data_erlking_and_timelines_vaults_and_open_close_state() {
+        let chunk = br#"<component class="sector" macro="cluster_01_sector001_macro">
+  <connections>
+    <connection connection="zones">
+      <component class="zone" macro="zone001_cluster_01_sector001_macro">
+        <offset>
+          <position x="50000" y="1000" z="-20000"/>
+        </offset>
+        <connections>
+          <!-- 1. Closed Data Vault (unseen, 2 pickups + signalleak) -->
+          <connection connection="objects">
+            <component class="datavault" macro="landmarks_vault_01_macro" code="KHM-143" owner="ownerless" id="[0x8572]">
+              <offset><position x="1000" y="0" z="2000"/></offset>
+              <connections>
+                <connection connection="connection_pickup01">
+                  <component class="collectablewares" macro="props_sm_container_xs_wares_macro" id="[0x8573]"/>
+                </connection>
+                <connection connection="connection_pickup02">
+                  <component class="collectableammo" macro="props_sm_container_xs_ammo_macro" id="[0x8574]">
+                    <unlock state="unlocked"/>
+                  </component>
+                </connection>
+                <connection connection="connection_info">
+                  <component class="signalleak" macro="dataleak_xs_vault_01_macro" type="data" id="[0x8575]"/>
+                </connection>
+                <connection connection="connection_repairpanel01">
+                  <component class="destructible" macro="interactive_repairpanel_01_macro" id="[0x8576]"/>
+                </connection>
+              </connections>
+            </component>
+          </connection>
+
+          <!-- 2. Opened Data Vault (<unlock state="unlocked"/>, 0 pickups, 0 signalleak) -->
+          <connection connection="objects">
+            <component class="datavault" macro="landmarks_vault_02_macro" code="GTW-678" owner="ownerless" knownto="player" id="[0x8580]">
+              <offset><position x="-5000" y="0" z="3000"/></offset>
+              <unlock state="unlocked"/>
+              <removed><connection macro="connection_pickup01"/></removed>
+            </component>
+          </connection>
+
+          <!-- 3. Discovered-but-closed Data Vault (knownto="player" + unlooted pickup + leak) -->
+          <connection connection="objects">
+            <component class="datavault" macro="landmarks_vault_03_macro" code="XYZ-111" owner="ownerless" knownto="argon PLAYER" id="[0x8590]">
+              <connections>
+                <connection connection="connection_pickup01">
+                  <component class="collectablewares" macro="props_sm_container_xs_wares_macro" id="[0x8591]"/>
+                </connection>
+                <connection connection="connection_info">
+                  <component class="signalleak" macro="dataleak_xs_vault_01_macro" type="data" id="[0x8592]"/>
+                </connection>
+              </connections>
+            </component>
+          </connection>
+
+          <!-- 4. Closed Erlking Vault (class="object", no <offset> -> inherits zone offset, blueprints + wares) -->
+          <connection connection="objects">
+            <component class="object" macro="landmarks_erlking_vault_01_macro" code="LHT-192" owner="ownerless" id="[0x30113]">
+              <source entry="erlking_blueprint_1" class="godobject"/>
+              <connections>
+                <connection connection="connection_pickup01">
+                  <component class="collectableblueprints" macro="props_sm_container_xs_wares_macro" blueprints="Engine_Pir_XL_Battleship_01_Allround_01_Mk1 engine_pir_xl_battleship_01_allround_01_mk1 shield_pir_xl_battleship_01_standard_01_mk1" id="[0x30114]"/>
+                </connection>
+                <connection connection="connection_pickup02">
+                  <component class="collectablewares" macro="props_sm_container_xs_wares_macro" id="[0x30115]"/>
+                </connection>
+              </connections>
+            </component>
+          </connection>
+
+          <!-- 5. Opened Erlking Vault (0 remaining pickups, no <unlock> tag) -->
+          <connection connection="objects">
+            <component class="object" macro="landmarks_erlking_vault_02_macro" code="LHT-193" owner="ownerless" knownto="player" id="[0x30120]">
+              <source entry="erlking_blueprint_2" class="godobject"/>
+              <connections>
+                <connection connection="connection_repairpanel01">
+                  <component class="destructible" macro="interactive_repairpanel_01_macro" id="[0x30121]"/>
+                </connection>
+              </connections>
+            </component>
+          </connection>
+
+          <!-- 6. Timelines Vault -->
+          <connection connection="objects">
+            <component class="object" macro="landmarks_timelines_vault_01_macro" code="TIM-001" owner="ownerless" id="[0x40001]">
+              <connections>
+                <connection connection="connection_pickup01">
+                  <component class="collectablewares" macro="props_sm_container_xs_wares_macro" id="[0x40002]"/>
+                </connection>
+              </connections>
+            </component>
+          </connection>
+
+          <!-- 7. Non-vault object (must be ignored) -->
+          <connection connection="objects">
+            <component class="object" macro="eq_arg_satellite_01_macro" owner="player" id="[0x50001]"/>
+          </connection>
+        </connections>
+      </component>
+    </connection>
+  </connections>
+</component>"#;
+
+        let out = parse_sector_chunk(chunk, "cluster_01_sector001_macro");
+        assert_eq!(out.len(), 6, "satellite must be skipped, 6 vaults parsed");
+
+        // 1. Closed Data Vault (child <unlock> must NOT mark vault unlocked)
+        let v1 = out
+            .iter()
+            .find(|r| r.id == 0x8572)
+            .expect("closed data vault");
+        assert_eq!(v1.kind, LiveObjectKind::Vault);
+        assert_eq!(v1.code.as_deref(), Some("KHM-143"));
+        assert!((v1.position - Vec3::new(51.0, 1.0, -18.0)).length() < 1e-4);
+        assert!(v1.health_state.is_none());
+        assert!(v1.ship_cargo.is_none());
+        let vs1 = v1.vault_state.as_ref().expect("v1 vault_state");
+        assert_eq!(vs1.kind, VaultKind::DataVault);
+        assert!(!vs1.is_opened);
+        assert!(!vs1.has_unlocked_tag);
+        assert!(!vs1.known_to_player);
+        assert_eq!(vs1.remaining_pickups, 2);
+        assert!(vs1.has_data_leak);
+        assert!(vs1.blueprint_ids.is_empty());
+
+        // 2. Opened Data Vault
+        let v2 = out
+            .iter()
+            .find(|r| r.id == 0x8580)
+            .expect("opened data vault");
+        let vs2 = v2.vault_state.as_ref().expect("v2 vault_state");
+        assert_eq!(vs2.kind, VaultKind::DataVault);
+        assert!(vs2.is_opened);
+        assert!(vs2.has_unlocked_tag);
+        assert!(vs2.known_to_player);
+        assert_eq!(vs2.remaining_pickups, 0);
+        assert!(!vs2.has_data_leak);
+
+        // 3. Discovered-but-closed Data Vault
+        let v3 = out
+            .iter()
+            .find(|r| r.id == 0x8590)
+            .expect("known closed data vault");
+        let vs3 = v3.vault_state.as_ref().expect("v3 vault_state");
+        assert_eq!(vs3.kind, VaultKind::DataVault);
+        assert!(!vs3.is_opened);
+        assert!(!vs3.has_unlocked_tag);
+        assert!(vs3.known_to_player);
+        assert_eq!(vs3.remaining_pickups, 1);
+        assert!(vs3.has_data_leak);
+
+        // 4. Closed Erlking Vault (zone-inherited position + deduplicated lowercase blueprints)
+        let v4 = out
+            .iter()
+            .find(|r| r.id == 0x30113)
+            .expect("closed erlking vault");
+        assert_eq!(v4.kind, LiveObjectKind::Vault);
+        assert!((v4.position - Vec3::new(50.0, 1.0, -20.0)).length() < 1e-4);
+        assert!(v4.zone_has_save_offset);
+        assert_eq!(
+            v4.zone_macro.as_deref(),
+            Some("zone001_cluster_01_sector001_macro")
+        );
+        let vs4 = v4.vault_state.as_ref().expect("v4 vault_state");
+        assert_eq!(vs4.kind, VaultKind::ErlkingVault);
+        assert!(!vs4.is_opened);
+        assert!(!vs4.has_unlocked_tag);
+        assert!(!vs4.known_to_player);
+        assert_eq!(vs4.remaining_pickups, 2);
+        assert!(!vs4.has_data_leak);
+        assert_eq!(
+            vs4.blueprint_ids,
+            vec![
+                "engine_pir_xl_battleship_01_allround_01_mk1".to_string(),
+                "shield_pir_xl_battleship_01_standard_01_mk1".to_string(),
+            ]
+        );
+
+        // 5. Opened Erlking Vault (0 remaining pickups, no leak, no <unlock>)
+        let v5 = out
+            .iter()
+            .find(|r| r.id == 0x30120)
+            .expect("opened erlking vault");
+        let vs5 = v5.vault_state.as_ref().expect("v5 vault_state");
+        assert_eq!(vs5.kind, VaultKind::ErlkingVault);
+        assert!(vs5.is_opened);
+        assert!(!vs5.has_unlocked_tag);
+        assert!(vs5.known_to_player);
+        assert_eq!(vs5.remaining_pickups, 0);
+        assert!(!vs5.has_data_leak);
+
+        // 6. Timelines Vault
+        let v6 = out
+            .iter()
+            .find(|r| r.id == 0x40001)
+            .expect("timelines vault");
+        let vs6 = v6.vault_state.as_ref().expect("v6 vault_state");
+        assert_eq!(vs6.kind, VaultKind::TimelinesVault);
+        assert!(!vs6.is_opened);
+        assert_eq!(vs6.remaining_pickups, 1);
+
+        // Helper unit assertions
+        assert!(is_vault_macro("landmarks_vault_01_macro"));
+        assert!(is_vault_macro("LANDMARKS_ERLKING_VAULT_05_MACRO"));
+        assert!(is_vault_macro("mod_custom_datavault_01"));
+        assert!(is_vault_macro("mod_custom_vault"));
+        assert!(!is_vault_macro("eq_arg_satellite_01_macro"));
+        assert!(!is_vault_macro("station_arg_factory_01_macro"));
     }
 }

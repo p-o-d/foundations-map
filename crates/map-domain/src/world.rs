@@ -39,6 +39,59 @@ pub enum LiveObjectKind {
     ShipLarge,
     ShipExtraLarge,
     Station,
+    Vault,
+}
+
+impl LiveObjectKind {
+    pub fn is_ship(&self) -> bool {
+        matches!(
+            self,
+            Self::ShipExtraSmall
+                | Self::ShipSmall
+                | Self::ShipMedium
+                | Self::ShipLarge
+                | Self::ShipExtraLarge
+        )
+    }
+
+    pub fn is_vault(&self) -> bool {
+        matches!(self, Self::Vault)
+    }
+}
+
+/// Classification of an X4 vault landmark parsed from a live savegame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VaultKind {
+    DataVault,
+    ErlkingVault,
+    TimelinesVault,
+}
+
+impl VaultKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::DataVault => "Data Vault",
+            Self::ErlkingVault => "Erlking Vault",
+            Self::TimelinesVault => "Timelines Vault",
+        }
+    }
+}
+
+/// Live savegame state of a Data Vault, Erlking Vault, or Timelines Vault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultState {
+    pub kind: VaultKind,
+    /// `has_unlocked_tag || (remaining_pickups == 0 && !has_data_leak)`
+    pub is_opened: bool,
+    pub has_unlocked_tag: bool,
+    /// `knownto="player"` (radar discovery only, distinct from `is_opened`).
+    pub known_to_player: bool,
+    /// Remaining `collectablewares` / `collectableblueprints` / `collectableammo` children.
+    pub remaining_pickups: u16,
+    /// Remaining `class="signalleak"` child inside the vault.
+    pub has_data_leak: bool,
+    /// Unlooted blueprint ware IDs from `collectableblueprints` `blueprints="..."` (lowercase).
+    pub blueprint_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -245,6 +298,8 @@ pub struct World {
     pub health_states: HashMap<EntityId, EntityHealthState>,
     /// Live storage macros & cargo stacks per ship.
     pub ship_cargo: HashMap<EntityId, ShipCargo>,
+    /// Live vault state per Data Vault / Erlking Vault / Timelines Vault.
+    pub vault_states: HashMap<EntityId, VaultState>,
     /// Stations carrying a wharf build-module (builds S/M ships). Drives the
     /// "Wharfs" map filter.
     pub wharf_stations: HashSet<EntityId>,
@@ -313,6 +368,7 @@ impl World {
             ship_modules: HashMap::new(),
             health_states: HashMap::new(),
             ship_cargo: HashMap::new(),
+            vault_states: HashMap::new(),
             wharf_stations: HashSet::new(),
             shipyard_stations: HashSet::new(),
             trade_stations: HashSet::new(),
@@ -414,12 +470,19 @@ impl World {
         self.ship_cargo.get(&id)
     }
 
+    pub fn vault_state_of(&self, id: EntityId) -> Option<&VaultState> {
+        self.vault_states.get(&id)
+    }
+
     /// Resolve current and maximum hull (HP) & shield (MJ) for a live ship or
     /// station against `universe`'s macro statistics (`macro_hull_max`,
     /// `macro_shield_max`). Returns `None` when neither hull nor shield capacity
     /// can be determined and the entity is not a wreck.
     pub fn resolve_health(&self, id: EntityId, universe: &Universe) -> Option<ResolvedHealth> {
         let kind = self.kinds.get(&id)?;
+        if kind.is_vault() {
+            return None;
+        }
         let is_wreck = self.wreck_entities.contains(&id);
         let state = self.health_states.get(&id);
 
@@ -586,7 +649,7 @@ impl World {
         universe: &Universe,
     ) -> Option<ResolvedShipCargo> {
         let kind = self.kinds.get(&id)?;
-        if matches!(kind, LiveObjectKind::Station) {
+        if !kind.is_ship() {
             return None;
         }
         let cargo = self.ship_cargo.get(&id)?;
@@ -733,7 +796,7 @@ impl World {
             if !counted_modules && let Some(mac) = self.names.get(&id) {
                 add_macro(&mac.to_lowercase());
             }
-        } else {
+        } else if kind.is_ship() {
             if let Some(mac) = self.names.get(&id) {
                 add_macro(&mac.to_lowercase());
             }
@@ -1569,6 +1632,85 @@ mod tests {
                 amount: 500,
             }]
         );
+    }
+
+    #[test]
+    fn vault_kind_helpers_and_guards_exclude_health_cargo_and_scrap() {
+        assert!(LiveObjectKind::ShipExtraSmall.is_ship());
+        assert!(LiveObjectKind::ShipSmall.is_ship());
+        assert!(LiveObjectKind::ShipMedium.is_ship());
+        assert!(LiveObjectKind::ShipLarge.is_ship());
+        assert!(LiveObjectKind::ShipExtraLarge.is_ship());
+        assert!(!LiveObjectKind::Station.is_ship());
+        assert!(!LiveObjectKind::Vault.is_ship());
+
+        assert!(LiveObjectKind::Vault.is_vault());
+        assert!(!LiveObjectKind::Station.is_vault());
+        assert!(!LiveObjectKind::ShipSmall.is_vault());
+
+        assert_eq!(VaultKind::DataVault.label(), "Data Vault");
+        assert_eq!(VaultKind::ErlkingVault.label(), "Erlking Vault");
+        assert_eq!(VaultKind::TimelinesVault.label(), "Timelines Vault");
+
+        let mut u = Universe::default();
+        u.macro_hull_max
+            .insert("landmarks_vault_01_macro".into(), 999_999.0);
+        u.macro_build_value_cr
+            .insert("landmarks_vault_01_macro".into(), 500_000);
+        u.ware_prices.insert(
+            "rawscrap".into(),
+            WarePrice {
+                min: 153,
+                average: 180,
+                max: 207,
+            },
+        );
+        u.macro_storage.insert(
+            "storage_fake".into(),
+            crate::universe::StorageSpec {
+                max_volume: 1000,
+                tags: "container".into(),
+            },
+        );
+
+        let mut w = World::with_capacity(4);
+        w.insert_entity(
+            77,
+            "landmarks_vault_01_macro".into(),
+            LiveObjectKind::Vault,
+            None,
+            Vec3::ZERO,
+            sector_a(),
+            None,
+            Some("KHM-143".into()),
+        );
+        let vs = VaultState {
+            kind: VaultKind::DataVault,
+            is_opened: false,
+            has_unlocked_tag: false,
+            known_to_player: true,
+            remaining_pickups: 2,
+            has_data_leak: true,
+            blueprint_ids: vec![],
+        };
+        w.vault_states.insert(77, vs.clone());
+        w.ship_cargo.insert(
+            77,
+            ShipCargo {
+                storage_macros: vec!["storage_fake".into()],
+                items: vec![CargoItem {
+                    ware_id: "energycells".into(),
+                    amount: 10,
+                }],
+            },
+        );
+        w.wreck_entities.insert(77);
+
+        assert_eq!(w.vault_state_of(77), Some(&vs));
+        assert_eq!(w.vault_state_of(999), None);
+        assert!(w.resolve_health(77, &u).is_none());
+        assert!(w.resolve_ship_cargo(77, &u).is_none());
+        assert!(w.resolve_wreck_scrap(77, &u).is_empty());
     }
 }
 
