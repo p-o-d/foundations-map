@@ -54,7 +54,7 @@ Press `1`–`6` to highlight every **Wharf**, **Shipyard**, **Trade Station**, *
 ## Also Included
 
 - **Mod &amp; Total Conversion Support** — Loads official DLCs, Steam Workshop and loose mods (including `subst_*.cat` overrides and XML diffs) matching your save's active extensions. Works with large modded universes like **Star Wars Interworlds** and **VRO**.
-- **Fast Live Save Sync** — Parses 300+ MB `.xml.gz` and `.xml` saves in around a second and auto-reloads on quicksave or autosave, while keeping idle GPU usage near zero when sitting on a second monitor.
+- **Live Save Sync** — Reads both compressed (`.xml.gz`) and uncompressed (`.xml`) saves in parallel and refreshes automatically whenever you quicksave or autosave, with minimal GPU usage while idle on a second monitor.
 - **Auto-Detection &amp; Game Languages** — Finds Steam (across multiple libraries, Proton, Flatpak/Snap), GOG, and Heroic/Lutris installs automatically, reads your X4 language out of the box (switchable in **Settings**), and provides a folder picker for custom setups.
 
 ## Installation
