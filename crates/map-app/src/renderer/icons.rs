@@ -17,8 +17,105 @@ use crate::theme;
 
 pub const HALF_NORMAL: f32 = 10.5;
 pub const HALF_SELECTED: f32 = 12.2;
+pub const HALF_XL_COMBAT_NORMAL: f32 = 13.0;
+pub const HALF_XL_COMBAT_SELECTED: f32 = 14.8;
 pub const STROKE_NORMAL: f32 = 1.6;
 pub const STROKE_SELECTED: f32 = 1.9;
+
+/// Per-icon half-extent in logical pixels for 3D tactical view rendering,
+/// reticles, hover rings, and docked-ship badges.
+///
+/// `XlCombat` (battleships/carriers/dreadnoughts) is deliberately larger than
+/// all other ship classes so fleet flagships read immediately at a glance,
+/// while deployables (`Satellite`, `Turret`, `Drone`) stay compact beneath
+/// ships.
+pub const fn icon_half_extent(icon: IconId, selected: bool, hovered: bool) -> f32 {
+    match icon {
+        IconId::XlCombat => {
+            if selected {
+                HALF_XL_COMBAT_SELECTED
+            } else if hovered {
+                13.9
+            } else {
+                HALF_XL_COMBAT_NORMAL
+            }
+        }
+        IconId::XlNonCombat => {
+            if selected {
+                13.0
+            } else if hovered {
+                12.1
+            } else {
+                11.2
+            }
+        }
+        IconId::LargeCombat | IconId::LargeNonCombat => {
+            if selected {
+                12.4
+            } else if hovered {
+                11.5
+            } else {
+                10.6
+            }
+        }
+        IconId::Medium | IconId::Transport => {
+            if selected {
+                11.6
+            } else if hovered {
+                10.7
+            } else {
+                9.8
+            }
+        }
+        IconId::Small | IconId::Satellite => {
+            if selected {
+                10.8
+            } else if hovered {
+                9.9
+            } else {
+                9.0
+            }
+        }
+        IconId::Turret => {
+            if selected {
+                10.2
+            } else if hovered {
+                9.3
+            } else {
+                8.4
+            }
+        }
+        IconId::Drone => {
+            if selected {
+                9.4
+            } else if hovered {
+                8.5
+            } else {
+                7.6
+            }
+        }
+        IconId::Factory
+        | IconId::WharfShipyard
+        | IconId::Defense
+        | IconId::Trading
+        | IconId::EquipDock
+        | IconId::HQ
+        | IconId::PlayerStation
+        | IconId::GenericStation
+        | IconId::Anomaly
+        | IconId::ResourceZone
+        | IconId::VaultClosed
+        | IconId::VaultOpened => {
+            if selected {
+                HALF_SELECTED
+            } else if hovered {
+                HALF_NORMAL + 0.9
+            } else {
+                HALF_NORMAL
+            }
+        }
+    }
+}
 
 pub const SELECTION_COLOR: Color32 = theme::SELECTION;
 const STATIC_FRAME_COLOR: Color32 = Color32::from_rgb(144, 158, 196);
@@ -234,7 +331,7 @@ pub fn draw_icon_frame(
                 dim_interior,
             );
         }
-        SuperCategory::Ship => {}
+        SuperCategory::Ship | SuperCategory::Deployable => {}
     }
 }
 
@@ -337,8 +434,8 @@ pub fn draw_selection_reticle(
     color: Color32,
     _pulse: f32,
 ) {
-    let pad = half + 4.5;
-    let arm = (half * 0.42).clamp(4.5, 6.5);
+    let pad = half + (half * 0.34).clamp(3.2, 4.8);
+    let arm = (half * 0.42).clamp(4.0, 7.0);
     let back_arm = arm + 0.7;
 
     let back_stroke = egui::epaint::PathStroke::new(3.7, theme::with_alpha(theme::BG_VOID, 160));
@@ -379,7 +476,7 @@ pub fn draw_selection_reticle(
 
 /// Clean laconic hairline circle when hovering a 3D target.
 pub fn draw_hover_ring(painter: &Painter, center: Pos2, half: f32, color: Color32) {
-    let r = half + 4.0;
+    let r = half + (half * 0.32).clamp(2.8, 4.4);
     painter.circle_stroke(center, r, Stroke::new(1.15, theme::with_alpha(color, 185)));
 }
 
@@ -508,17 +605,24 @@ pub fn draw_mini_icon(
     let stroke = match icon.super_category() {
         SuperCategory::Station => 1.2,
         SuperCategory::Static => 1.1,
-        SuperCategory::Ship => 0.0,
+        SuperCategory::Ship | SuperCategory::Deployable => 0.0,
     };
     draw_icon_frame(painter, icon, center, half, stroke, color, selected, wreck);
 
-    let glyph_half = match icon.super_category() {
-        SuperCategory::Station | SuperCategory::Static => half,
-        SuperCategory::Ship => {
-            // Ships have no outer badge frame; scale slightly up so small/medium
-            // ship silhouettes stay crisp and legible in Inspector lists.
-            half * 1.28
-        }
+    let glyph_half = match icon {
+        IconId::XlCombat => half * 1.32,
+        _ => match icon.super_category() {
+            SuperCategory::Station | SuperCategory::Static => half,
+            SuperCategory::Ship => {
+                // Ships have no outer badge frame; scale slightly up so ship
+                // silhouettes stay crisp and legible in 14×14px Inspector rows.
+                half * 1.28
+            }
+            SuperCategory::Deployable => {
+                // Fits Satellite wings + comms wave arcs cleanly inside 14×14px.
+                half * 1.22
+            }
+        },
     };
     draw_glyph(painter, icon, center, glyph_half, color, wreck);
 }
@@ -552,7 +656,16 @@ pub fn draw_glyph(
             glyph_generic_station(painter, center, s, GLYPH_WHITE, frame_color)
         }
 
-        IconId::Capital | IconId::Medium | IconId::Small | IconId::Transport => {
+        IconId::XlCombat
+        | IconId::XlNonCombat
+        | IconId::LargeCombat
+        | IconId::LargeNonCombat
+        | IconId::Medium
+        | IconId::Small
+        | IconId::Transport
+        | IconId::Drone
+        | IconId::Turret
+        | IconId::Satellite => {
             draw_single_ship_icon(painter, icon, center, half, frame_color, wreck);
         }
 
@@ -1007,26 +1120,104 @@ fn glyph_defense(p: &Painter, c: Pos2, s: f32, white: Color32, accent: Color32) 
 }
 
 // -------------------------------------------------------------------------
-// Ship glyphs — razor-sharp sci-fi tactical silhouettes
+// Ship & deployable glyphs — razor-sharp sci-fi tactical silhouettes
 // -------------------------------------------------------------------------
 
-const CAPITAL_HULL: &[(f32, f32)] = &[
+/// Broad crowned super-dreadnought spearhead with armored forward shoulder
+/// sponsons, flared broadside wings, and triple rear engine nacelles.
+const XL_COMBAT_HULL: &[(f32, f32)] = &[
     (0.0, -8.0),
-    (1.75, -5.0),
-    (3.35, -3.55),
-    (6.45, 2.2),
-    (6.85, 4.45),
-    (5.6, 6.45),
-    (2.9, 6.45),
-    (2.2, 4.45),
-    (0.0, 5.45),
-    (-2.2, 4.45),
-    (-2.9, 6.45),
-    (-5.6, 6.45),
-    (-6.85, 4.45),
-    (-6.45, 2.2),
-    (-3.35, -3.55),
-    (-1.75, -5.0),
+    (2.1, -5.6),
+    (4.2, -4.6),
+    (4.5, -2.5),
+    (3.8, -1.7),
+    (7.6, 2.2),
+    (7.3, 4.9),
+    (5.9, 7.0),
+    (3.5, 7.0),
+    (2.7, 5.2),
+    (1.3, 5.2),
+    (1.1, 7.2),
+    (-1.1, 7.2),
+    (-1.3, 5.2),
+    (-2.7, 5.2),
+    (-3.5, 7.0),
+    (-5.9, 7.0),
+    (-7.3, 4.9),
+    (-7.6, 2.2),
+    (-3.8, -1.7),
+    (-4.5, -2.5),
+    (-4.2, -4.6),
+    (-2.1, -5.6),
+];
+
+/// Wide twin-pronged industrial catamaran / orbital gantry hull for XL
+/// Construction Vessels and Auxiliary Resuppliers.
+const XL_NON_COMBAT_HULL: &[(f32, f32)] = &[
+    (2.3, -7.2),
+    (5.8, -7.2),
+    (7.2, -5.6),
+    (7.2, 4.4),
+    (5.8, 5.8),
+    (4.8, 5.8),
+    (4.5, 7.0),
+    (2.1, 7.0),
+    (1.8, 5.8),
+    (-1.8, 5.8),
+    (-2.1, 7.0),
+    (-4.5, 7.0),
+    (-4.8, 5.8),
+    (-5.8, 5.8),
+    (-7.2, 4.4),
+    (-7.2, -5.6),
+    (-5.8, -7.2),
+    (-2.3, -7.2),
+    (-2.3, -2.6),
+    (2.3, -2.6),
+];
+
+/// Lean predatory dagger-wedge destroyer with swept battle wings and twin
+/// rear engine pods.
+const LARGE_COMBAT_HULL: &[(f32, f32)] = &[
+    (0.0, -7.8),
+    (1.55, -4.6),
+    (2.85, -3.1),
+    (5.8, 2.2),
+    (5.6, 4.4),
+    (4.6, 6.2),
+    (2.3, 6.2),
+    (1.75, 4.3),
+    (0.0, 5.1),
+    (-1.75, 4.3),
+    (-2.3, 6.2),
+    (-4.6, 6.2),
+    (-5.6, 4.4),
+    (-5.8, 2.2),
+    (-2.85, -3.1),
+    (-1.55, -4.6),
+];
+
+/// Elongated heavy bulk-carrier with chamfered forward command cab, neck,
+/// and twin long cargo holds (L freighters, miners, Teuta).
+const LARGE_NON_COMBAT_HULL: &[(f32, f32)] = &[
+    (-2.1, -7.4),
+    (2.1, -7.4),
+    (2.95, -6.1),
+    (2.2, -4.5),
+    (5.1, -4.5),
+    (5.8, -3.5),
+    (5.8, 5.1),
+    (4.9, 6.0),
+    (2.25, 6.0),
+    (2.25, 7.0),
+    (-2.25, 7.0),
+    (-2.25, 6.0),
+    (-4.9, 6.0),
+    (-5.8, 5.1),
+    (-5.8, -3.5),
+    (-5.1, -4.5),
+    (-2.2, -4.5),
+    (-2.95, -6.1),
 ];
 
 const MEDIUM_HULL: &[(f32, f32)] = &[
@@ -1076,31 +1267,147 @@ const TRANSPORT_HULL: &[(f32, f32)] = &[
     (-2.95, -5.0),
 ];
 
-static CAPITAL_HULL_TRIS: OnceLock<Vec<[u32; 3]>> = OnceLock::new();
+/// Symmetric 12-vertex quad-fin X-frame micro-drone silhouette.
+const DRONE_HULL: &[(f32, f32)] = &[
+    (0.0, -2.35),
+    (3.6, -5.6),
+    (5.6, -3.6),
+    (2.35, 0.0),
+    (5.6, 3.6),
+    (3.6, 5.6),
+    (0.0, 2.35),
+    (-3.6, 5.6),
+    (-5.6, 3.6),
+    (-2.35, 0.0),
+    (-5.6, -3.6),
+    (-3.6, -5.6),
+];
+
+/// Grounded armored octagonal weapon base topped by twin parallel vertical
+/// laser emitter barrels (Laser Tower Mk1 / Mk2).
+const TURRET_HULL: &[(f32, f32)] = &[
+    (-3.2, -7.2),
+    (-1.1, -7.2),
+    (-1.1, -2.0),
+    (1.1, -2.0),
+    (1.1, -7.2),
+    (3.2, -7.2),
+    (3.2, -1.8),
+    (5.6, 0.0),
+    (5.6, 3.4),
+    (3.5, 5.6),
+    (-3.5, 5.6),
+    (-5.6, 3.4),
+    (-5.6, 0.0),
+    (-3.2, -1.8),
+];
+
+/// Central octagonal probe bus + top antenna spire + twin vertical solar/sensor
+/// wing panels joined by horizontal struts (shifted slightly down so the two
+/// concentric comms wave arcs above the mast stay inside `[-8, +8]`).
+const SATELLITE_HULL: &[(f32, f32)] = &[
+    (0.0, -4.8),
+    (0.75, -2.2),
+    (1.75, -1.7),
+    (2.35, -0.2),
+    (3.15, -0.2),
+    (3.15, -2.6),
+    (7.2, -2.6),
+    (7.2, 4.2),
+    (3.15, 4.2),
+    (3.15, 1.8),
+    (2.35, 1.8),
+    (1.75, 3.3),
+    (0.75, 4.0),
+    (-0.75, 4.0),
+    (-1.75, 3.3),
+    (-2.35, 1.8),
+    (-3.15, 1.8),
+    (-3.15, 4.2),
+    (-7.2, 4.2),
+    (-7.2, -2.6),
+    (-3.15, -2.6),
+    (-3.15, -0.2),
+    (-2.35, -0.2),
+    (-1.75, -1.7),
+    (-0.75, -2.2),
+];
+
+static XL_COMBAT_HULL_TRIS: OnceLock<Vec<[u32; 3]>> = OnceLock::new();
+static XL_NON_COMBAT_HULL_TRIS: OnceLock<Vec<[u32; 3]>> = OnceLock::new();
+static LARGE_COMBAT_HULL_TRIS: OnceLock<Vec<[u32; 3]>> = OnceLock::new();
+static LARGE_NON_COMBAT_HULL_TRIS: OnceLock<Vec<[u32; 3]>> = OnceLock::new();
 static MEDIUM_HULL_TRIS: OnceLock<Vec<[u32; 3]>> = OnceLock::new();
 static SMALL_HULL_TRIS: OnceLock<Vec<[u32; 3]>> = OnceLock::new();
 static TRANSPORT_HULL_TRIS: OnceLock<Vec<[u32; 3]>> = OnceLock::new();
+static DRONE_HULL_TRIS: OnceLock<Vec<[u32; 3]>> = OnceLock::new();
+static TURRET_HULL_TRIS: OnceLock<Vec<[u32; 3]>> = OnceLock::new();
+static SATELLITE_HULL_TRIS: OnceLock<Vec<[u32; 3]>> = OnceLock::new();
 
 static WRECK_STATION_HATCH: OnceLock<Vec<[Pos2; 2]>> = OnceLock::new();
-static CAPITAL_HULL_HATCH: OnceLock<Vec<[Pos2; 2]>> = OnceLock::new();
+static XL_COMBAT_HULL_HATCH: OnceLock<Vec<[Pos2; 2]>> = OnceLock::new();
+static XL_NON_COMBAT_HULL_HATCH: OnceLock<Vec<[Pos2; 2]>> = OnceLock::new();
+static LARGE_COMBAT_HULL_HATCH: OnceLock<Vec<[Pos2; 2]>> = OnceLock::new();
+static LARGE_NON_COMBAT_HULL_HATCH: OnceLock<Vec<[Pos2; 2]>> = OnceLock::new();
 static MEDIUM_HULL_HATCH: OnceLock<Vec<[Pos2; 2]>> = OnceLock::new();
 static SMALL_HULL_HATCH: OnceLock<Vec<[Pos2; 2]>> = OnceLock::new();
 static TRANSPORT_HULL_HATCH: OnceLock<Vec<[Pos2; 2]>> = OnceLock::new();
+static DRONE_HULL_HATCH: OnceLock<Vec<[Pos2; 2]>> = OnceLock::new();
+static TURRET_HULL_HATCH: OnceLock<Vec<[Pos2; 2]>> = OnceLock::new();
+static SATELLITE_HULL_HATCH: OnceLock<Vec<[Pos2; 2]>> = OnceLock::new();
 
-const CAPITAL_SPINE: &[(f32, f32)] = &[
-    (0.0, -6.3),
-    (1.15, -1.5),
-    (1.25, 2.3),
-    (0.0, 4.15),
-    (-1.25, 2.3),
-    (-1.15, -1.5),
+const XL_COMBAT_SPINE: &[(f32, f32)] = &[
+    (0.0, -6.5),
+    (1.35, -2.2),
+    (1.55, 2.6),
+    (0.0, 4.3),
+    (-1.55, 2.6),
+    (-1.35, -2.2),
 ];
 
-const CAPITAL_BRIDGE: &[(f32, f32)] = &[(-2.55, 0.2), (2.55, 0.2), (1.95, 1.55), (-1.95, 1.55)];
+const XL_COMBAT_BRIDGE: &[(f32, f32)] = &[(-3.3, 0.2), (3.3, 0.2), (2.6, 1.75), (-2.6, 1.75)];
+
+const LARGE_COMBAT_SPINE: &[(f32, f32)] = &[
+    (0.0, -6.1),
+    (0.95, -1.6),
+    (1.05, 2.2),
+    (0.0, 3.85),
+    (-1.05, 2.2),
+    (-0.95, -1.6),
+];
+
+const LARGE_COMBAT_BRIDGE: &[(f32, f32)] =
+    &[(-2.2, 0.25), (2.2, 0.25), (1.65, 1.45), (-1.65, 1.45)];
 
 const MEDIUM_COCKPIT: &[(f32, f32)] = &[(0.0, -5.6), (1.05, -2.05), (0.0, 0.55), (-1.05, -2.05)];
 
 const SMALL_NOSE: &[(f32, f32)] = &[(0.0, -5.0), (0.92, -0.75), (0.0, 0.65), (-0.92, -0.75)];
+
+const DRONE_OPTIC_RING: &[(f32, f32)] = &[
+    (-0.9, -2.05),
+    (0.9, -2.05),
+    (2.05, -0.9),
+    (2.05, 0.9),
+    (0.9, 2.05),
+    (-0.9, 2.05),
+    (-2.05, 0.9),
+    (-2.05, -0.9),
+];
+
+const DRONE_OPTIC_EYE: &[(f32, f32)] = &[(0.0, -1.2), (1.2, 0.0), (0.0, 1.2), (-1.2, 0.0)];
+
+const TURRET_OPTIC_RING: &[(f32, f32)] = &[
+    (-1.1, 0.35),
+    (1.1, 0.35),
+    (2.15, 1.4),
+    (2.15, 2.75),
+    (1.1, 3.8),
+    (-1.1, 3.8),
+    (-2.15, 2.75),
+    (-2.15, 1.4),
+];
+
+const TURRET_OPTIC_DOT: &[(f32, f32)] = &[(0.0, 0.95), (1.15, 2.1), (0.0, 3.25), (-1.15, 2.1)];
 
 /// Compute ear-clipping indices for a static hull polygon once and reuse them
 /// across all frames and all ship instances (eliminating O(n²) per-ship work).
@@ -1149,11 +1456,33 @@ struct ShipHullSpec {
 
 fn ship_hull_spec(icon: IconId) -> Option<ShipHullSpec> {
     match icon {
-        IconId::Capital => Some(ShipHullSpec {
-            pts: CAPITAL_HULL,
-            tris: cached_hull_triangles(CAPITAL_HULL, &CAPITAL_HULL_TRIS),
-            unit_hatch: cached_unit_hatch(CAPITAL_HULL, 2.25, &CAPITAL_HULL_HATCH),
+        IconId::XlCombat => Some(ShipHullSpec {
+            pts: XL_COMBAT_HULL,
+            tris: cached_hull_triangles(XL_COMBAT_HULL, &XL_COMBAT_HULL_TRIS),
+            unit_hatch: cached_unit_hatch(XL_COMBAT_HULL, 2.25, &XL_COMBAT_HULL_HATCH),
+            glow_alpha: 30,
+        }),
+        IconId::XlNonCombat => Some(ShipHullSpec {
+            pts: XL_NON_COMBAT_HULL,
+            tris: cached_hull_triangles(XL_NON_COMBAT_HULL, &XL_NON_COMBAT_HULL_TRIS),
+            unit_hatch: cached_unit_hatch(XL_NON_COMBAT_HULL, 2.25, &XL_NON_COMBAT_HULL_HATCH),
+            glow_alpha: 25,
+        }),
+        IconId::LargeCombat => Some(ShipHullSpec {
+            pts: LARGE_COMBAT_HULL,
+            tris: cached_hull_triangles(LARGE_COMBAT_HULL, &LARGE_COMBAT_HULL_TRIS),
+            unit_hatch: cached_unit_hatch(LARGE_COMBAT_HULL, 2.25, &LARGE_COMBAT_HULL_HATCH),
             glow_alpha: 26,
+        }),
+        IconId::LargeNonCombat => Some(ShipHullSpec {
+            pts: LARGE_NON_COMBAT_HULL,
+            tris: cached_hull_triangles(LARGE_NON_COMBAT_HULL, &LARGE_NON_COMBAT_HULL_TRIS),
+            unit_hatch: cached_unit_hatch(
+                LARGE_NON_COMBAT_HULL,
+                2.25,
+                &LARGE_NON_COMBAT_HULL_HATCH,
+            ),
+            glow_alpha: 23,
         }),
         IconId::Medium => Some(ShipHullSpec {
             pts: MEDIUM_HULL,
@@ -1173,13 +1502,31 @@ fn ship_hull_spec(icon: IconId) -> Option<ShipHullSpec> {
             unit_hatch: cached_unit_hatch(TRANSPORT_HULL, 2.25, &TRANSPORT_HULL_HATCH),
             glow_alpha: 22,
         }),
+        IconId::Drone => Some(ShipHullSpec {
+            pts: DRONE_HULL,
+            tris: cached_hull_triangles(DRONE_HULL, &DRONE_HULL_TRIS),
+            unit_hatch: cached_unit_hatch(DRONE_HULL, 2.25, &DRONE_HULL_HATCH),
+            glow_alpha: 16,
+        }),
+        IconId::Turret => Some(ShipHullSpec {
+            pts: TURRET_HULL,
+            tris: cached_hull_triangles(TURRET_HULL, &TURRET_HULL_TRIS),
+            unit_hatch: cached_unit_hatch(TURRET_HULL, 2.25, &TURRET_HULL_HATCH),
+            glow_alpha: 18,
+        }),
+        IconId::Satellite => Some(ShipHullSpec {
+            pts: SATELLITE_HULL,
+            tris: cached_hull_triangles(SATELLITE_HULL, &SATELLITE_HULL_TRIS),
+            unit_hatch: cached_unit_hatch(SATELLITE_HULL, 2.25, &SATELLITE_HULL_HATCH),
+            glow_alpha: 20,
+        }),
         _ => None,
     }
 }
 
-/// Append all filled triangle geometry for a ship icon (ambient glow, solid
-/// hull silhouette, and inner luminous highlights — or hollow dark glass fill
-/// for wrecks) into a shared `egui::Mesh`.
+/// Append all filled triangle geometry for a ship or deployable icon (ambient
+/// glow, solid hull silhouette, and inner luminous highlights — or hollow dark
+/// glass fill for wrecks) into a shared `egui::Mesh`.
 pub fn append_ship_fills(
     mesh: &mut Mesh,
     icon: IconId,
@@ -1206,7 +1553,7 @@ pub fn append_ship_fills(
         return;
     }
 
-    // 1. Subtle soft ambient outer glow behind active ships.
+    // 1. Subtle soft ambient outer glow behind active hulls.
     let glow_scale = if s < 0.9 { 1.12 } else { 1.18 };
     let ga = if s < 0.9 {
         spec.glow_alpha.saturating_sub(6)
@@ -1222,19 +1569,48 @@ pub fn append_ship_fills(
         theme::with_alpha(col, ga),
     );
 
-    // 2. Solid exact pre-triangulated ship silhouette fill.
+    // 2. Solid exact pre-triangulated silhouette fill.
     append_scaled_pretriangulated(mesh, center, s, spec.pts, spec.tris, col);
 
-    // 3. Inner luminous highlights strictly within the ship hull silhouette.
+    // 3. Inner luminous highlights strictly within the hull silhouette.
     match icon {
-        IconId::Capital => {
+        IconId::XlCombat => {
+            let spine_col = theme::lerp_color(col, Color32::WHITE, 0.56);
+            let bridge_col = theme::lerp_color(col, Color32::WHITE, 0.82);
+            let glint_col = theme::with_alpha(bridge_col, 200);
+            append_scaled_convex(mesh, center, s, XL_COMBAT_SPINE, spine_col);
+            append_scaled_convex(mesh, center, s, XL_COMBAT_BRIDGE, bridge_col);
+            // Forward shoulder armor glints
+            append_scaled_rect(mesh, center, s, glint_col, -3.65, -4.05, 1.15, 1.15);
+            append_scaled_rect(mesh, center, s, glint_col, 2.5, -4.05, 1.15, 1.15);
+            // Triple rear nacelle glints
+            append_scaled_rect(mesh, center, s, glint_col, -5.35, 5.55, 1.35, 0.9);
+            append_scaled_rect(mesh, center, s, glint_col, -0.65, 5.75, 1.3, 0.9);
+            append_scaled_rect(mesh, center, s, glint_col, 4.0, 5.55, 1.35, 0.9);
+        }
+        IconId::XlNonCombat => {
+            let cradle_col = theme::lerp_color(col, Color32::WHITE, 0.44);
+            let beam_col = theme::lerp_color(col, Color32::WHITE, 0.78);
+            let jaw_col = theme::with_alpha(theme::lerp_color(col, Color32::WHITE, 0.72), 210);
+            append_scaled_rect(mesh, center, s, cradle_col, -1.6, -1.6, 3.2, 6.2);
+            append_scaled_rect(mesh, center, s, beam_col, -4.4, -1.85, 8.8, 1.45);
+            append_scaled_rect(mesh, center, s, jaw_col, -5.0, -6.35, 1.8, 1.05);
+            append_scaled_rect(mesh, center, s, jaw_col, 3.2, -6.35, 1.8, 1.05);
+        }
+        IconId::LargeCombat => {
             let spine_col = theme::lerp_color(col, Color32::WHITE, 0.55);
             let bridge_col = theme::lerp_color(col, Color32::WHITE, 0.78);
             let pod_glint = theme::with_alpha(bridge_col, 195);
-            append_scaled_convex(mesh, center, s, CAPITAL_SPINE, spine_col);
-            append_scaled_convex(mesh, center, s, CAPITAL_BRIDGE, bridge_col);
-            append_scaled_rect(mesh, center, s, pod_glint, -4.75, 4.95, 1.45, 0.85);
-            append_scaled_rect(mesh, center, s, pod_glint, 3.3, 4.95, 1.45, 0.85);
+            append_scaled_convex(mesh, center, s, LARGE_COMBAT_SPINE, spine_col);
+            append_scaled_convex(mesh, center, s, LARGE_COMBAT_BRIDGE, bridge_col);
+            append_scaled_rect(mesh, center, s, pod_glint, -4.05, 4.75, 1.25, 0.8);
+            append_scaled_rect(mesh, center, s, pod_glint, 2.8, 4.75, 1.25, 0.8);
+        }
+        IconId::LargeNonCombat => {
+            let bridge_col = theme::lerp_color(col, Color32::WHITE, 0.74);
+            let spine_col = theme::lerp_color(col, Color32::WHITE, 0.38);
+            append_scaled_rect(mesh, center, s, spine_col, -0.7, -3.9, 1.4, 9.5);
+            append_scaled_rect(mesh, center, s, bridge_col, -1.85, -6.6, 3.7, 1.15);
         }
         IconId::Medium => {
             let cockpit_col = theme::lerp_color(col, Color32::WHITE, 0.60);
@@ -1250,14 +1626,44 @@ pub fn append_ship_fills(
             append_scaled_rect(mesh, center, s, spine_col, -0.72, -3.0, 1.44, 7.6);
             append_scaled_rect(mesh, center, s, bridge_col, -2.0, -5.7, 4.0, 1.25);
         }
+        IconId::Drone => {
+            let ring_col = theme::with_alpha(theme::BG_VOID, 225);
+            let eye_col = theme::lerp_color(col, Color32::WHITE, 0.85);
+            let pip_col = theme::with_alpha(theme::lerp_color(col, Color32::WHITE, 0.72), 205);
+            append_scaled_convex(mesh, center, s, DRONE_OPTIC_RING, ring_col);
+            append_scaled_convex(mesh, center, s, DRONE_OPTIC_EYE, eye_col);
+            for (rx, ry) in [(-4.4, -4.4), (3.5, -4.4), (3.5, 3.5), (-4.4, 3.5)] {
+                append_scaled_rect(mesh, center, s, pip_col, rx, ry, 0.9, 0.9);
+            }
+        }
+        IconId::Turret => {
+            let muzzle_col = theme::lerp_color(col, Color32::WHITE, 0.85);
+            let ring_col = theme::with_alpha(theme::BG_VOID, 220);
+            let optic_col = theme::lerp_color(col, Color32::WHITE, 0.78);
+            // Twin luminous muzzle emitter tips
+            append_scaled_rect(mesh, center, s, muzzle_col, -2.85, -6.85, 1.4, 1.15);
+            append_scaled_rect(mesh, center, s, muzzle_col, 1.45, -6.85, 1.4, 1.15);
+            // Central targeting optic housing & dot
+            append_scaled_convex(mesh, center, s, TURRET_OPTIC_RING, ring_col);
+            append_scaled_convex(mesh, center, s, TURRET_OPTIC_DOT, optic_col);
+        }
+        IconId::Satellite => {
+            let beacon_col = theme::lerp_color(col, Color32::WHITE, 0.85);
+            let panel_hi = theme::with_alpha(theme::lerp_color(col, Color32::WHITE, 0.42), 185);
+            // Bright central telemetry beacon
+            append_scaled_rect(mesh, center, s, beacon_col, -0.95, -0.15, 1.9, 1.9);
+            // Subtle solar panel upper glints
+            append_scaled_rect(mesh, center, s, panel_hi, -6.5, -1.95, 2.7, 0.85);
+            append_scaled_rect(mesh, center, s, panel_hi, 3.8, -1.95, 2.7, 0.85);
+        }
         _ => {}
     }
 }
 
-/// Draw the non-filled stroke details for a ship icon (crisp contour rim,
-/// leading-edge wing glints / freighter bay seams, or cached wreck diagonal
-/// hatching + wireframe outline). Pair with [`append_ship_fills`] for batched
-/// rendering.
+/// Draw the non-filled stroke details for a ship or deployable icon (crisp
+/// contour rim, deck seams / leading-edge wing glints / freighter bulkhead
+/// ribs / satellite comms wave arcs, or cached wreck diagonal hatching +
+/// wireframe outline). Pair with [`append_ship_fills`] for batched rendering.
 pub fn draw_ship_strokes(p: &Painter, icon: IconId, c: Pos2, half: f32, col: Color32, wreck: bool) {
     let Some(spec) = ship_hull_spec(icon) else {
         return;
@@ -1298,6 +1704,97 @@ pub fn draw_ship_strokes(p: &Painter, icon: IconId, c: Pos2, half: f32, col: Col
     }));
 
     match icon {
+        IconId::XlCombat if s >= 0.95 => {
+            let seam_col = theme::with_alpha(theme::BG_VOID, 165);
+            let seam_stroke = Stroke::new((0.8 * s).max(0.75), seam_col);
+            let wing_hi = theme::with_alpha(theme::lerp_color(col, Color32::WHITE, 0.58), 165);
+            let glint_stroke = Stroke::new((0.75 * s).max(0.75), wing_hi);
+            // Deck armor seams separating citadel from broadside wings
+            for sign in [-1.0_f32, 1.0_f32] {
+                p.line_segment(
+                    [
+                        Pos2::new(c.x + sign * 2.4 * s, c.y - 3.6 * s),
+                        Pos2::new(c.x + sign * 3.1 * s, c.y + 4.4 * s),
+                    ],
+                    seam_stroke,
+                );
+                // Leading-edge broadside wing glint
+                p.line_segment(
+                    [
+                        Pos2::new(c.x + sign * 3.9 * s, c.y - 1.3 * s),
+                        Pos2::new(c.x + sign * 6.8 * s, c.y + 1.8 * s),
+                    ],
+                    glint_stroke,
+                );
+            }
+        }
+        IconId::XlNonCombat => {
+            let seam_col = theme::with_alpha(theme::BG_VOID, 180);
+            let chan_stroke = Stroke::new((0.88 * s).max(0.85), seam_col);
+            for sign in [-1.0_f32, 1.0_f32] {
+                p.line_segment(
+                    [
+                        Pos2::new(c.x + sign * 2.45 * s, c.y - 2.3 * s),
+                        Pos2::new(c.x + sign * 2.45 * s, c.y + 5.3 * s),
+                    ],
+                    chan_stroke,
+                );
+            }
+            if s >= 0.9 {
+                let rib_col = theme::with_alpha(theme::BG_VOID, 130);
+                let rib_stroke = Stroke::new((0.74 * s).max(0.7), rib_col);
+                for y in [0.8_f32, 3.1_f32] {
+                    p.line_segment(
+                        [
+                            Pos2::new(c.x - 6.7 * s, c.y + y * s),
+                            Pos2::new(c.x - 2.85 * s, c.y + y * s),
+                        ],
+                        rib_stroke,
+                    );
+                    p.line_segment(
+                        [
+                            Pos2::new(c.x + 2.85 * s, c.y + y * s),
+                            Pos2::new(c.x + 6.7 * s, c.y + y * s),
+                        ],
+                        rib_stroke,
+                    );
+                }
+            }
+        }
+        IconId::LargeNonCombat => {
+            let seam_col = theme::with_alpha(theme::BG_VOID, 180);
+            let chan_stroke = Stroke::new((0.86 * s).max(0.82), seam_col);
+            for sign in [-1.0_f32, 1.0_f32] {
+                p.line_segment(
+                    [
+                        Pos2::new(c.x + sign * 2.15 * s, c.y - 4.1 * s),
+                        Pos2::new(c.x + sign * 2.15 * s, c.y + 5.7 * s),
+                    ],
+                    chan_stroke,
+                );
+            }
+            if s >= 0.9 {
+                let rib_col = theme::with_alpha(theme::BG_VOID, 130);
+                let rib_stroke = Stroke::new((0.72 * s).max(0.7), rib_col);
+                // 3 horizontal container bulkhead ribs (clearly heavier than 2-bay S/M Transport)
+                for y in [-1.6_f32, 0.9_f32, 3.4_f32] {
+                    p.line_segment(
+                        [
+                            Pos2::new(c.x - 5.45 * s, c.y + y * s),
+                            Pos2::new(c.x - 2.5 * s, c.y + y * s),
+                        ],
+                        rib_stroke,
+                    );
+                    p.line_segment(
+                        [
+                            Pos2::new(c.x + 2.5 * s, c.y + y * s),
+                            Pos2::new(c.x + 5.45 * s, c.y + y * s),
+                        ],
+                        rib_stroke,
+                    );
+                }
+            }
+        }
         IconId::Medium if s >= 0.9 => {
             let wing_hi = theme::with_alpha(theme::lerp_color(col, Color32::WHITE, 0.52), 155);
             let glint_stroke = Stroke::new((0.72 * s).max(0.75), wing_hi);
@@ -1354,6 +1851,62 @@ pub fn draw_ship_strokes(p: &Painter, icon: IconId, c: Pos2, half: f32, col: Col
                     );
                 }
             }
+        }
+        IconId::Turret if s >= 0.9 => {
+            let collar_col = theme::with_alpha(theme::BG_VOID, 180);
+            p.line_segment(
+                [
+                    Pos2::new(c.x - 4.7 * s, c.y - 0.35 * s),
+                    Pos2::new(c.x + 4.7 * s, c.y - 0.35 * s),
+                ],
+                Stroke::new((0.8 * s).max(0.75), collar_col),
+            );
+        }
+        IconId::Satellite => {
+            if s >= 0.85 {
+                let grid_col = theme::with_alpha(theme::BG_VOID, 145);
+                let grid_stroke = Stroke::new((0.68 * s).max(0.65), grid_col);
+                // Solar-cell vertical & horizontal dividers on both wing panels
+                for sign in [-1.0_f32, 1.0_f32] {
+                    p.line_segment(
+                        [
+                            Pos2::new(c.x + sign * 5.15 * s, c.y - 2.3 * s),
+                            Pos2::new(c.x + sign * 5.15 * s, c.y + 3.9 * s),
+                        ],
+                        grid_stroke,
+                    );
+                    p.line_segment(
+                        [
+                            Pos2::new(c.x + sign * 3.45 * s, c.y + 0.8 * s),
+                            Pos2::new(c.x + sign * 6.9 * s, c.y + 0.8 * s),
+                        ],
+                        grid_stroke,
+                    );
+                }
+            }
+            // 2 crisp thin concentric comms/radar wave arcs above the antenna mast
+            let mast_top = Pos2::new(c.x, c.y - 4.8 * s);
+            let wave_hi = theme::lerp_color(col, Color32::WHITE, 0.72);
+            let w1 = (0.85 * s).clamp(0.75, 1.25);
+            let w2 = (0.72 * s).clamp(0.65, 1.05);
+            stroke_arc(
+                p,
+                mast_top,
+                1.65 * s,
+                -2.35,
+                -0.79,
+                8,
+                Stroke::new(w1, theme::with_alpha(wave_hi, 225)),
+            );
+            stroke_arc(
+                p,
+                mast_top,
+                3.05 * s,
+                -2.35,
+                -0.79,
+                10,
+                Stroke::new(w2, theme::with_alpha(wave_hi, 165)),
+            );
         }
         _ => {}
     }
@@ -2197,10 +2750,16 @@ mod tests {
     #[test]
     fn concave_ship_hulls_triangulate_with_exact_area() {
         for (name, hull) in [
-            ("capital", CAPITAL_HULL),
+            ("xl_combat", XL_COMBAT_HULL),
+            ("xl_non_combat", XL_NON_COMBAT_HULL),
+            ("large_combat", LARGE_COMBAT_HULL),
+            ("large_non_combat", LARGE_NON_COMBAT_HULL),
             ("medium", MEDIUM_HULL),
             ("small", SMALL_HULL),
             ("transport", TRANSPORT_HULL),
+            ("drone", DRONE_HULL),
+            ("turret", TURRET_HULL),
+            ("satellite", SATELLITE_HULL),
         ] {
             let pts = scale_pts(Pos2::new(100.0, 200.0), 1.5, hull);
             let tris = triangulate_polygon(&pts);
@@ -2230,7 +2789,55 @@ mod tests {
     fn selected_size_larger_than_normal() {
         const {
             assert!(HALF_SELECTED > HALF_NORMAL);
+            assert!(HALF_XL_COMBAT_SELECTED > HALF_XL_COMBAT_NORMAL);
+            assert!(HALF_XL_COMBAT_NORMAL > HALF_NORMAL);
             assert!(STROKE_SELECTED > STROKE_NORMAL);
+        }
+    }
+
+    #[test]
+    fn icon_half_extent_hierarchy_gives_xl_combat_largest_footprint() {
+        let xl_c = icon_half_extent(IconId::XlCombat, false, false);
+        let xl_nc = icon_half_extent(IconId::XlNonCombat, false, false);
+        let l_c = icon_half_extent(IconId::LargeCombat, false, false);
+        let l_nc = icon_half_extent(IconId::LargeNonCombat, false, false);
+        let m = icon_half_extent(IconId::Medium, false, false);
+        let s = icon_half_extent(IconId::Small, false, false);
+        let sat = icon_half_extent(IconId::Satellite, false, false);
+        let tur = icon_half_extent(IconId::Turret, false, false);
+        let drn = icon_half_extent(IconId::Drone, false, false);
+
+        assert!(xl_c > xl_nc);
+        assert!(xl_c > l_c);
+        assert!(xl_nc > l_c);
+        assert_eq!(l_c, l_nc);
+        assert!(l_c > m);
+        assert!(m > s);
+        assert_eq!(s, sat);
+        assert!(sat > tur);
+        assert!(tur > drn);
+
+        for ic in [
+            IconId::XlCombat,
+            IconId::XlNonCombat,
+            IconId::LargeCombat,
+            IconId::LargeNonCombat,
+            IconId::Medium,
+            IconId::Small,
+            IconId::Transport,
+            IconId::Drone,
+            IconId::Turret,
+            IconId::Satellite,
+            IconId::Factory,
+            IconId::VaultClosed,
+        ] {
+            let n = icon_half_extent(ic, false, false);
+            let h = icon_half_extent(ic, false, true);
+            let sel = icon_half_extent(ic, true, false);
+            assert!(
+                sel > h && h > n,
+                "ordering failed for {ic:?}: {n} < {h} < {sel}"
+            );
         }
     }
 
@@ -2245,10 +2852,16 @@ mod tests {
             IconId::HQ,
             IconId::PlayerStation,
             IconId::GenericStation,
-            IconId::Capital,
+            IconId::XlCombat,
+            IconId::XlNonCombat,
+            IconId::LargeCombat,
+            IconId::LargeNonCombat,
             IconId::Medium,
             IconId::Small,
             IconId::Transport,
+            IconId::Drone,
+            IconId::Turret,
+            IconId::Satellite,
             IconId::Anomaly,
             IconId::ResourceZone,
             IconId::VaultClosed,
@@ -2263,103 +2876,99 @@ mod tests {
             Color32::from_rgb(96, 165, 250),  // Antigone / Blue
             Color32::from_rgb(34, 211, 238),  // Player / Cyan
             Color32::from_rgb(148, 163, 184), // Neutral / Slate
-            Color32::from_rgb(56, 189, 248),  // Capital
+            Color32::from_rgb(56, 189, 248),  // XlCombat
+            Color32::from_rgb(245, 158, 11),  // XlNonCombat
+            Color32::from_rgb(96, 165, 250),  // LargeCombat
+            Color32::from_rgb(52, 211, 153),  // LargeNonCombat
             Color32::from_rgb(52, 211, 153),  // Medium
             Color32::from_rgb(248, 113, 113), // Small
             Color32::from_rgb(245, 158, 11),  // Transport
+            Color32::from_rgb(148, 163, 184), // Drone
+            Color32::from_rgb(248, 113, 113), // Turret
+            Color32::from_rgb(34, 211, 238),  // Satellite
             Color32::from_rgb(176, 132, 252), // Anomaly
             Color32::from_rgb(132, 168, 198), // ResourceZone
             theme::VAULT_CLOSED,              // VaultClosed
             theme::VAULT_OPENED,              // VaultOpened
         ];
+        assert_eq!(all_icons.len(), 22);
+        assert_eq!(all_icons.len(), faction_colors.len());
 
         let ctx = egui::Context::default();
         let raw_input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(860.0, 260.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 260.0))),
             ..Default::default()
         };
         let mut output = ctx.run_ui(raw_input, |ui| {
             let painter = ui.layer_painter(egui::LayerId::background());
-            // Row 0: Normal 3D (draw_station_frame / draw_static_frame + draw_glyph)
+            // Row 0: Normal 3D
             // Row 1: Selected 3D (reticle + frame + glyph + docked badge)
             // Row 2: Wreck / Hovered 3D
             // Row 3: Mini icons (Inspector scale half = 5.5)
             for (i, &ic) in all_icons.iter().enumerate() {
                 let x = 36.0 + (i as f32) * 50.0;
                 let col = faction_colors[i];
+                let h_norm = icon_half_extent(ic, false, false);
+                let h_sel = icon_half_extent(ic, true, false);
+                let h_hov = icon_half_extent(ic, false, true);
 
                 // Row 0: Normal
                 let c0 = Pos2::new(x, 38.0);
                 if ic == IconId::Anomaly {
-                    draw_anomaly_pulse(&painter, c0, HALF_NORMAL, 0.35, false);
+                    draw_anomaly_pulse(&painter, c0, h_norm, 0.35, false);
                 } else if ic == IconId::VaultClosed {
-                    draw_vault_beacon(&painter, c0, HALF_NORMAL, 0.35, false);
+                    draw_vault_beacon(&painter, c0, h_norm, 0.35, false);
                 }
                 match ic.super_category() {
                     SuperCategory::Station => {
-                        draw_station_frame(&painter, c0, HALF_NORMAL, STROKE_NORMAL, col);
+                        draw_station_frame(&painter, c0, h_norm, STROKE_NORMAL, col);
                     }
                     SuperCategory::Static => {
-                        draw_icon_frame(
-                            &painter,
-                            ic,
-                            c0,
-                            HALF_NORMAL,
-                            STROKE_NORMAL,
-                            col,
-                            false,
-                            false,
-                        );
+                        draw_icon_frame(&painter, ic, c0, h_norm, STROKE_NORMAL, col, false, false);
                     }
-                    SuperCategory::Ship => {}
+                    SuperCategory::Ship | SuperCategory::Deployable => {}
                 }
-                draw_glyph(&painter, ic, c0, HALF_NORMAL, col, false);
+                draw_glyph(&painter, ic, c0, h_norm, col, false);
 
                 // Row 1: Selected
                 let c1 = Pos2::new(x, 102.0);
                 if ic == IconId::Anomaly {
-                    draw_anomaly_pulse(&painter, c1, HALF_SELECTED, 0.35, true);
+                    draw_anomaly_pulse(&painter, c1, h_sel, 0.35, true);
                 } else if ic == IconId::VaultClosed {
-                    draw_vault_beacon(&painter, c1, HALF_SELECTED, 0.35, true);
+                    draw_vault_beacon(&painter, c1, h_sel, 0.35, true);
                 }
-                draw_selection_reticle(&painter, c1, HALF_SELECTED, SELECTION_COLOR, 0.5);
+                draw_selection_reticle(&painter, c1, h_sel, SELECTION_COLOR, 0.5);
                 match ic.super_category() {
                     SuperCategory::Station => {
-                        draw_station_frame(
-                            &painter,
-                            c1,
-                            HALF_SELECTED,
-                            STROKE_SELECTED,
-                            SELECTION_COLOR,
-                        );
+                        draw_station_frame(&painter, c1, h_sel, STROKE_SELECTED, SELECTION_COLOR);
                     }
                     SuperCategory::Static => {
-                        draw_static_frame(&painter, c1, HALF_SELECTED, STROKE_SELECTED, true);
+                        draw_static_frame(&painter, c1, h_sel, STROKE_SELECTED, true);
                     }
-                    SuperCategory::Ship => {}
+                    SuperCategory::Ship | SuperCategory::Deployable => {}
                 }
-                draw_glyph(&painter, ic, c1, HALF_SELECTED, SELECTION_COLOR, false);
+                draw_glyph(&painter, ic, c1, h_sel, SELECTION_COLOR, false);
                 if i == 1 || i == 8 {
-                    draw_docked_badge(&painter, c1, HALF_SELECTED, 12, SELECTION_COLOR, true);
+                    draw_docked_badge(&painter, c1, h_sel, 12, SELECTION_COLOR, true);
                 }
 
-                // Row 2: Wreck (for stations/ships) or Hovered (for statics)
+                // Row 2: Wreck (for stations/ships/deployables) or Hovered (for statics)
                 let c2 = Pos2::new(x, 168.0);
                 let is_wreck = ic.super_category() != SuperCategory::Static;
                 if !is_wreck {
-                    draw_hover_ring(&painter, c2, HALF_NORMAL + 1.5, col);
+                    draw_hover_ring(&painter, c2, h_hov, col);
                 }
                 draw_icon_frame(
                     &painter,
                     ic,
                     c2,
-                    HALF_NORMAL,
+                    h_norm,
                     STROKE_NORMAL,
                     col,
                     false,
                     is_wreck,
                 );
-                draw_glyph(&painter, ic, c2, HALF_NORMAL, col, is_wreck);
+                draw_glyph(&painter, ic, c2, h_norm, col, is_wreck);
 
                 // Row 3: Inspector mini icons (half = 5.5)
                 let c3 = Pos2::new(x, 224.0);
@@ -2383,7 +2992,7 @@ mod tests {
             }
         }
         assert!(
-            total_tris > 400,
+            total_tris > 600,
             "expected rich tessellated geometry, got {total_tris} triangles"
         );
     }
@@ -2392,37 +3001,79 @@ mod tests {
     fn batched_ship_fill_mesh_matches_individual_fills_with_offset_indices() {
         let ships = [
             (
-                IconId::Capital,
+                IconId::XlCombat,
                 Pos2::new(40.0, 50.0),
-                HALF_NORMAL,
+                icon_half_extent(IconId::XlCombat, false, false),
                 Color32::from_rgb(56, 189, 248),
                 false,
             ),
             (
-                IconId::Medium,
+                IconId::XlNonCombat,
+                Pos2::new(80.0, 65.0),
+                icon_half_extent(IconId::XlNonCombat, false, false),
+                Color32::from_rgb(245, 158, 11),
+                false,
+            ),
+            (
+                IconId::LargeCombat,
                 Pos2::new(120.0, 80.0),
-                HALF_NORMAL,
+                icon_half_extent(IconId::LargeCombat, false, false),
+                Color32::from_rgb(96, 165, 250),
+                false,
+            ),
+            (
+                IconId::LargeNonCombat,
+                Pos2::new(160.0, 95.0),
+                icon_half_extent(IconId::LargeNonCombat, false, false),
+                Color32::from_rgb(52, 211, 153),
+                false,
+            ),
+            (
+                IconId::Medium,
+                Pos2::new(200.0, 110.0),
+                icon_half_extent(IconId::Medium, false, false),
                 Color32::from_rgb(52, 211, 153),
                 false,
             ),
             (
                 IconId::Small,
-                Pos2::new(200.0, 110.0),
-                HALF_NORMAL,
+                Pos2::new(240.0, 125.0),
+                icon_half_extent(IconId::Small, false, false),
                 Color32::from_rgb(248, 113, 113),
                 false,
             ),
             (
                 IconId::Transport,
                 Pos2::new(280.0, 140.0),
-                HALF_NORMAL,
+                icon_half_extent(IconId::Transport, false, false),
                 Color32::from_rgb(245, 158, 11),
                 false,
             ),
             (
-                IconId::Capital,
-                Pos2::new(360.0, 170.0),
-                HALF_NORMAL,
+                IconId::Drone,
+                Pos2::new(310.0, 150.0),
+                icon_half_extent(IconId::Drone, false, false),
+                Color32::from_rgb(148, 163, 184),
+                false,
+            ),
+            (
+                IconId::Turret,
+                Pos2::new(340.0, 160.0),
+                icon_half_extent(IconId::Turret, false, false),
+                Color32::from_rgb(248, 113, 113),
+                false,
+            ),
+            (
+                IconId::Satellite,
+                Pos2::new(370.0, 170.0),
+                icon_half_extent(IconId::Satellite, false, false),
+                Color32::from_rgb(34, 211, 238),
+                false,
+            ),
+            (
+                IconId::XlCombat,
+                Pos2::new(400.0, 180.0),
+                icon_half_extent(IconId::XlCombat, false, false),
                 Color32::from_rgb(148, 163, 184),
                 true,
             ),
@@ -2510,13 +3161,19 @@ mod tests {
             );
         }
 
-        // 2. All four ship hull shapes
+        // 2. All ten ship & deployable hull shapes
         let s = HALF_NORMAL / 8.0;
         for icon in [
-            IconId::Capital,
+            IconId::XlCombat,
+            IconId::XlNonCombat,
+            IconId::LargeCombat,
+            IconId::LargeNonCombat,
             IconId::Medium,
             IconId::Small,
             IconId::Transport,
+            IconId::Drone,
+            IconId::Turret,
+            IconId::Satellite,
         ] {
             let spec_a = ship_hull_spec(icon).expect("ship hull spec");
             let spec_b = ship_hull_spec(icon).expect("ship hull spec");

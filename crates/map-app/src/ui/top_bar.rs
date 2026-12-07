@@ -179,6 +179,7 @@ pub fn search_universe(
             let vault_state = world.vault_state_of(eid);
             let is_vault = matches!(world.kinds.get(&eid), Some(LiveObjectKind::Vault))
                 || vault_state.is_some();
+            let is_satellite = matches!(world.kinds.get(&eid), Some(LiveObjectKind::Satellite));
             let is_wreck = world.wreck_entities.contains(&eid);
 
             // Fast upper-bound score check: if we already have `keep_k` better
@@ -198,6 +199,8 @@ pub fn search_universe(
                 88
             } else if is_vault {
                 86
+            } else if is_satellite {
+                68
             } else {
                 76
             };
@@ -286,6 +289,12 @@ pub fn search_universe(
                 80
             } else if is_station {
                 78
+            } else if is_satellite && label_lc.starts_with(&q) {
+                68
+            } else if is_satellite && code_match {
+                64
+            } else if is_satellite {
+                56
             } else if label_lc.starts_with(&q) {
                 76
             } else if code_match {
@@ -347,6 +356,8 @@ pub fn search_universe(
                 tr.search_badge_vault
             } else if is_station {
                 tr.search_badge_station
+            } else if is_satellite {
+                tr.search_badge_satellite
             } else if is_docked {
                 tr.search_badge_docked
             } else {
@@ -1778,6 +1789,10 @@ impl TopBar {
                                         tr.settings_show_3d_gate_labels,
                                     );
                                     ui.checkbox(
+                                        &mut settings.show_3d_satellites,
+                                        tr.settings_show_3d_satellites,
+                                    );
+                                    ui.checkbox(
                                         &mut settings.show_3d_model_preview,
                                         tr.settings_show_3d_model_preview,
                                     );
@@ -2742,5 +2757,60 @@ mod tests {
             );
             assert_eq!(bar.cached_search_hits.len(), 1);
         }
+    }
+
+    #[test]
+    fn search_universe_badges_satellites_and_ranks_ships_above_non_exact_satellites() {
+        use map_domain::ids::FactionId;
+
+        let mut u = Universe::default();
+        u.faction_strings.insert("player".into(), FactionId(1));
+        u.sectors.push(Sector {
+            id: SectorId(1),
+            name: "Argon Prime".into(),
+            map_position: glam::Vec2::ZERO,
+            faction: None,
+            static_objects: vec![],
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+        });
+
+        let mut w = World::new();
+        w.insert_entity(
+            10,
+            "eq_arg_satellite_01_macro".into(),
+            LiveObjectKind::Satellite,
+            Some(FactionId(1)),
+            glam::Vec3::ZERO,
+            SectorId(1),
+            None,
+            Some("TYW-579".into()),
+        );
+        w.insert_entity(
+            11,
+            "ship_arg_s_fighter_01_a_macro".into(),
+            LiveObjectKind::ShipSmall,
+            Some(FactionId(1)),
+            glam::Vec3::ZERO,
+            SectorId(1),
+            None,
+            Some("SAT-999".into()),
+        );
+        w.display_name_refs.insert(11, "Saturn Runner".into());
+
+        let tr = Tr::for_lang(UiLang::En);
+        let hits = search_universe("sat", &u, Some(&w), 12, tr);
+        assert_eq!(hits.len(), 2);
+        // Ship ("Saturn Runner") ranks above non-exact satellite ("Satellite").
+        assert_eq!(hits[0].badge, tr.search_badge_ship);
+        assert_eq!(hits[1].badge, tr.search_badge_satellite);
+        assert!(hits[0].score > hits[1].score);
+
+        // Exact satellite code search hits top with SATELLITE badge.
+        let exact = search_universe("TYW-579", &u, Some(&w), 12, tr);
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].badge, tr.search_badge_satellite);
+        assert_eq!(exact[0].score, 98);
     }
 }

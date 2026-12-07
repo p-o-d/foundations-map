@@ -836,8 +836,8 @@ fn normal_tooltip_ui(
                         vaults_closed += 1;
                     }
                 }
-                Some(_) => ships += 1,
-                None => {}
+                Some(k) if k.is_ship() => ships += 1,
+                Some(_) | None => {}
             }
         }
         if stations > 0 || ships > 0 || player_assets > 0 {
@@ -1798,6 +1798,9 @@ impl MapView {
             let mut player_count = 0usize;
             for &eid in entities {
                 if w.wreck_entities.contains(&eid) {
+                    continue;
+                }
+                if w.kinds.get(&eid).is_some_and(LiveObjectKind::is_satellite) {
                     continue;
                 }
                 total_count += 1;

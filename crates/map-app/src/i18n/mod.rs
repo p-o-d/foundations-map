@@ -370,6 +370,8 @@ pub struct Strings {
     pub search_badge_wreck: &'static str,
     /// Compact uppercase search result badge for a vault landmark.
     pub search_badge_vault: &'static str,
+    /// Compact uppercase search result badge for a deployed satellite.
+    pub search_badge_satellite: &'static str,
     /// Compact uppercase search result badge for a static object (gate, anomaly, etc.).
     pub search_badge_object: &'static str,
     /// Compact uppercase search result badge for a ware Buy heat map (stations selling).
@@ -482,6 +484,8 @@ pub struct Strings {
     pub settings_show_3d_stems: &'static str,
     /// Settings checkbox: render persistent 3D gate destination pill tags.
     pub settings_show_3d_gate_labels: &'static str,
+    /// Settings checkbox: render deployed satellites in 3D sector view.
+    pub settings_show_3d_satellites: &'static str,
     /// Settings checkbox: show floating 3D selected object model preview card.
     pub settings_show_3d_model_preview: &'static str,
     /// Settings footer line showing X4 savegame version. `{0}` = version string.
@@ -666,6 +670,10 @@ pub struct Strings {
     pub sector3d_hud_vaults: &'static str,
     /// Hover tooltip on 3D HUD Vaults toggle.
     pub sector3d_hud_vaults_tip: &'static str,
+    /// Compact 3D HUD layer toggle button: Satellites.
+    pub sector3d_hud_satellites: &'static str,
+    /// Hover tooltip on 3D HUD Satellites toggle.
+    pub sector3d_hud_satellites_tip: &'static str,
     /// 3D hover card status line for an inactive gate with known destination. `{0}` = destination sector name.
     pub sector3d_hover_inactive_dest: &'static str,
     /// 3D hover card status line for an inactive gate with no destination.
@@ -768,6 +776,8 @@ pub struct Strings {
     pub panel_group_medium_ships: &'static str,
     /// Uppercase collapsible group header for S/XS ships. `{0}` = count.
     pub panel_group_small_ships: &'static str,
+    /// Uppercase collapsible group header for deployed satellites. `{0}` = count.
+    pub panel_group_satellites: &'static str,
     /// Uppercase collapsible group header for wrecks. `{0}` = count.
     pub panel_group_wrecks: &'static str,
     /// Ultra-compact (~5 chars) static row tag for inactive gate.
@@ -965,6 +975,10 @@ pub struct Strings {
     pub live_station: &'static str,
     /// `LiveObjectKind::Vault`
     pub live_vault: &'static str,
+    /// `LiveObjectKind::Satellite` (Standard Satellite fallback)
+    pub live_satellite: &'static str,
+    /// `LiveObjectKind::Satellite` (Advanced Satellite fallback)
+    pub live_satellite_adv: &'static str,
     /// `LiveObjectKind::ShipExtraLarge`
     pub live_ship_xl: &'static str,
     /// `LiveObjectKind::ShipLarge`
@@ -1003,14 +1017,26 @@ pub struct Strings {
     pub role_player_station: &'static str,
     /// `IconId::GenericStation`
     pub role_generic_station: &'static str,
-    /// `IconId::Capital`
-    pub role_capital: &'static str,
+    /// `IconId::XlCombat`
+    pub role_xl_combat: &'static str,
+    /// `IconId::XlNonCombat`
+    pub role_xl_non_combat: &'static str,
+    /// `IconId::LargeCombat`
+    pub role_large_combat: &'static str,
+    /// `IconId::LargeNonCombat`
+    pub role_large_non_combat: &'static str,
     /// `IconId::Medium`
     pub role_medium: &'static str,
     /// `IconId::Small`
     pub role_small: &'static str,
     /// `IconId::Transport`
     pub role_transport: &'static str,
+    /// `IconId::Drone`
+    pub role_drone: &'static str,
+    /// `IconId::Turret`
+    pub role_turret: &'static str,
+    /// `IconId::Satellite`
+    pub role_satellite: &'static str,
     /// `IconId::Anomaly`
     pub role_anomaly: &'static str,
     /// `IconId::ResourceZone`
@@ -1373,6 +1399,7 @@ impl Tr {
         match kind {
             LiveObjectKind::Station => self.s.live_station,
             LiveObjectKind::Vault => self.s.live_vault,
+            LiveObjectKind::Satellite => self.s.live_satellite,
             LiveObjectKind::ShipExtraLarge => self.s.live_ship_xl,
             LiveObjectKind::ShipLarge => self.s.live_ship_l,
             LiveObjectKind::ShipMedium => self.s.live_ship_m,
@@ -1410,10 +1437,16 @@ impl Tr {
             IconId::HQ => self.s.role_hq,
             IconId::PlayerStation => self.s.role_player_station,
             IconId::GenericStation => self.s.role_generic_station,
-            IconId::Capital => self.s.role_capital,
+            IconId::XlCombat => self.s.role_xl_combat,
+            IconId::XlNonCombat => self.s.role_xl_non_combat,
+            IconId::LargeCombat => self.s.role_large_combat,
+            IconId::LargeNonCombat => self.s.role_large_non_combat,
             IconId::Medium => self.s.role_medium,
             IconId::Small => self.s.role_small,
             IconId::Transport => self.s.role_transport,
+            IconId::Drone => self.s.role_drone,
+            IconId::Turret => self.s.role_turret,
+            IconId::Satellite => self.s.role_satellite,
             IconId::Anomaly => self.s.role_anomaly,
             IconId::ResourceZone => self.s.role_resource_zone,
             IconId::VaultClosed => self.s.role_vault_closed,
@@ -1623,6 +1656,7 @@ mod tests {
             search_badge_docked,
             search_badge_wreck,
             search_badge_vault,
+            search_badge_satellite,
             search_badge_object,
             search_badge_buy_map,
             search_badge_sell_map,
@@ -1678,6 +1712,7 @@ mod tests {
             settings_show_3d_grid,
             settings_show_3d_stems,
             settings_show_3d_gate_labels,
+            settings_show_3d_satellites,
             settings_show_3d_model_preview,
             settings_save_version,
             settings_config_path,
@@ -1768,6 +1803,8 @@ mod tests {
             sector3d_hud_wrecks_tip,
             sector3d_hud_vaults,
             sector3d_hud_vaults_tip,
+            sector3d_hud_satellites,
+            sector3d_hud_satellites_tip,
             sector3d_hover_inactive_dest,
             sector3d_hover_inactive_dormant,
             sector3d_hover_gate_jump,
@@ -1818,6 +1855,7 @@ mod tests {
             panel_group_capitals,
             panel_group_medium_ships,
             panel_group_small_ships,
+            panel_group_satellites,
             panel_group_wrecks,
             panel_tag_inact,
             panel_tag_anom,
@@ -1912,6 +1950,8 @@ mod tests {
             storage_liquid,
             live_station,
             live_vault,
+            live_satellite,
+            live_satellite_adv,
             live_ship_xl,
             live_ship_l,
             live_ship_m,
@@ -1930,10 +1970,16 @@ mod tests {
             role_hq,
             role_player_station,
             role_generic_station,
-            role_capital,
+            role_xl_combat,
+            role_xl_non_combat,
+            role_large_combat,
+            role_large_non_combat,
             role_medium,
             role_small,
             role_transport,
+            role_drone,
+            role_turret,
+            role_satellite,
             role_anomaly,
             role_resource_zone,
             role_vault_closed,
@@ -2055,6 +2101,7 @@ mod tests {
             ("search_badge_docked", search_badge_docked),
             ("search_badge_wreck", search_badge_wreck),
             ("search_badge_vault", search_badge_vault),
+            ("search_badge_satellite", search_badge_satellite),
             ("search_badge_object", search_badge_object),
             ("search_badge_buy_map", search_badge_buy_map),
             ("search_badge_sell_map", search_badge_sell_map),
@@ -2113,6 +2160,7 @@ mod tests {
             ("settings_show_3d_grid", settings_show_3d_grid),
             ("settings_show_3d_stems", settings_show_3d_stems),
             ("settings_show_3d_gate_labels", settings_show_3d_gate_labels),
+            ("settings_show_3d_satellites", settings_show_3d_satellites),
             (
                 "settings_show_3d_model_preview",
                 settings_show_3d_model_preview,
@@ -2209,6 +2257,8 @@ mod tests {
             ("sector3d_hud_wrecks_tip", sector3d_hud_wrecks_tip),
             ("sector3d_hud_vaults", sector3d_hud_vaults),
             ("sector3d_hud_vaults_tip", sector3d_hud_vaults_tip),
+            ("sector3d_hud_satellites", sector3d_hud_satellites),
+            ("sector3d_hud_satellites_tip", sector3d_hud_satellites_tip),
             ("sector3d_hover_inactive_dest", sector3d_hover_inactive_dest),
             (
                 "sector3d_hover_inactive_dormant",
@@ -2271,6 +2321,7 @@ mod tests {
             ("panel_group_capitals", panel_group_capitals),
             ("panel_group_medium_ships", panel_group_medium_ships),
             ("panel_group_small_ships", panel_group_small_ships),
+            ("panel_group_satellites", panel_group_satellites),
             ("panel_group_wrecks", panel_group_wrecks),
             ("panel_tag_inact", panel_tag_inact),
             ("panel_tag_anom", panel_tag_anom),
@@ -2368,6 +2419,8 @@ mod tests {
             ("storage_liquid", storage_liquid),
             ("live_station", live_station),
             ("live_vault", live_vault),
+            ("live_satellite", live_satellite),
+            ("live_satellite_adv", live_satellite_adv),
             ("live_ship_xl", live_ship_xl),
             ("live_ship_l", live_ship_l),
             ("live_ship_m", live_ship_m),
@@ -2386,10 +2439,16 @@ mod tests {
             ("role_hq", role_hq),
             ("role_player_station", role_player_station),
             ("role_generic_station", role_generic_station),
-            ("role_capital", role_capital),
+            ("role_xl_combat", role_xl_combat),
+            ("role_xl_non_combat", role_xl_non_combat),
+            ("role_large_combat", role_large_combat),
+            ("role_large_non_combat", role_large_non_combat),
             ("role_medium", role_medium),
             ("role_small", role_small),
             ("role_transport", role_transport),
+            ("role_drone", role_drone),
+            ("role_turret", role_turret),
+            ("role_satellite", role_satellite),
             ("role_anomaly", role_anomaly),
             ("role_resource_zone", role_resource_zone),
             ("role_vault_closed", role_vault_closed),
@@ -2607,9 +2666,17 @@ mod tests {
             tr.live_kind(&LiveObjectKind::ShipExtraLarge),
             "XL Capital Ship"
         );
+        assert_eq!(tr.live_kind(&LiveObjectKind::Satellite), "Satellite");
         assert_eq!(tr.static_kind(&StaticObjectKind::Gate), "Jumpgate");
         assert_eq!(tr.storage_class(StorageClass::Universal), "Universal");
         assert_eq!(tr.icon_role(IconId::WharfShipyard), "Wharf / Shipyard");
+        assert_eq!(tr.icon_role(IconId::XlCombat), "XL Warship");
+        assert_eq!(tr.icon_role(IconId::XlNonCombat), "XL Utility Ship");
+        assert_eq!(tr.icon_role(IconId::LargeCombat), "L Warship");
+        assert_eq!(tr.icon_role(IconId::LargeNonCombat), "L Utility Ship");
+        assert_eq!(tr.icon_role(IconId::Drone), "Drone");
+        assert_eq!(tr.icon_role(IconId::Turret), "Laser Tower");
+        assert_eq!(tr.icon_role(IconId::Satellite), "Satellite");
         assert_eq!(tr.path_source(PathSource::Manual), "CUSTOM");
         assert_eq!(tr.path_source_opt(None), "NOT FOUND");
 

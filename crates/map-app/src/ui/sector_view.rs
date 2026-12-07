@@ -163,8 +163,8 @@ impl CachedSectorData {
                                 has_unopened_vaults = true;
                             }
                         }
-                        Some(_) => header_ship_count += 1,
-                        None => {}
+                        Some(k) if k.is_ship() => header_ship_count += 1,
+                        Some(_) | None => {}
                     }
                 }
                 let Some(&pos) = world.positions.get(&eid) else {
@@ -187,7 +187,8 @@ impl CachedSectorData {
                 } else {
                     0
                 };
-                let icon = classify_live_entity(world, eid, kind.clone(), macro_name, owner_str);
+                let icon =
+                    classify_live_entity(world, universe, eid, kind.clone(), macro_name, owner_str);
                 let color = if kind.is_vault() {
                     if icon == IconId::VaultOpened {
                         theme::VAULT_OPENED
@@ -277,7 +278,20 @@ pub fn sector_frame_positions(sector: &Sector, world: Option<&World>) -> Vec<Vec
                 pts.push(pos);
             }
         }
-        // Fallback: if a sector has no static landmarks and no stations, frame its live ships.
+        // Fallback: if a sector has no static landmarks and no stations, prefer
+        // live ships first before falling back to satellites/vaults.
+        if pts.is_empty() {
+            for &eid in world.entities_in_sector(sector.id) {
+                if world.parent_of(eid).is_some() {
+                    continue;
+                }
+                if world.kinds.get(&eid).is_some_and(LiveObjectKind::is_ship)
+                    && let Some(&pos) = world.positions.get(&eid)
+                {
+                    pts.push(pos);
+                }
+            }
+        }
         if pts.is_empty() {
             for &eid in world.entities_in_sector(sector.id) {
                 if world.parent_of(eid).is_some() {
@@ -662,7 +676,7 @@ impl SectorView3D {
         let hud_left = view_rect.left() + 100.0;
         let hud_right = view_rect.right() - 14.0;
         let hud_avail_w = (hud_right - hud_left).max(0.0);
-        let hud_two_row = hud_avail_w < 660.0;
+        let hud_two_row = hud_avail_w < 750.0;
         let hud_h = if hud_two_row { 74.0 } else { 44.0 };
         let hud_area_rect = Rect::from_min_max(
             Pos2::new(hud_left, view_rect.bottom() - 12.0 - hud_h),
@@ -1439,11 +1453,18 @@ fn draw_hud_layer_group_b(ui: &mut egui::Ui, settings: &mut AppSettings, tr: Tr)
         settings.show_3d_vaults = !settings.show_3d_vaults;
         clicked = true;
     }
+    if hud_btn(ui, tr.sector3d_hud_satellites, settings.show_3d_satellites)
+        .on_hover_text(tr.sector3d_hud_satellites_tip)
+        .clicked()
+    {
+        settings.show_3d_satellites = !settings.show_3d_satellites;
+        clicked = true;
+    }
     clicked
 }
 
 /// Centralized 3D visibility filter for live savegame entities so stations,
-/// ships, vaults, and wrecks respect independent HUD layer toggles.
+/// ships, vaults, satellites, and wrecks respect independent HUD layer toggles.
 fn is_live_entity_visible(kind: &LiveObjectKind, is_wreck: bool, settings: &AppSettings) -> bool {
     if is_wreck && !settings.show_3d_wrecks {
         return false;
@@ -1451,6 +1472,7 @@ fn is_live_entity_visible(kind: &LiveObjectKind, is_wreck: bool, settings: &AppS
     match kind {
         LiveObjectKind::Station => settings.show_3d_stations,
         LiveObjectKind::Vault => settings.show_3d_vaults,
+        LiveObjectKind::Satellite => settings.show_3d_satellites,
         _ => settings.show_3d_ships,
     }
 }
@@ -1653,6 +1675,8 @@ fn build_stems_and_feet(
             (3.0, true, 0.92, 0.50, foot_r_major * 1.15, 2.35)
         } else if is_station || is_closed_vault {
             (2.0, true, 0.78, 0.36, foot_r_major, 2.1)
+        } else if !ent.is_wreck && ent.icon == IconId::XlCombat {
+            (1.0, false, 0.68, 0.26, foot_r_minor * 1.24, 1.75)
         } else if !ent.is_wreck
             && matches!(
                 ent.kind,
@@ -1660,6 +1684,8 @@ fn build_stems_and_feet(
             )
         {
             (1.0, false, 0.64, 0.24, foot_r_minor * 1.18, 1.55)
+        } else if ent.icon.super_category() == SuperCategory::Deployable {
+            (0.0, false, 0.36, 0.14, foot_r_minor * 0.78, 1.0)
         } else {
             (0.0, false, 0.44, 0.16, foot_r_minor * 0.88, 1.15)
         };
@@ -1916,6 +1942,7 @@ fn draw_icons_2d(
     settings: &AppSettings,
     time: f32,
 ) {
+    let mut normal_deployables: Vec<ProjectedIcon> = Vec::new();
     let mut normal_ships: Vec<ProjectedIcon> = Vec::with_capacity(cached.live_entities.len());
     let mut normal_statics: Vec<ProjectedIcon> = Vec::with_capacity(sector.static_objects.len());
     let mut normal_stations: Vec<ProjectedIcon> =
@@ -1938,6 +1965,7 @@ fn draw_icons_2d(
             normal_vaults_opened.push(item);
         } else {
             match item.icon.super_category() {
+                SuperCategory::Deployable => normal_deployables.push(item),
                 SuperCategory::Ship => normal_ships.push(item),
                 SuperCategory::Static => normal_statics.push(item),
                 SuperCategory::Station => normal_stations.push(item),
@@ -1998,7 +2026,23 @@ fn draw_icons_2d(
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
     };
-    sort_far_to_near(&mut normal_ships);
+    let ship_draw_tier = |icon: IconId| -> u8 {
+        match icon {
+            IconId::XlCombat => 2,
+            IconId::XlNonCombat | IconId::LargeCombat | IconId::LargeNonCombat => 1,
+            _ => 0,
+        }
+    };
+    sort_far_to_near(&mut normal_deployables);
+    normal_ships.sort_by(|a, b| {
+        ship_draw_tier(a.icon)
+            .cmp(&ship_draw_tier(b.icon))
+            .then_with(|| {
+                b.cam_depth
+                    .partial_cmp(&a.cam_depth)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
     sort_far_to_near(&mut normal_statics);
     sort_far_to_near(&mut normal_stations);
     sort_far_to_near(&mut normal_vaults_opened);
@@ -2006,18 +2050,55 @@ fn draw_icons_2d(
     sort_far_to_near(&mut hovered_items);
     sort_far_to_near(&mut selected_items);
 
-    // 1. Batched normal ships: merge all pretriangulated hull/glow/highlight fills
-    //    into a single `egui::Mesh` (1 draw call), then draw contour strokes & badges.
+    // 1. Batched normal deployables (Satellite, Turret, Drone) beneath ships
+    //    so dense laser-tower rings & drone swarms never obscure ships/stations.
+    if !normal_deployables.is_empty() {
+        let mut dep_fill_mesh = egui::Mesh::default();
+        dep_fill_mesh
+            .vertices
+            .reserve(normal_deployables.len() * 32);
+        dep_fill_mesh.indices.reserve(normal_deployables.len() * 72);
+        for item in &normal_deployables {
+            let half = icons::icon_half_extent(item.icon, false, false);
+            icons::append_ship_fills(
+                &mut dep_fill_mesh,
+                item.icon,
+                item.screen,
+                half,
+                item.color,
+                item.wreck,
+            );
+        }
+        if !dep_fill_mesh.is_empty() {
+            painter.add(egui::Shape::mesh(dep_fill_mesh));
+        }
+        for item in &normal_deployables {
+            let half = icons::icon_half_extent(item.icon, false, false);
+            icons::draw_ship_strokes(
+                painter,
+                item.icon,
+                item.screen,
+                half,
+                item.color,
+                item.wreck,
+            );
+        }
+    }
+
+    // 2. Batched normal ships (sorted by tier so XlCombat pops above escorts):
+    //    merge all pretriangulated hull/glow/highlight fills into a single
+    //    `egui::Mesh` (1 draw call), then draw contour strokes & badges.
     if !normal_ships.is_empty() {
         let mut ship_fill_mesh = egui::Mesh::default();
-        ship_fill_mesh.vertices.reserve(normal_ships.len() * 36);
-        ship_fill_mesh.indices.reserve(normal_ships.len() * 84);
+        ship_fill_mesh.vertices.reserve(normal_ships.len() * 44);
+        ship_fill_mesh.indices.reserve(normal_ships.len() * 102);
         for item in &normal_ships {
+            let half = icons::icon_half_extent(item.icon, false, false);
             icons::append_ship_fills(
                 &mut ship_fill_mesh,
                 item.icon,
                 item.screen,
-                icons::HALF_NORMAL,
+                half,
                 item.color,
                 item.wreck,
             );
@@ -2026,11 +2107,12 @@ fn draw_icons_2d(
             painter.add(egui::Shape::mesh(ship_fill_mesh));
         }
         for item in &normal_ships {
+            let half = icons::icon_half_extent(item.icon, false, false);
             icons::draw_ship_strokes(
                 painter,
                 item.icon,
                 item.screen,
-                icons::HALF_NORMAL,
+                half,
                 item.color,
                 item.wreck,
             );
@@ -2038,7 +2120,7 @@ fn draw_icons_2d(
                 icons::draw_docked_badge(
                     painter,
                     item.screen,
-                    icons::HALF_NORMAL,
+                    half,
                     item.docked_count,
                     item.color,
                     false,
@@ -2048,12 +2130,13 @@ fn draw_icons_2d(
     }
 
     let draw_single = |item: &ProjectedIcon| {
-        let (half, stroke) = if item.selected {
-            (icons::HALF_SELECTED, icons::STROKE_SELECTED)
+        let half = icons::icon_half_extent(item.icon, item.selected, item.hovered);
+        let stroke = if item.selected {
+            icons::STROKE_SELECTED
         } else if item.hovered {
-            (icons::HALF_NORMAL + 0.9, icons::STROKE_NORMAL + 0.2)
+            icons::STROKE_NORMAL + 0.2
         } else {
-            (icons::HALF_NORMAL, icons::STROKE_NORMAL)
+            icons::STROKE_NORMAL
         };
 
         let frame_color = if item.selected {
@@ -2160,7 +2243,9 @@ fn pick_target(
     let fov_factor = 2.0 * 30.0_f32.to_radians().tan();
     let safe_vh = rect.height().max(1.0);
     const OVERLAP_BAND_PX: f32 = 7.0;
+    const XL_COMBAT_HIT_R_SQ: f32 = 24.0 * 24.0;
     const DEFAULT_HIT_R_SQ: f32 = 22.0 * 22.0;
+    const DEPLOYABLE_HIT_R_SQ: f32 = 16.0 * 16.0;
 
     let consider = |sp: Pos2,
                     hit_radius_sq: f32,
@@ -2176,7 +2261,8 @@ fn pick_target(
         }
         let wins = best.as_ref().is_none_or(|b| {
             // When two icons overlap closely on screen (within 7px), match
-            // `draw_icons_2d` layering priority (selected > station/gate > ship, then nearer).
+            // `draw_icons_2d` layering priority (selected > vault > station/gate >
+            // XlCombat > other ships > deployables/statics, then nearer).
             if within_overlap_band_sq(dist_sq, b.dist_sq, OVERLAP_BAND_PX) {
                 if rank != b.rank {
                     rank > b.rank
@@ -2205,9 +2291,9 @@ fn pick_target(
         if let Some(sp) = project_point(vp, rect, obj.position, 1.2) {
             let depth = (obj.position - cam_eye).dot(cam_forward);
             let rank = if selected_obj == Some(obj.id) {
-                3
+                5
             } else if is_gate || matches!(obj.kind, StaticObjectKind::Station) {
-                1
+                3
             } else {
                 0
             };
@@ -2239,17 +2325,28 @@ fn pick_target(
         if let Some(sp) = project_point(vp, rect, ent.pos, 1.2) {
             let depth = (ent.pos - cam_eye).dot(cam_forward);
             let rank = if selected_entity == Some(ent.id) {
-                3
+                5
             } else if ent.kind.is_vault() {
-                2
+                4
             } else if is_station {
+                3
+            } else if ent.icon == IconId::XlCombat {
+                2
+            } else if ent.icon.super_category() == SuperCategory::Ship {
                 1
             } else {
                 0
             };
+            let hit_r_sq = if ent.icon == IconId::XlCombat {
+                XL_COMBAT_HIT_R_SQ
+            } else if ent.icon.super_category() == SuperCategory::Deployable {
+                DEPLOYABLE_HIT_R_SQ
+            } else {
+                DEFAULT_HIT_R_SQ
+            };
             consider(
                 sp,
-                DEFAULT_HIT_R_SQ,
+                hit_r_sq,
                 rank,
                 depth,
                 ClickedTarget::Entity(ent.id),
@@ -2550,11 +2647,7 @@ fn draw_hover_card(
                     }
                 } else {
                     let kind_part = if let Some(ent) = cached_ent {
-                        if matches!(ent.kind, LiveObjectKind::Station) {
-                            tr.icon_role(ent.icon)
-                        } else {
-                            tr.live_kind(&ent.kind)
-                        }
+                        tr.icon_role(ent.icon)
                     } else {
                         world
                             .kinds
@@ -4407,6 +4500,160 @@ mod tests {
                 &hide_vaults,
             ),
             Some(ClickedTarget::Entity(10))
+        );
+    }
+
+    #[test]
+    fn satellite_visibility_header_count_and_xl_combat_pick_priority() {
+        let show_sats = AppSettings {
+            show_3d_ships: false,
+            show_3d_satellites: true,
+            ..Default::default()
+        };
+        assert!(is_live_entity_visible(
+            &LiveObjectKind::Satellite,
+            false,
+            &show_sats
+        ));
+        assert!(!is_live_entity_visible(
+            &LiveObjectKind::ShipSmall,
+            false,
+            &show_sats
+        ));
+
+        let hide_sats = AppSettings {
+            show_3d_ships: true,
+            show_3d_satellites: false,
+            ..Default::default()
+        };
+        assert!(!is_live_entity_visible(
+            &LiveObjectKind::Satellite,
+            false,
+            &hide_sats
+        ));
+        assert!(is_live_entity_visible(
+            &LiveObjectKind::ShipSmall,
+            false,
+            &hide_sats
+        ));
+
+        let mut universe = Universe::default();
+        universe
+            .faction_strings
+            .insert("player".into(), FactionId(1));
+        let sector = Sector {
+            id: SectorId(2),
+            name: "Sat Sector".into(),
+            faction: None,
+            map_position: glam::Vec2::ZERO,
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+            static_objects: vec![],
+        };
+        let mut world = World::new();
+        world.insert_entity(
+            1,
+            "eq_arg_satellite_01_macro".into(),
+            LiveObjectKind::Satellite,
+            Some(FactionId(1)),
+            Vec3::new(0.0, 2.0, 0.0),
+            SectorId(2),
+            None,
+            Some("SAT-001".into()),
+        );
+        world.insert_entity(
+            2,
+            "eq_arg_satellite_02_macro".into(),
+            LiveObjectKind::Satellite,
+            Some(FactionId(1)),
+            Vec3::new(15.0, 0.0, 0.0),
+            SectorId(2),
+            None,
+            Some("SAT-002".into()),
+        );
+        world.insert_entity(
+            3,
+            "ship_ter_xl_battleship_01_a_macro".into(),
+            LiveObjectKind::ShipExtraLarge,
+            Some(FactionId(1)),
+            Vec3::new(0.0, 0.0, 0.0),
+            SectorId(2),
+            None,
+            Some("ASG-001".into()),
+        );
+        world.insert_entity(
+            4,
+            "ship_gen_xs_lasertower_01_a_macro".into(),
+            LiveObjectKind::ShipExtraSmall,
+            Some(FactionId(1)),
+            Vec3::new(0.0, 3.0, 0.0),
+            SectorId(2),
+            None,
+            Some("LTW-001".into()),
+        );
+
+        let key = SectorCacheKey {
+            sector_id: SectorId(2),
+            snapshot_revision: 1,
+            galaxy_revision: 1,
+            has_world: true,
+            entity_count: 4,
+        };
+        let cached = CachedSectorData::build(key, &sector, Some(&world), &universe);
+        assert_eq!(cached.header_station_count, 0);
+        // Satellites (1, 2) excluded; XL battleship (3) and lasertower ship_xs (4) counted.
+        assert_eq!(cached.header_ship_count, 2);
+        assert_eq!(cached.live_entity(1).unwrap().icon, IconId::Satellite);
+        assert_eq!(cached.live_entity(2).unwrap().icon, IconId::Satellite);
+        assert_eq!(cached.live_entity(3).unwrap().icon, IconId::XlCombat);
+        assert_eq!(cached.live_entity(4).unwrap().icon, IconId::Turret);
+
+        // XlCombat (rank 2) beats overlapping deployables (rank 0) during pick_target.
+        let mut cam = OrbitCamera::default();
+        cam.target = Vec3::ZERO;
+        cam.distance = 200.0;
+        cam.yaw = 0.0;
+        cam.pitch = 1.4;
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let aspect = rect.width() / rect.height();
+        let vp = cam.proj_matrix(aspect) * cam.view_matrix();
+        let cam_eye = cam.eye();
+        let (_, _, cam_forward) = cam.basis();
+        let sp_center = project_point(vp, rect, Vec3::ZERO, 1.2).unwrap();
+        let show_all = AppSettings::default();
+        assert_eq!(
+            pick_target(
+                sp_center,
+                rect,
+                vp,
+                cam_eye,
+                cam_forward,
+                cached.sector_radius,
+                &sector,
+                &cached,
+                None,
+                None,
+                &show_all,
+            ),
+            Some(ClickedTarget::Entity(3))
+        );
+        // When ships are hidden, satellite at the same screen spot is picked instead.
+        assert_eq!(
+            pick_target(
+                sp_center,
+                rect,
+                vp,
+                cam_eye,
+                cam_forward,
+                cached.sector_radius,
+                &sector,
+                &cached,
+                None,
+                None,
+                &show_sats,
+            ),
+            Some(ClickedTarget::Entity(1))
         );
     }
 }

@@ -44,6 +44,7 @@ enum EntityGroupKind {
     Capitals,
     MediumShips,
     SmallShips,
+    Satellites,
     Wrecks,
 }
 
@@ -55,6 +56,7 @@ impl EntityGroupKind {
             Self::Capitals => "capitals",
             Self::MediumShips => "medium-ships",
             Self::SmallShips => "small-ships",
+            Self::Satellites => "satellites",
             Self::Wrecks => "wrecks",
         }
     }
@@ -66,6 +68,7 @@ impl EntityGroupKind {
             Self::Capitals => tr.panel_group_capitals,
             Self::MediumShips => tr.panel_group_medium_ships,
             Self::SmallShips => tr.panel_group_small_ships,
+            Self::Satellites => tr.panel_group_satellites,
             Self::Wrecks => tr.panel_group_wrecks,
         };
         tr.fmt1(tpl, count)
@@ -79,6 +82,7 @@ struct SectorEntityCache {
     capitals: Vec<CachedEntityRow>,
     mediums: Vec<CachedEntityRow>,
     smalls: Vec<CachedEntityRow>,
+    satellites: Vec<CachedEntityRow>,
     wrecks: Vec<CachedEntityRow>,
 }
 
@@ -460,6 +464,7 @@ impl SectorPanel {
                 let mut capitals = Vec::new();
                 let mut mediums = Vec::new();
                 let mut smalls = Vec::new();
+                let mut satellites = Vec::new();
                 let mut wrecks = Vec::new();
 
                 let opened_tr_lc = tr.vault_badge_opened.to_lowercase();
@@ -535,8 +540,14 @@ impl SectorPanel {
                         .factions
                         .get(&eid)
                         .and_then(|f| fid_to_str.get(f).copied());
-                    let icon =
-                        classify_live_entity(world, eid, kind.clone(), macro_name, owner_str);
+                    let icon = classify_live_entity(
+                        world,
+                        universe,
+                        eid,
+                        kind.clone(),
+                        macro_name,
+                        owner_str,
+                    );
                     let (f_short, f_col) = if is_vault {
                         let is_opened = vault_state.is_some_and(|v| v.is_opened);
                         if is_opened {
@@ -583,6 +594,7 @@ impl SectorPanel {
                         LiveObjectKind::ShipSmall | LiveObjectKind::ShipExtraSmall => {
                             smalls.push(row)
                         }
+                        LiveObjectKind::Satellite => satellites.push(row),
                     }
                 }
 
@@ -598,6 +610,7 @@ impl SectorPanel {
                     &mut capitals,
                     &mut mediums,
                     &mut smalls,
+                    &mut satellites,
                     &mut wrecks,
                 ] {
                     list.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.eid.cmp(&b.eid)));
@@ -610,17 +623,19 @@ impl SectorPanel {
                     capitals,
                     mediums,
                     smalls,
+                    satellites,
                     wrecks,
                 });
             }
 
             if let Some(cache) = self.entity_cache.as_ref() {
-                let groups: [(EntityGroupKind, &[CachedEntityRow], bool); 6] = [
+                let groups: [(EntityGroupKind, &[CachedEntityRow], bool); 7] = [
                     (EntityGroupKind::Vaults, &cache.vaults, true),
                     (EntityGroupKind::Stations, &cache.stations, true),
                     (EntityGroupKind::Capitals, &cache.capitals, false),
                     (EntityGroupKind::MediumShips, &cache.mediums, false),
                     (EntityGroupKind::SmallShips, &cache.smalls, false),
+                    (EntityGroupKind::Satellites, &cache.satellites, false),
                     (EntityGroupKind::Wrecks, &cache.wrecks, false),
                 ];
 
@@ -729,8 +744,8 @@ fn show_2d_sector_dashboard(
                     }
                     sector_vaults.push((eid, is_opened));
                 }
-                Some(_) => ships += 1,
-                None => {}
+                Some(k) if k.is_ship() => ships += 1,
+                Some(_) | None => {}
             }
         }
 
@@ -1258,13 +1273,9 @@ fn render_selected_entity_card(
                     .factions
                     .get(&eid)
                     .and_then(|f| fid_to_str.get(f).copied());
-                let icon = classify_live_entity(world, eid, kind.clone(), macro_name, owner_str);
-                let type_txt = if matches!(kind, LiveObjectKind::Station) {
-                    tr.icon_role(icon)
-                } else {
-                    tr.live_kind(kind)
-                };
-                theme::pill_badge(ui, type_txt, theme::ACCENT);
+                let icon =
+                    classify_live_entity(world, universe, eid, kind.clone(), macro_name, owner_str);
+                theme::pill_badge(ui, tr.icon_role(icon), theme::ACCENT);
             }
             if world.wreck_entities.contains(&eid) {
                 theme::pill_badge(ui, tr.search_badge_wreck, theme::DANGER_RED);
@@ -1366,7 +1377,7 @@ fn render_selected_entity_card(
                         .factions
                         .get(&cid)
                         .and_then(|f| fid_to_str.get(f).copied());
-                    let cicon = classify_live_entity(world, cid, ckind, cmacro, cowner);
+                    let cicon = classify_live_entity(world, universe, cid, ckind, cmacro, cowner);
                     if selectable_object_row(ui, &clabel, "", f_col, false, Some(cicon), false) {
                         resp.entity_clicked = Some(cid);
                     }
@@ -1851,7 +1862,7 @@ fn render_wreck_scrap_section(
                 tr.panel_scrap_dismantle_tip,
             ))
         }
-        LiveObjectKind::Vault => None,
+        LiveObjectKind::Vault | LiveObjectKind::Satellite => None,
     });
 
     ui.horizontal(|ui| {

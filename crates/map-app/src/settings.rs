@@ -66,6 +66,8 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub show_3d_vaults: bool,
     #[serde(default = "default_true")]
+    pub show_3d_satellites: bool,
+    #[serde(default = "default_true")]
     pub show_3d_model_preview: bool,
 }
 
@@ -88,6 +90,7 @@ impl Default for AppSettings {
             show_3d_wrecks: true,
             show_3d_gates: true,
             show_3d_vaults: true,
+            show_3d_satellites: true,
             show_3d_model_preview: true,
         }
     }
@@ -215,6 +218,7 @@ mod tests {
         assert!(back.show_map_badges);
         assert!(back.show_3d_starfield);
         assert!(back.show_3d_vaults);
+        assert!(back.show_3d_satellites);
         assert!(back.show_3d_model_preview);
     }
 

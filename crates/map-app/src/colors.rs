@@ -553,6 +553,7 @@ fn compose_body(
     let is_station = matches!(kind, Some(LiveObjectKind::Station));
     let is_vault =
         matches!(kind, Some(LiveObjectKind::Vault)) || world.vault_state_of(eid).is_some();
+    let is_satellite = matches!(kind, Some(LiveObjectKind::Satellite));
 
     if is_station {
         let body = resolve_station_body(world, universe, eid, macro_name);
@@ -572,6 +573,18 @@ fn compose_body(
                 } else {
                     tr.vault_data.to_string()
                 }
+            }
+        });
+        if !body.is_empty() {
+            parts.push(body);
+        }
+    } else if is_satellite {
+        let body = resolve_class_name(world, universe, eid, macro_name).unwrap_or_else(|| {
+            let m = macro_name.to_ascii_lowercase();
+            if m.contains("satellite_02") || m.contains("adv") {
+                tr.live_satellite_adv.to_string()
+            } else {
+                tr.live_satellite.to_string()
             }
         });
         if !body.is_empty() {
@@ -1488,5 +1501,41 @@ mod tests {
         );
         assert_eq!(resolve_entity_label(&w, &u, 1), "Data Vault (KHM-143)");
         assert_eq!(resolve_entity_label(&w, &u, 2), "Erlking Vault (LHT-192)");
+    }
+
+    #[test]
+    fn resolve_entity_label_prettifies_satellite_macros_without_localization() {
+        use map_domain::ids::{FactionId, SectorId};
+        use map_domain::universe::Universe;
+        use map_domain::world::{LiveObjectKind, World};
+
+        let mut u = Universe::default();
+        u.faction_strings.insert("player".into(), FactionId(1));
+        let mut w = World::new();
+        w.insert_entity(
+            1,
+            "eq_arg_satellite_01_macro".into(),
+            LiveObjectKind::Satellite,
+            Some(FactionId(1)),
+            glam::Vec3::ZERO,
+            SectorId(1),
+            None,
+            Some("TYW-579".into()),
+        );
+        w.insert_entity(
+            2,
+            "eq_arg_satellite_02_macro".into(),
+            LiveObjectKind::Satellite,
+            Some(FactionId(1)),
+            glam::Vec3::ZERO,
+            SectorId(1),
+            None,
+            Some("ADV-002".into()),
+        );
+        assert_eq!(resolve_entity_label(&w, &u, 1), "Satellite (TYW-579)");
+        assert_eq!(
+            resolve_entity_label(&w, &u, 2),
+            "Advanced Satellite (ADV-002)"
+        );
     }
 }
