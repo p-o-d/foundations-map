@@ -1800,6 +1800,14 @@ impl TopBar {
                                     ui.add_space(8.0);
                                     ui.separator();
                                     ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(concat!(
+                                            "Foundations Map v",
+                                            env!("APP_VERSION")
+                                        ))
+                                        .size(11.0)
+                                        .color(theme::TEXT_SECONDARY),
+                                    );
                                     if let Some(meta) = snapshot
                                         && !meta.game_version.is_empty()
                                     {
