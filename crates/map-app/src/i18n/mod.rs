@@ -16,7 +16,22 @@
 // Wave 2A lands the core framework ahead of Wave 2B UI callsites.
 #![allow(dead_code)]
 
+mod bg;
+mod cs;
+mod de;
 mod en;
+mod es;
+mod fr;
+mod it;
+mod ja;
+mod ko;
+mod pl;
+mod pt_br;
+mod ru;
+mod tr;
+mod uk;
+mod zh_cn;
+mod zh_tw;
 
 use std::fmt::Display;
 use std::ops::Deref;
@@ -1120,22 +1135,21 @@ impl Tr {
     pub const fn for_lang(lang: UiLang) -> Self {
         let s = match lang {
             UiLang::En => &en::STRINGS,
-            // Wave 2B language modules plug in here (`de::STRINGS`, `fr::STRINGS`, etc.).
-            UiLang::De
-            | UiLang::Fr
-            | UiLang::Es
-            | UiLang::It
-            | UiLang::PtBr
-            | UiLang::Ru
-            | UiLang::Pl
-            | UiLang::Cs
-            | UiLang::Uk
-            | UiLang::Bg
-            | UiLang::Tr
-            | UiLang::ZhCn
-            | UiLang::ZhTw
-            | UiLang::Ja
-            | UiLang::Ko => &en::STRINGS,
+            UiLang::De => &de::STRINGS,
+            UiLang::Fr => &fr::STRINGS,
+            UiLang::Es => &es::STRINGS,
+            UiLang::It => &it::STRINGS,
+            UiLang::PtBr => &pt_br::STRINGS,
+            UiLang::Ru => &ru::STRINGS,
+            UiLang::Pl => &pl::STRINGS,
+            UiLang::Cs => &cs::STRINGS,
+            UiLang::Uk => &uk::STRINGS,
+            UiLang::Bg => &bg::STRINGS,
+            UiLang::Tr => &tr::STRINGS,
+            UiLang::ZhCn => &zh_cn::STRINGS,
+            UiLang::ZhTw => &zh_tw::STRINGS,
+            UiLang::Ja => &ja::STRINGS,
+            UiLang::Ko => &ko::STRINGS,
         };
         Self { lang, s }
     }
@@ -2641,5 +2655,177 @@ mod tests {
             tr.format_static_object_name("Custom Anomaly"),
             "Custom Anomaly"
         );
+    }
+
+    #[test]
+    fn every_non_english_lang_uses_distinct_localized_table() {
+        let en_fields = all_str_fields(&en::STRINGS);
+        let mut seen_tables: BTreeSet<Vec<&'static str>> = BTreeSet::new();
+
+        for &lang in UiLang::all() {
+            let tr = Tr::for_lang(lang);
+            let s = tr.s();
+            let fields = all_str_fields(s);
+            let values: Vec<&'static str> = fields.iter().map(|(_, v)| *v).collect();
+            assert!(
+                seen_tables.insert(values),
+                "{lang:?} has an identical Strings table to another locale"
+            );
+
+            if lang == UiLang::En {
+                assert_eq!(fields, en_fields);
+                continue;
+            }
+
+            assert_ne!(
+                s.settings_title,
+                en::STRINGS.settings_title,
+                "{lang:?} settings_title matches EN"
+            );
+            assert_ne!(
+                s.top_2d_map,
+                en::STRINGS.top_2d_map,
+                "{lang:?} top_2d_map matches EN"
+            );
+            assert_ne!(
+                s.top_refresh,
+                en::STRINGS.top_refresh,
+                "{lang:?} top_refresh matches EN"
+            );
+            assert_ne!(
+                s.shortcuts_title,
+                en::STRINGS.shortcuts_title,
+                "{lang:?} shortcuts_title matches EN"
+            );
+            assert_ne!(
+                s.setup_load_universe,
+                en::STRINGS.setup_load_universe,
+                "{lang:?} setup_load_universe matches EN"
+            );
+            assert_ne!(
+                s.panel_open_3d_cta,
+                en::STRINGS.panel_open_3d_cta,
+                "{lang:?} panel_open_3d_cta matches EN"
+            );
+
+            // Confirm the table is genuinely localized across the bulk of keys, not a stub.
+            let translated = en_fields
+                .iter()
+                .zip(fields.iter())
+                .filter(|((_, en_val), (_, val))| en_val != val)
+                .count();
+            let min_translated = en_fields.len() * 4 / 5;
+            assert!(
+                translated >= min_translated,
+                "{lang:?} only translated {translated}/{} fields (expected at least {min_translated})",
+                en_fields.len()
+            );
+        }
+        assert_eq!(seen_tables.len(), 16);
+    }
+
+    fn verify_locale_zero_missing_glyphs(lang: UiLang, ctx: &egui::Context) {
+        ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Panic);
+        let tr = Tr::for_lang(lang);
+        let fields = all_str_fields(tr.s());
+        let vault_keywords = tr.search_keywords_vault();
+
+        let prop = egui::FontId::proportional(13.0);
+        let mono = egui::FontId::monospace(12.0);
+        let mut missing_report: Vec<String> = Vec::new();
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.layer_painter(egui::LayerId::background());
+            let mut check_text = |field_label: &str, text: &str| {
+                for (family_name, font) in [("Proportional", &prop), ("Monospace", &mono)] {
+                    for line in text.split('\n') {
+                        if !ui.fonts_mut(|f| f.has_glyphs(font, line)) {
+                            let missing: Vec<String> = line
+                                .chars()
+                                .filter(|&c| {
+                                    !ui.fonts_mut(|f| f.has_glyphs(font, &c.to_string()))
+                                })
+                                .map(|c| format!("'{c}' (U+{:04X})", c as u32))
+                                .collect();
+                            missing_report.push(format!(
+                                "{lang:?} [{family_name}] `{field_label}` = {text:?} -> missing {missing:?}"
+                            ));
+                        }
+                    }
+                }
+            };
+
+            for &(name, val) in &fields {
+                check_text(name, val);
+            }
+            for (idx, kw) in vault_keywords.iter().enumerate() {
+                check_text(&format!("search_keywords_vault[{idx}]"), kw);
+            }
+
+            assert!(
+                missing_report.is_empty(),
+                "Missing glyphs detected for {lang:?}:\n{}",
+                missing_report.join("\n")
+            );
+
+            // Shape every string under MissingGlyphPolicy::Panic in both families.
+            for &(_, val) in &fields {
+                let _ = painter.layout_no_wrap(
+                    val.to_string(),
+                    prop.clone(),
+                    crate::theme::TEXT_PRIMARY,
+                );
+                let _ = painter.layout_no_wrap(
+                    val.to_string(),
+                    mono.clone(),
+                    crate::theme::TEXT_PRIMARY,
+                );
+            }
+            for &kw in vault_keywords {
+                let _ = painter.layout_no_wrap(
+                    kw.to_string(),
+                    prop.clone(),
+                    crate::theme::TEXT_PRIMARY,
+                );
+                let _ = painter.layout_no_wrap(
+                    kw.to_string(),
+                    mono.clone(),
+                    crate::theme::TEXT_PRIMARY,
+                );
+            }
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn all_16_locales_have_zero_missing_glyphs() {
+        let european_langs = [
+            UiLang::En,
+            UiLang::De,
+            UiLang::Fr,
+            UiLang::Es,
+            UiLang::It,
+            UiLang::PtBr,
+            UiLang::Ru,
+            UiLang::Pl,
+            UiLang::Cs,
+            UiLang::Uk,
+            UiLang::Bg,
+            UiLang::Tr,
+        ];
+        let euro_ctx = egui::Context::default();
+        crate::theme::apply_with_locale(&euro_ctx, UiLang::En.locale_id());
+        for lang in european_langs {
+            verify_locale_zero_missing_glyphs(lang, &euro_ctx);
+        }
+
+        let cjk_langs = [UiLang::ZhCn, UiLang::ZhTw, UiLang::Ja, UiLang::Ko];
+        for lang in cjk_langs {
+            if crate::theme::resolve_cjk_system_font(lang.locale_id()).is_some() {
+                let cjk_ctx = egui::Context::default();
+                crate::theme::apply_with_locale(&cjk_ctx, lang.locale_id());
+                verify_locale_zero_missing_glyphs(lang, &cjk_ctx);
+            }
+        }
     }
 }

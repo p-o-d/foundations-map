@@ -2664,8 +2664,11 @@ mod tests {
         let _ = click(&mut bar, &mut settings, de_btn_pos, &mut t);
         t += 0.05;
         let (_, popup_out2) = run_frame(&mut bar, &mut settings, vec![], t);
-        let match_pos = find_text_center(&popup_out2.shapes, "Match game language (English)")
-            .expect("Match game language option should be visible in reopened dropdown");
+        let tr_de = Tr::for_lang(UiLang::De);
+        let match_label_de = tr_de.fmt1(tr_de.settings_ui_language_match_game, "English");
+        assert_ne!(match_label_de, "Match game language (English)");
+        let match_pos = find_text_center(&popup_out2.shapes, &match_label_de)
+            .expect("German Match game language option should be visible in reopened dropdown");
         let (resp_match, _) = click(&mut bar, &mut settings, match_pos, &mut t);
 
         assert_eq!(settings.ui_locale, None);
