@@ -219,7 +219,7 @@ pub fn parse_sector_chunk_full(slice: &[u8], sector_macro: &str) -> SectorChunkR
                     "shields" => {
                         if shields_scope.is_none()
                             && let Some(top) = stack.last()
-                            && !top.kind.is_vault()
+                            && (top.kind == LiveObjectKind::Station || top.kind.is_ship())
                             && comp_depth == top.open_depth
                             && comp_stack
                                 .last()
@@ -818,6 +818,11 @@ fn pending_to_record(
             station_modules: Vec::new(),
         };
         (!hs.is_empty_for_ship()).then_some(hs)
+    } else if p.kind.is_satellite() {
+        p.hull_value.map(|hv| EntityHealthState {
+            hull_value: Some(hv),
+            ..Default::default()
+        })
     } else {
         None
     };
@@ -888,7 +893,7 @@ fn is_ship_main_shield_macro(kind: &LiveObjectKind, macro_lc: &str) -> bool {
         LiveObjectKind::ShipExtraSmall => {
             has_size_token(macro_lc, "xs") || has_size_token(macro_lc, "s")
         }
-        LiveObjectKind::Station | LiveObjectKind::Vault => false,
+        LiveObjectKind::Station | LiveObjectKind::Vault | LiveObjectKind::Satellite => false,
     }
 }
 
@@ -1567,6 +1572,8 @@ fn build_pending_with_class(
         LiveObjectKind::ShipLarge
     } else if class.eq_ignore_ascii_case("ship_xl") {
         LiveObjectKind::ShipExtraLarge
+    } else if parent_id.is_none() && class.eq_ignore_ascii_case("satellite") {
+        LiveObjectKind::Satellite
     } else if class.eq_ignore_ascii_case("datavault")
         || (parent_id.is_none()
             && class.eq_ignore_ascii_case("object")
@@ -3138,5 +3145,119 @@ mod tests {
         assert!(is_vault_macro("mod_custom_vault"));
         assert!(!is_vault_macro("eq_arg_satellite_01_macro"));
         assert!(!is_vault_macro("station_arg_factory_01_macro"));
+    }
+
+    #[test]
+    fn parses_satellites_start_empty_damaged_undamaged_zone_offset_and_skips_nested() {
+        let chunk = br#"<component class="sector" macro="cluster_01_sector001_macro" id="[0x1]">
+  <connections>
+    <connection connection="zones">
+      <component class="zone" macro="zone001_cluster_01_sector001_macro" id="[0x10]">
+        <offset><position x="50000" y="1000" z="-20000"/></offset>
+        <connections>
+          <!-- 1. Undamaged Standard Satellite (Event::Start, explicit offset + bogus shields ignored) -->
+          <connection connection="space">
+            <component class="satellite" macro="eq_arg_satellite_01_macro" connection="space" code="TYW-579" owner="player" knownto="player" id="[0x5078]">
+              <offset><position x="2500" y="500" z="3000"/></offset>
+              <shields>
+                <group value="999"/>
+              </shields>
+            </component>
+          </connection>
+
+          <!-- 2. Damaged Advanced Satellite (Event::Start, direct <hull value>, inherits zone offset) -->
+          <connection connection="space">
+            <component class="satellite" macro="eq_arg_satellite_02_macro" connection="space" code="ADV-102" owner="player" id="[0x5079]">
+              <hull value="142.5"/>
+            </component>
+          </connection>
+
+          <!-- 3. Self-closing Satellite (Event::Empty, inherits zone offset) -->
+          <connection connection="space">
+            <component class="satellite" macro="eq_arg_satellite_01_macro" connection="space" code="EMP-003" owner="argon" id="[0x507a]"/>
+          </connection>
+
+          <!-- 4. Ship carrying a nested/child satellite (nested satellite MUST be ignored) -->
+          <connection connection="ships">
+            <component class="ship_s" macro="ship_arg_s_scout_01_a_macro" code="SCT-001" owner="player" id="[0x6000]">
+              <offset><position x="1000" y="0" z="0"/></offset>
+              <connections>
+                <connection connection="space">
+                  <component class="satellite" macro="eq_arg_satellite_01_macro" code="NEST-1" owner="player" id="[0x6001]"/>
+                </connection>
+              </connections>
+            </component>
+          </connection>
+        </connections>
+      </component>
+    </connection>
+  </connections>
+</component>"#;
+
+        let out = parse_sector_chunk(chunk, "cluster_01_sector001_macro");
+        assert_eq!(
+            out.len(),
+            4,
+            "expected 3 top-level satellites + 1 ship (nested satellite ignored)"
+        );
+
+        let s1 = out.iter().find(|r| r.id == 0x5078).expect("std satellite");
+        assert_eq!(s1.kind, LiveObjectKind::Satellite);
+        assert_eq!(s1.macro_name, "eq_arg_satellite_01_macro");
+        assert_eq!(s1.code.as_deref(), Some("TYW-579"));
+        assert_eq!(s1.owner.as_deref(), Some("player"));
+        assert!(s1.parent_id.is_none());
+        assert!((s1.position - Vec3::new(52.5, 1.5, -17.0)).length() < 1e-4);
+        assert!(s1.zone_has_save_offset);
+        assert_eq!(
+            s1.zone_macro.as_deref(),
+            Some("zone001_cluster_01_sector001_macro")
+        );
+        assert!(
+            s1.health_state.is_none(),
+            "undamaged satellite must not allocate health_state"
+        );
+        assert!(s1.ship_cargo.is_none());
+        assert!(s1.vault_state.is_none());
+        assert!(s1.ship_modules.is_empty());
+
+        let s2 = out
+            .iter()
+            .find(|r| r.id == 0x5079)
+            .expect("damaged adv satellite");
+        assert_eq!(s2.kind, LiveObjectKind::Satellite);
+        assert_eq!(s2.macro_name, "eq_arg_satellite_02_macro");
+        assert!((s2.position - Vec3::new(50.0, 1.0, -20.0)).length() < 1e-4);
+        let hs2 = s2
+            .health_state
+            .as_ref()
+            .expect("damaged satellite health_state");
+        assert_eq!(hs2.hull_value, Some(142.5));
+        assert!(hs2.shield_value.is_none());
+        assert!(hs2.ship_shield_macros.is_empty());
+        assert!(hs2.station_modules.is_empty());
+        assert!(s2.ship_cargo.is_none());
+        assert!(s2.vault_state.is_none());
+
+        let s3 = out
+            .iter()
+            .find(|r| r.id == 0x507a)
+            .expect("empty-tag satellite");
+        assert_eq!(s3.kind, LiveObjectKind::Satellite);
+        assert_eq!(s3.code.as_deref(), Some("EMP-003"));
+        assert_eq!(s3.owner.as_deref(), Some("argon"));
+        assert!((s3.position - Vec3::new(50.0, 1.0, -20.0)).length() < 1e-4);
+        assert!(s3.health_state.is_none());
+        assert!(s3.ship_cargo.is_none());
+        assert!(s3.vault_state.is_none());
+
+        assert!(
+            out.iter().all(|r| r.id != 0x6001),
+            "nested child satellite must be ignored"
+        );
+        assert!(!is_ship_main_shield_macro(
+            &LiveObjectKind::Satellite,
+            "shield_arg_s_standard_01_mk1_macro"
+        ));
     }
 }

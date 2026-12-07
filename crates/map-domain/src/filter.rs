@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use crate::ids::SectorId;
 use crate::resources::{SectorResource, combine_resources};
-use crate::universe::{Universe, WarePrice};
+use crate::universe::{ShipRole, Universe, WarePrice};
 use crate::world::{DealEvaluation, EntityId, LiveObjectKind, TradeDirection, World};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +119,9 @@ pub fn matched_sectors(
                 if !world.kinds.get(&eid).is_some_and(LiveObjectKind::is_ship) {
                     continue;
                 }
+                if is_unclaimable_deployable_ship(world, universe, eid) {
+                    continue;
+                }
                 if let Some(&sector) = world.sectors.get(&eid) {
                     out.entry(sector).or_default().push(FilterHit::Entity(eid));
                 }
@@ -158,6 +161,28 @@ pub fn matched_sectors(
         }
     }
     out
+}
+
+/// Returns `true` for ownerless deployable/utility ship entities (laser towers,
+/// drones, spacesuits) that should not clutter the claimable `FreeShips` filter.
+fn is_unclaimable_deployable_ship(world: &World, universe: &Universe, eid: EntityId) -> bool {
+    let Some(name) = world.names.get(&eid) else {
+        return false;
+    };
+    let lc = name.to_ascii_lowercase();
+    if matches!(
+        universe.macro_ship_roles.get(&lc),
+        Some(ShipRole::LaserTower | ShipRole::Drone)
+    ) {
+        return true;
+    }
+    if lc.contains("lasertower") || lc.contains("laser_tower") || lc.contains("spacesuit") {
+        return true;
+    }
+    matches!(
+        world.kinds.get(&eid),
+        Some(LiveObjectKind::ShipExtraSmall | LiveObjectKind::ShipSmall)
+    ) && lc.contains("drone")
 }
 
 /// Count `(closed, opened)` vaults among `hits`.
@@ -894,5 +919,103 @@ mod tests {
 
         // No world => empty.
         assert!(matched_sectors(MapFilterMode::Vaults, &u, None).is_empty());
+    }
+
+    #[test]
+    fn satellites_and_deployables_excluded_from_free_ships_and_vaults() {
+        let mut u = uni();
+        u.faction_strings.insert("ownerless".into(), FactionId(9));
+        u.macro_ship_roles
+            .insert("mod_custom_tower_macro".into(), ShipRole::LaserTower);
+        u.macro_ship_roles
+            .insert("mod_custom_scout_bot_macro".into(), ShipRole::Drone);
+
+        let mut w = World::new();
+        // Ownerless satellite -> excluded from FreeShips and Vaults.
+        w.insert_entity(
+            10,
+            "eq_arg_satellite_01_macro".into(),
+            LiveObjectKind::Satellite,
+            Some(FactionId(9)),
+            Vec3::ZERO,
+            SectorId(1),
+            None,
+            Some("SAT-001".into()),
+        );
+        // Ownerless Mk1/Mk2 laser towers, XS/S drones, spacesuit, modded deployables -> excluded from FreeShips.
+        for (id, mac, kind) in [
+            (
+                11u64,
+                "ship_gen_xs_lasertower_01_a_macro",
+                LiveObjectKind::ShipExtraSmall,
+            ),
+            (
+                12u64,
+                "ship_gen_s_lasertower_01_a_macro",
+                LiveObjectKind::ShipSmall,
+            ),
+            (
+                13u64,
+                "ship_gen_xs_cargodrone_01_a_macro",
+                LiveObjectKind::ShipExtraSmall,
+            ),
+            (
+                14u64,
+                "ship_gen_s_fightingdrone_01_a_macro",
+                LiveObjectKind::ShipSmall,
+            ),
+            (
+                15u64,
+                "character_player_spacesuit_macro",
+                LiveObjectKind::ShipExtraSmall,
+            ),
+            (16u64, "mod_custom_tower_macro", LiveObjectKind::ShipSmall),
+            (
+                17u64,
+                "mod_custom_scout_bot_macro",
+                LiveObjectKind::ShipSmall,
+            ),
+        ] {
+            w.insert_entity(
+                id,
+                mac.into(),
+                kind,
+                Some(FactionId(9)),
+                Vec3::ZERO,
+                SectorId(1),
+                None,
+                None,
+            );
+        }
+        // Genuine ownerless claimable ships (including a modded L "drone_carrier") -> included in FreeShips.
+        w.insert_entity(
+            20,
+            "ship_arg_s_fighter_01_a_macro".into(),
+            LiveObjectKind::ShipSmall,
+            Some(FactionId(9)),
+            Vec3::ZERO,
+            SectorId(1),
+            None,
+            None,
+        );
+        w.insert_entity(
+            21,
+            "ship_mod_l_drone_carrier_macro".into(),
+            LiveObjectKind::ShipLarge,
+            Some(FactionId(9)),
+            Vec3::ZERO,
+            SectorId(1),
+            None,
+            None,
+        );
+
+        let free = matched_sectors(MapFilterMode::FreeShips, &u, Some(&w));
+        assert_eq!(
+            free[&SectorId(1)],
+            vec![FilterHit::Entity(20), FilterHit::Entity(21)]
+        );
+
+        let vaults = matched_sectors(MapFilterMode::Vaults, &u, Some(&w));
+        assert!(vaults.is_empty());
     }
 }

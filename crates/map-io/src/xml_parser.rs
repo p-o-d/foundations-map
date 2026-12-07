@@ -12,7 +12,7 @@ use map_domain::ids::{ClusterId, FactionId, ObjectId, SectorId};
 use map_domain::objects::{StaticObject, StaticObjectKind};
 use map_domain::resources::{ResourceTier, SectorResource};
 use map_domain::universe::{
-    Cluster, Connection, GateConnectionLink, GateType, Sector, StorageSpec, Universe,
+    Cluster, Connection, GateConnectionLink, GateType, Sector, ShipRole, StorageSpec, Universe,
     WareGroupMeta, WarePrice,
 };
 
@@ -307,6 +307,12 @@ fn should_load_macro_file(path: &str) -> bool {
     // skipping turrets, engines, weapons, and non-shield surface elements.
     if rel.starts_with("assets/props/surfaceelements/") {
         return rel.contains("shield");
+    }
+    // Load satellite and lasertower macros for localized names, hull stats, and ShipRole.
+    if rel.starts_with("assets/props/weaponsystems/")
+        || rel.starts_with("assets/props/weapon_systems/")
+    {
+        return rel.contains("satellite") || rel.contains("lasertower");
     }
     const SKIP_PREFIXES: &[&str] = &[
         "maps/",
@@ -987,6 +993,7 @@ pub fn parse_galaxy_from_game_with_options(
                 stats.shield_max.extend(file_stats.shield_max);
                 stats.storage.extend(file_stats.storage);
                 stats.scrap_ware.extend(file_stats.scrap_ware);
+                stats.ship_roles.extend(file_stats.ship_roles);
             }
             (ids, prods, stats)
         })
@@ -998,6 +1005,7 @@ pub fn parse_galaxy_from_game_with_options(
     let mut macro_shield_max: HashMap<String, f32> = HashMap::new();
     let mut macro_storage: HashMap<String, StorageSpec> = HashMap::new();
     let mut macro_scrap_ware: HashMap<String, String> = HashMap::new();
+    let mut macro_ship_roles: HashMap<String, ShipRole> = HashMap::new();
     for (ids, prods, stats) in per_file_parsed {
         macro_identifications.extend(ids);
         prod_module_wares.extend(prods);
@@ -1005,15 +1013,17 @@ pub fn parse_galaxy_from_game_with_options(
         macro_shield_max.extend(stats.shield_max);
         macro_storage.extend(stats.storage);
         macro_scrap_ware.extend(stats.scrap_ware);
+        macro_ship_roles.extend(stats.ship_roles);
     }
     eprintln!(
-        "[map] Macro identifications: {} ({} ms), prod modules: {}, hulls: {}, shields: {}, storages: {}",
+        "[map] Macro identifications: {} ({} ms), prod modules: {}, hulls: {}, shields: {}, storages: {}, ship_roles: {}",
         macro_identifications.len(),
         t_macro_id.elapsed().as_millis(),
         prod_module_wares.len(),
         macro_hull_max.len(),
         macro_shield_max.len(),
         macro_storage.len(),
+        macro_ship_roles.len(),
     );
 
     // 13. Factions & colors (last-wins across merged base/diff/extension layers).
@@ -1594,6 +1604,7 @@ pub fn parse_galaxy_from_game_with_options(
         available_locales,
         current_locale: locale,
         macro_identifications,
+        macro_ship_roles,
         zone_positions,
         sector_resources,
         ware_groups,
@@ -5265,5 +5276,27 @@ mod tests {
         assert_eq!(objs.len(), 1);
         assert_eq!(objs[0].6, "props_anomaly_01_macro");
         assert_eq!(objs[0].4, map_domain::objects::StaticObjectKind::Anomaly);
+    }
+
+    #[test]
+    fn should_load_macro_file_allows_satellites_and_lasertowers_under_weaponsystems() {
+        assert!(super::should_load_macro_file(
+            "assets/props/weaponsystems/standard/macros/eq_arg_satellite_01_macro.xml"
+        ));
+        assert!(super::should_load_macro_file(
+            "assets/props/weapon_systems/macros/ship_gen_xs_lasertower_01_a_macro.xml"
+        ));
+        assert!(super::should_load_macro_file(
+            "extensions/ego_dlc_terran/assets/props/weaponsystems/macros/eq_ter_satellite_02_macro.xml"
+        ));
+        assert!(!super::should_load_macro_file(
+            "assets/props/weaponsystems/standard/macros/weapon_arg_s_laser_01_mk1_macro.xml"
+        ));
+        assert!(!super::should_load_macro_file(
+            "assets/props/weapon_systems/macros/missile_dumbfire_light_mk1_macro.xml"
+        ));
+        assert!(super::should_load_macro_file(
+            "assets/units/size_l/macros/ship_arg_l_destroyer_01_a_macro.xml"
+        ));
     }
 }

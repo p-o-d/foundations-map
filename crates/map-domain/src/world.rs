@@ -40,6 +40,7 @@ pub enum LiveObjectKind {
     ShipExtraLarge,
     Station,
     Vault,
+    Satellite,
 }
 
 impl LiveObjectKind {
@@ -56,6 +57,10 @@ impl LiveObjectKind {
 
     pub fn is_vault(&self) -> bool {
         matches!(self, Self::Vault)
+    }
+
+    pub fn is_satellite(&self) -> bool {
+        matches!(self, Self::Satellite)
     }
 }
 
@@ -586,6 +591,39 @@ impl World {
                 hull_max,
                 shield_current: shield_cur,
                 shield_max,
+            });
+        }
+
+        if matches!(kind, LiveObjectKind::Satellite) {
+            let macro_lc = self.names.get(&id).map(|s| s.to_lowercase());
+            let hull_max = macro_lc
+                .as_deref()
+                .and_then(|m| universe.macro_hull_max.get(m).copied())
+                .unwrap_or(0.0);
+            let hull_current = if is_wreck {
+                0.0
+            } else if let Some(v) = state.and_then(|s| s.hull_value) {
+                if hull_max > 0.0 {
+                    v.clamp(0.0, hull_max)
+                } else {
+                    v.max(0.0)
+                }
+            } else {
+                hull_max
+            };
+            let hull_max = if hull_max <= 0.0 && hull_current > 0.0 {
+                hull_current
+            } else {
+                hull_max
+            };
+            if hull_max <= 0.0 && !is_wreck {
+                return None;
+            }
+            return Some(ResolvedHealth {
+                hull_current,
+                hull_max,
+                shield_current: 0.0,
+                shield_max: 0.0,
             });
         }
 
@@ -1770,6 +1808,121 @@ mod tests {
         assert!(w.resolve_health(77, &u).is_none());
         assert!(w.resolve_ship_cargo(77, &u).is_none());
         assert!(w.resolve_wreck_scrap(77, &u).is_empty());
+    }
+
+    #[test]
+    fn satellite_kind_helpers_hull_only_health_and_exclusions() {
+        assert!(LiveObjectKind::Satellite.is_satellite());
+        assert!(!LiveObjectKind::Satellite.is_ship());
+        assert!(!LiveObjectKind::Satellite.is_vault());
+        assert!(!LiveObjectKind::Station.is_satellite());
+        assert!(!LiveObjectKind::ShipSmall.is_satellite());
+        assert!(!LiveObjectKind::Vault.is_satellite());
+
+        let mut u = Universe::default();
+        u.macro_hull_max
+            .insert("eq_arg_satellite_01_macro".into(), 100.0);
+        u.macro_hull_max
+            .insert("eq_arg_satellite_02_macro".into(), 200.0);
+        u.macro_shield_max
+            .insert("shield_arg_s_standard_01_mk1_macro".into(), 1500.0);
+        u.macro_build_value_cr
+            .insert("eq_arg_satellite_01_macro".into(), 50_000);
+        u.ware_prices.insert(
+            "rawscrap".into(),
+            WarePrice {
+                min: 153,
+                average: 180,
+                max: 207,
+            },
+        );
+        u.macro_storage.insert(
+            "storage_fake".into(),
+            crate::universe::StorageSpec {
+                max_volume: 1000,
+                tags: "container".into(),
+            },
+        );
+
+        let mut w = World::with_capacity(8);
+        // 1. Undamaged satellite with known hull max -> 100% hull, 0 shield.
+        w.insert_entity(
+            80,
+            "eq_arg_satellite_01_macro".into(),
+            LiveObjectKind::Satellite,
+            None,
+            Vec3::ZERO,
+            sector_a(),
+            None,
+            Some("TYW-579".into()),
+        );
+        let h_undamaged = w
+            .resolve_health(80, &u)
+            .expect("undamaged satellite health");
+        assert_eq!(h_undamaged.hull_current, 100.0);
+        assert_eq!(h_undamaged.hull_max, 100.0);
+        assert_eq!(h_undamaged.shield_current, 0.0);
+        assert_eq!(h_undamaged.shield_max, 0.0);
+
+        // 2. Damaged satellite (even with bogus shield fields in health_state) -> hull-only.
+        w.insert_entity(
+            81,
+            "eq_arg_satellite_02_macro".into(),
+            LiveObjectKind::Satellite,
+            None,
+            Vec3::ZERO,
+            sector_a(),
+            None,
+            Some("ADV-001".into()),
+        );
+        w.health_states.insert(
+            81,
+            EntityHealthState {
+                hull_value: Some(75.0),
+                shield_value: Some(500.0),
+                shield_capacity_mult: 2.0,
+                ship_shield_macros: vec!["shield_arg_s_standard_01_mk1_macro".into()],
+                station_modules: vec![],
+            },
+        );
+        let h_damaged = w.resolve_health(81, &u).expect("damaged satellite health");
+        assert_eq!(h_damaged.hull_current, 75.0);
+        assert_eq!(h_damaged.hull_max, 200.0);
+        assert_eq!(h_damaged.shield_current, 0.0);
+        assert_eq!(h_damaged.shield_max, 0.0);
+
+        // 3. Undamaged satellite with unknown hull max -> None.
+        w.insert_entity(
+            82,
+            "mod_unknown_satellite_macro".into(),
+            LiveObjectKind::Satellite,
+            None,
+            Vec3::ZERO,
+            sector_a(),
+            None,
+            None,
+        );
+        assert!(w.resolve_health(82, &u).is_none());
+
+        // 4. Satellite excluded from ship cargo and wreck scrap.
+        w.ship_cargo.insert(
+            80,
+            ShipCargo {
+                storage_macros: vec!["storage_fake".into()],
+                items: vec![CargoItem {
+                    ware_id: "energycells".into(),
+                    amount: 5,
+                }],
+            },
+        );
+        w.wreck_entities.insert(80);
+        let h_wreck = w.resolve_health(80, &u).expect("wrecked satellite health");
+        assert_eq!(h_wreck.hull_current, 0.0);
+        assert_eq!(h_wreck.hull_max, 100.0);
+        assert_eq!(h_wreck.shield_current, 0.0);
+        assert_eq!(h_wreck.shield_max, 0.0);
+        assert!(w.resolve_ship_cargo(80, &u).is_none());
+        assert!(w.resolve_wreck_scrap(80, &u).is_empty());
     }
 }
 

@@ -50,6 +50,16 @@ pub struct StorageSpec {
     pub tags: String,
 }
 
+/// Authoritative ship/deployable role classification derived from X4 macro XML
+/// (`<ship type="..."/>` with fallback to `<purpose primary="..."/>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShipRole {
+    Combat,
+    NonCombat,
+    Drone,
+    LaserTower,
+}
+
 /// Authoritative endpoint metadata for a jumpgate `Connection`, linking two
 /// `(SectorId, gate_connection_name_lowercase)` endpoints to their entry in
 /// `Universe.connections`. Lets savegame gate-state deltas update connection
@@ -175,6 +185,9 @@ pub struct Universe {
     /// (e.g. "{20101,30804}"). Resolved at display time via translations.
     /// Used as a fallback when a save entity carries no per-instance name=.
     pub macro_identifications: std::collections::HashMap<String, String>,
+    /// Lowercase ship/deployable macro name → authoritative [`ShipRole`] from
+    /// macro XML (`<ship type="..."/>` / `<purpose primary="..."/>`).
+    pub macro_ship_roles: HashMap<String, ShipRole>,
     /// Lowercase zone macro → sector-relative position in metres. Object/gate
     /// offsets in zones.xml and the save are zone-relative; adding the zone's
     /// position here yields the true sector-relative position. Used by the save
@@ -727,6 +740,20 @@ mod tests {
             Some("{20101,30804}")
         );
         assert!(!u.macro_identifications.contains_key("missing"));
+    }
+
+    #[test]
+    fn macro_ship_roles_default_empty_and_round_trip() {
+        let mut u = Universe::default();
+        assert!(u.macro_ship_roles.is_empty());
+        u.macro_ship_roles.insert(
+            "ship_gen_xs_lasertower_01_a_macro".into(),
+            crate::ShipRole::LaserTower,
+        );
+        assert_eq!(
+            u.macro_ship_roles.get("ship_gen_xs_lasertower_01_a_macro"),
+            Some(&ShipRole::LaserTower)
+        );
     }
 
     #[test]

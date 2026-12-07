@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use map_domain::universe::StorageSpec;
+use map_domain::universe::{ShipRole, StorageSpec};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
@@ -163,60 +163,88 @@ pub fn parse_all_macro_production_wares(xml: &[u8]) -> HashMap<String, String> {
     out
 }
 
-/// Hull, shield, storage, and custom scrap-ware metadata extracted from one or
-/// more X4 macro definitions in a single XML pass.
+/// Hull, shield, storage, custom scrap-ware, and ship-role metadata extracted
+/// from one or more X4 macro definitions in a single XML pass.
 #[derive(Debug, Default)]
 pub struct ParsedMacroStats {
     pub hull_max: HashMap<String, f32>,
     pub shield_max: HashMap<String, f32>,
     pub storage: HashMap<String, StorageSpec>,
     pub scrap_ware: HashMap<String, String>,
+    pub ship_roles: HashMap<String, ShipRole>,
+}
+
+struct MacroStatsFrame {
+    name: String,
+    is_shieldgen: bool,
+    ship_type: Option<String>,
+    purpose_primary: Option<String>,
+}
+
+fn resolve_ship_role(ship_type: Option<&str>, purpose_primary: Option<&str>) -> Option<ShipRole> {
+    if let Some(st) = ship_type {
+        match st {
+            "lasertower" => return Some(ShipRole::LaserTower),
+            "smalldrone" | "xsdrone" | "drone" => return Some(ShipRole::Drone),
+            "transporter" | "freighter" | "courier" | "miner" | "largeminer" | "builder"
+            | "resupplier" | "scavenger" | "compactor" | "tug" | "salvager" | "scrapper"
+            | "research" | "expeditionary" | "civilian" | "supply" => {
+                return Some(ShipRole::NonCombat);
+            }
+            "destroyer" | "battleship" | "carrier" | "cruiser" | "battlecruiser"
+            | "dreadnought" | "frigate" | "corvette" | "gunboat" | "fighter" | "heavyfighter"
+            | "scout" | "interceptor" | "bomber" | "tacticalbomber" | "assaultship" => {
+                return Some(ShipRole::Combat);
+            }
+            _ => {}
+        }
+    }
+    match purpose_primary {
+        Some("fight" | "police" | "patrol") => Some(ShipRole::Combat),
+        Some(
+            "trade" | "mine" | "build" | "auxiliary" | "salvage" | "supply" | "transport"
+            | "civilian" | "explore",
+        ) => Some(ShipRole::NonCombat),
+        _ => None,
+    }
 }
 
 /// Extract `<hull max="..."/>`, `<recharge max="..."/>` (shield generators),
-/// and `<cargo max="..." tags="..."/>` (storage modules) from `<properties>`
-/// blocks across single- or multi-macro XML documents.
+/// `<cargo max="..." tags="..."/>` (storage modules), and `<ship type="..."/>` /
+/// `<purpose primary="..."/>` (ship roles) from `<properties>` blocks across
+/// single- or multi-macro XML documents.
 pub fn parse_all_macro_stats(xml: &[u8]) -> ParsedMacroStats {
     let input = xml.strip_prefix(UTF8_BOM).unwrap_or(xml);
     let mut reader = Reader::from_reader(input);
     reader.config_mut().trim_text(true);
     let mut out = ParsedMacroStats::default();
-    // (macro_name_lc, is_shieldgenerator)
-    let mut macro_stack: Vec<Option<(String, bool)>> = Vec::new();
+    let mut macro_stack: Vec<Option<MacroStatsFrame>> = Vec::new();
     let mut props_depth: u32 = 0;
     let mut buf = Vec::new();
 
     let apply_elem = |e: &BytesStart<'_>,
-                      macro_stack: &[Option<(String, bool)>],
+                      macro_stack: &mut [Option<MacroStatsFrame>],
                       props_depth: u32,
                       out: &mut ParsedMacroStats| {
         if props_depth == 0 {
             return;
         }
-        let Some((macro_name, is_shieldgen)) = macro_stack
-            .iter()
-            .rev()
-            .flatten()
-            .next()
-            .map(|(n, s)| (n.as_str(), *s))
-        else {
+        let Some(frame) = macro_stack.last_mut().and_then(Option::as_mut) else {
             return;
         };
         match e.name().as_ref() {
-            "hull" if !is_shieldgen => {
+            "hull" if !frame.is_shieldgen => {
                 if let Some(max_val) = attr_unescaped(e, "max")
                     .and_then(|s| s.trim().parse::<f32>().ok())
                     .filter(|v| v.is_finite() && *v > 0.0)
                 {
-                    out.hull_max
-                        .entry(macro_name.to_string())
-                        .or_insert(max_val);
+                    out.hull_max.entry(frame.name.clone()).or_insert(max_val);
                 }
                 if let Some(sw) = attr_unescaped(e, "scrapware")
                     .map(|s| s.trim().to_lowercase())
                     .filter(|s| !s.is_empty())
                 {
-                    out.scrap_ware.entry(macro_name.to_string()).or_insert(sw);
+                    out.scrap_ware.entry(frame.name.clone()).or_insert(sw);
                 }
             }
             "recharge" => {
@@ -224,9 +252,7 @@ pub fn parse_all_macro_stats(xml: &[u8]) -> ParsedMacroStats {
                     .and_then(|s| s.trim().parse::<f32>().ok())
                     .filter(|v| v.is_finite() && *v > 0.0)
                 {
-                    out.shield_max
-                        .entry(macro_name.to_string())
-                        .or_insert(max_val);
+                    out.shield_max.entry(frame.name.clone()).or_insert(max_val);
                 }
             }
             "cargo" => {
@@ -239,11 +265,29 @@ pub fn parse_all_macro_stats(xml: &[u8]) -> ParsedMacroStats {
                         .map(|s| s.trim().to_lowercase())
                         .unwrap_or_default();
                     out.storage
-                        .entry(macro_name.to_string())
+                        .entry(frame.name.clone())
                         .or_insert(StorageSpec {
                             max_volume: max_vol,
                             tags,
                         });
+                }
+            }
+            "ship" => {
+                if frame.ship_type.is_none()
+                    && let Some(st) = attr_unescaped(e, "type")
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                {
+                    frame.ship_type = Some(st);
+                }
+            }
+            "purpose" => {
+                if frame.purpose_primary.is_none()
+                    && let Some(pp) = attr_unescaped(e, "primary")
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                {
+                    frame.purpose_primary = Some(pp);
                 }
             }
             _ => {}
@@ -259,19 +303,31 @@ pub fn parse_all_macro_stats(xml: &[u8]) -> ParsedMacroStats {
                         .map(|s| s.to_lowercase());
                     let is_shieldgen = attr_unescaped(e, "class")
                         .is_some_and(|c| c.eq_ignore_ascii_case("shieldgenerator"));
-                    macro_stack.push(name.map(|n| (n, is_shieldgen)));
+                    macro_stack.push(name.map(|n| MacroStatsFrame {
+                        name: n,
+                        is_shieldgen,
+                        ship_type: None,
+                        purpose_primary: None,
+                    }));
                 }
                 "properties" => {
                     props_depth += 1;
                 }
-                _ => apply_elem(e, &macro_stack, props_depth, &mut out),
+                _ => apply_elem(e, &mut macro_stack, props_depth, &mut out),
             },
             Ok(Event::Empty(ref e)) => {
-                apply_elem(e, &macro_stack, props_depth, &mut out);
+                apply_elem(e, &mut macro_stack, props_depth, &mut out);
             }
             Ok(Event::End(ref e)) => match e.name().as_ref() {
                 "macro" => {
-                    macro_stack.pop();
+                    if let Some(Some(frame)) = macro_stack.pop()
+                        && let Some(role) = resolve_ship_role(
+                            frame.ship_type.as_deref(),
+                            frame.purpose_primary.as_deref(),
+                        )
+                    {
+                        out.ship_roles.entry(frame.name).or_insert(role);
+                    }
                 }
                 "properties" => {
                     props_depth = props_depth.saturating_sub(1);
@@ -534,5 +590,160 @@ mod tests {
                 .map(String::as_str),
             Some("rawkhaakscrap")
         );
+    }
+
+    #[test]
+    fn parse_all_macro_stats_extracts_ship_roles_with_precedence_in_both_tag_orders() {
+        let xml = br#"<macros>
+          <!-- ship_type before purpose: lasertower beats fight -->
+          <macro name="ship_gen_xs_lasertower_01_a_macro" class="ship_xs">
+            <properties>
+              <ship type="lasertower"/>
+              <purpose primary="fight"/>
+            </properties>
+          </macro>
+          <!-- purpose before ship_type: lasertower still beats fight -->
+          <macro name="ship_gen_s_lasertower_01_a_macro" class="ship_s">
+            <properties>
+              <purpose primary="fight"/>
+              <ship type="lasertower"/>
+            </properties>
+          </macro>
+          <!-- purpose before ship_type: resupplier beats fight -->
+          <macro name="ship_arg_xl_resupplier_01_a_macro" class="ship_xl">
+            <properties>
+              <purpose primary="fight"/>
+              <ship type="resupplier"/>
+            </properties>
+          </macro>
+          <!-- ship_type before purpose: resupplier beats fight -->
+          <macro name="ship_par_xl_resupplier_01_a_macro" class="ship_xl">
+            <properties>
+              <ship type="resupplier"/>
+              <purpose primary="fight"/>
+            </properties>
+          </macro>
+          <!-- Drones (xsdrone / smalldrone / drone) -->
+          <macro name="ship_gen_xs_cargodrone_01_a_macro" class="ship_xs">
+            <properties>
+              <ship type="xsdrone"/>
+              <purpose primary="trade"/>
+            </properties>
+          </macro>
+          <macro name="ship_gen_s_fightingdrone_01_a_macro" class="ship_s">
+            <properties>
+              <purpose primary="fight"/>
+              <ship type="smalldrone"/>
+            </properties>
+          </macro>
+          <!-- Combat & NonCombat vanilla ship types -->
+          <macro name="ship_arg_l_destroyer_01_a_macro" class="ship_l">
+            <properties>
+              <ship type="destroyer"/>
+              <purpose primary="fight"/>
+            </properties>
+          </macro>
+          <macro name="ship_arg_xl_builder_01_a_macro" class="ship_xl">
+            <properties>
+              <ship type="builder"/>
+              <purpose primary="build"/>
+            </properties>
+          </macro>
+          <macro name="ship_ter_l_miner_solid_01_a_macro" class="ship_l">
+            <properties>
+              <ship type="largeminer"/>
+              <purpose primary="mine"/>
+            </properties>
+          </macro>
+          <!-- SWI / modded custom <ship type> falls back to <purpose primary> -->
+          <macro name="ship_imp_xl_isd2_macro" class="ship_xl">
+            <properties>
+              <ship type="stardestroyer"/>
+              <purpose primary="fight"/>
+            </properties>
+          </macro>
+          <macro name="ship_reb_l_gr75_macro" class="ship_l">
+            <properties>
+              <purpose primary="trade"/>
+              <ship type="mediumtransport"/>
+            </properties>
+          </macro>
+          <!-- Purpose-only (no <ship> tag) -->
+          <macro name="ship_mod_patrol_macro" class="ship_m">
+            <properties>
+              <purpose primary="patrol"/>
+            </properties>
+          </macro>
+          <macro name="ship_mod_explore_macro" class="ship_s">
+            <properties>
+              <purpose primary="explore"/>
+            </properties>
+          </macro>
+          <!-- Satellite has hull only, no ship role -->
+          <macro name="eq_arg_satellite_01_macro" class="satellite">
+            <properties>
+              <hull max="100"/>
+            </properties>
+          </macro>
+        </macros>"#;
+
+        let stats = parse_all_macro_stats(xml);
+        assert_eq!(
+            stats.ship_roles.get("ship_gen_xs_lasertower_01_a_macro"),
+            Some(&ShipRole::LaserTower)
+        );
+        assert_eq!(
+            stats.ship_roles.get("ship_gen_s_lasertower_01_a_macro"),
+            Some(&ShipRole::LaserTower)
+        );
+        assert_eq!(
+            stats.ship_roles.get("ship_arg_xl_resupplier_01_a_macro"),
+            Some(&ShipRole::NonCombat)
+        );
+        assert_eq!(
+            stats.ship_roles.get("ship_par_xl_resupplier_01_a_macro"),
+            Some(&ShipRole::NonCombat)
+        );
+        assert_eq!(
+            stats.ship_roles.get("ship_gen_xs_cargodrone_01_a_macro"),
+            Some(&ShipRole::Drone)
+        );
+        assert_eq!(
+            stats.ship_roles.get("ship_gen_s_fightingdrone_01_a_macro"),
+            Some(&ShipRole::Drone)
+        );
+        assert_eq!(
+            stats.ship_roles.get("ship_arg_l_destroyer_01_a_macro"),
+            Some(&ShipRole::Combat)
+        );
+        assert_eq!(
+            stats.ship_roles.get("ship_arg_xl_builder_01_a_macro"),
+            Some(&ShipRole::NonCombat)
+        );
+        assert_eq!(
+            stats.ship_roles.get("ship_ter_l_miner_solid_01_a_macro"),
+            Some(&ShipRole::NonCombat)
+        );
+        assert_eq!(
+            stats.ship_roles.get("ship_imp_xl_isd2_macro"),
+            Some(&ShipRole::Combat)
+        );
+        assert_eq!(
+            stats.ship_roles.get("ship_reb_l_gr75_macro"),
+            Some(&ShipRole::NonCombat)
+        );
+        assert_eq!(
+            stats.ship_roles.get("ship_mod_patrol_macro"),
+            Some(&ShipRole::Combat)
+        );
+        assert_eq!(
+            stats.ship_roles.get("ship_mod_explore_macro"),
+            Some(&ShipRole::NonCombat)
+        );
+        assert_eq!(
+            stats.hull_max.get("eq_arg_satellite_01_macro"),
+            Some(&100.0)
+        );
+        assert!(!stats.ship_roles.contains_key("eq_arg_satellite_01_macro"));
     }
 }
