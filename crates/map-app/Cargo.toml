@@ -1,6 +1,6 @@
 [package]
 name = "map-app"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 description = "Foundations Map — Live 2D Galaxy Map & 3D Sector Holotable for X4: Foundations"
 license = "MIT"

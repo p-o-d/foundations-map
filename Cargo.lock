@@ -1366,7 +1366,7 @@ checksum = "6a027efd2ad3c4dbb4123b5c018e3efbe7f6236da7c7612f122dad030f5d2de5"
 
 [[package]]
 name = "map-app"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "bytemuck",
  "dirs",
@@ -1386,7 +1386,7 @@ dependencies = [
 
 [[package]]
 name = "map-domain"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "glam",
  "serde",
@@ -1394,7 +1394,7 @@ dependencies = [
 
 [[package]]
 name = "map-io"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "dirs",
  "flate2",
