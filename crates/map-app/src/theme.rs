@@ -275,7 +275,8 @@ pub fn deal_tier_color(tier: DealTier) -> Color32 {
     }
 }
 
-/// Short human-readable label for a trade deal tier.
+/// Short human-readable label for a trade deal tier (tests only; UI uses `Tr::deal_tier`).
+#[cfg(test)]
 pub fn deal_tier_label(tier: DealTier) -> &'static str {
     match tier {
         DealTier::Great => "Great",
@@ -1234,7 +1235,8 @@ pub fn apply_with_locale(ctx: &egui::Context, locale_id: u32) {
 }
 
 /// Apply the global Foundations Map design system to the egui context using the
-/// default (English) font configuration.
+/// default (English) font configuration (tests only; runtime uses `apply_with_locale`).
+#[cfg(test)]
 pub fn apply(ctx: &egui::Context) {
     apply_with_locale(ctx, 44);
 }

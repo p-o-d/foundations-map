@@ -7,10 +7,8 @@ use map_domain::objects::{StaticObject, StaticObjectKind};
 use map_domain::universe::{Sector, Universe};
 use map_domain::world::{EntityId, LiveObjectKind, World};
 
-use crate::renderer::atlas::{
-    IconId, SuperCategory, classify_live_entity, classify_static, live_kind_label,
-    static_kind_label,
-};
+use crate::i18n::Tr;
+use crate::renderer::atlas::{IconId, SuperCategory, classify_live_entity, classify_static};
 use crate::renderer::camera::{OrbitCamera, content_bounds};
 use crate::renderer::gpu::{
     FootInstance, GateMeshInstance, HaloInstance, PortalInstance, SceneCallback, SceneParams,
@@ -459,6 +457,7 @@ impl SectorView3D {
         universe: &Universe,
         settings: &mut AppSettings,
         model_preview: &mut crate::model_preview::ModelPreviewManager,
+        tr: Tr,
     ) -> SectorViewResponse {
         let mut close_clicked = false;
         let mut fit_all_clicked = false;
@@ -548,9 +547,9 @@ impl SectorView3D {
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
         let back_label = if vw < 480.0 {
-            "← Map"
+            tr.sector3d_back_map
         } else {
-            "← Universe"
+            tr.sector3d_back_universe
         };
         if header_ui
             .add(
@@ -563,7 +562,7 @@ impl SectorView3D {
                 .stroke(Stroke::new(1.0, theme::BORDER))
                 .corner_radius(CornerRadius::same(6)),
             )
-            .on_hover_text("Return to 2D Universe Map (Esc)")
+            .on_hover_text(tr.sector3d_back_tip)
             .clicked()
         {
             close_clicked = true;
@@ -596,7 +595,7 @@ impl SectorView3D {
             );
 
             if show_faction_pill && let Some(fid) = s.faction {
-                let f_name = crate::colors::faction_name(universe, fid);
+                let f_name = crate::colors::faction_name(universe, fid, tr);
                 let f_col = crate::colors::faction_color(universe, fid);
                 header_ui.add_space(4.0);
                 theme::pill_badge(&mut header_ui, f_name, f_col);
@@ -614,7 +613,7 @@ impl SectorView3D {
                         .corner_radius(CornerRadius::same(6))
                         .min_size(Vec2::new(26.0, 24.0)),
                     )
-                    .on_hover_text("Close 3D View (Esc)")
+                    .on_hover_text(tr.sector3d_close_tip)
                     .clicked()
                 {
                     close_clicked = true;
@@ -632,22 +631,19 @@ impl SectorView3D {
                     if vaults_opened > 0 {
                         theme::pill_badge(
                             ui,
-                            &format!("✓ {vaults_opened} opened",),
+                            &tr.fmt1(tr.sector3d_header_opened, vaults_opened),
                             theme::VAULT_OPENED,
                         );
                     }
                     if vaults_closed > 0 {
                         theme::pill_badge(
                             ui,
-                            &format!(
-                                "◆ {vaults_closed} vault{}",
-                                if vaults_closed == 1 { "" } else { "s" }
-                            ),
+                            &format!("◆ {}", tr.plural_vaults_lower(vaults_closed)),
                             theme::VAULT_CLOSED,
                         );
                     }
                     ui.label(
-                        egui::RichText::new(format!("{stations} stations · {ships} ships"))
+                        egui::RichText::new(tr.fmt2(tr.map_sector_counts, stations, ships))
                             .size(11.5)
                             .color(theme::TEXT_MUTED),
                     );
@@ -666,7 +662,7 @@ impl SectorView3D {
         let hud_left = view_rect.left() + 100.0;
         let hud_right = view_rect.right() - 14.0;
         let hud_avail_w = (hud_right - hud_left).max(0.0);
-        let hud_two_row = hud_avail_w < 600.0;
+        let hud_two_row = hud_avail_w < 660.0;
         let hud_h = if hud_two_row { 74.0 } else { 44.0 };
         let hud_area_rect = Rect::from_min_max(
             Pos2::new(hud_left, view_rect.bottom() - 12.0 - hud_h),
@@ -880,6 +876,7 @@ impl SectorView3D {
                 compass_rect,
                 hud_guard_rect,
                 prev_preview_rect,
+                tr,
             );
         }
 
@@ -917,6 +914,7 @@ impl SectorView3D {
                     target,
                     hud_guard_rect,
                     prev_preview_rect,
+                    tr,
                 )
             } else {
                 None
@@ -946,9 +944,9 @@ impl SectorView3D {
         // Subtle controls hint (top-right inside 3D viewport, responsive to width)
         if vw >= 360.0 {
             let hint = if vw >= 620.0 {
-                "L-Drag Orbit · R-Drag / WASD Pan · Scroll Zoom · Dbl-Click Empty Fit / Gate Jump"
+                tr.sector3d_controls_wide
             } else {
-                "L-Orbit · R/WASD Pan · Scroll · Dbl-Click Fit/Jump"
+                tr.sector3d_controls_compact
             };
             view_painter.text(
                 Pos2::new(view_rect.right() - 12.0, view_rect.top() + 10.0),
@@ -966,7 +964,7 @@ impl SectorView3D {
                 ui.scope_id().with("sector_3d_compass"),
                 Sense::click_and_drag(),
             )
-            .on_hover_text("3D Orientation Compass — click to align North-Up");
+            .on_hover_text(tr.sector3d_compass_tip);
         if compass_resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -1008,22 +1006,23 @@ impl SectorView3D {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             hud_btn_clicked |=
-                                draw_hud_cam_buttons(ui, camera, &mut fit_all_clicked);
+                                draw_hud_cam_buttons(ui, camera, &mut fit_all_clicked, tr);
                             ui.separator();
-                            hud_btn_clicked |= draw_hud_layer_group_a(ui, settings);
+                            hud_btn_clicked |= draw_hud_layer_group_a(ui, settings, tr);
                         });
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            hud_btn_clicked |= draw_hud_layer_group_b(ui, settings);
+                            hud_btn_clicked |= draw_hud_layer_group_b(ui, settings, tr);
                         });
                     });
                 } else {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
-                        hud_btn_clicked |= draw_hud_cam_buttons(ui, camera, &mut fit_all_clicked);
+                        hud_btn_clicked |=
+                            draw_hud_cam_buttons(ui, camera, &mut fit_all_clicked, tr);
                         ui.separator();
-                        hud_btn_clicked |= draw_hud_layer_group_a(ui, settings);
-                        hud_btn_clicked |= draw_hud_layer_group_b(ui, settings);
+                        hud_btn_clicked |= draw_hud_layer_group_a(ui, settings, tr);
+                        hud_btn_clicked |= draw_hud_layer_group_b(ui, settings, tr);
                     });
                 }
             });
@@ -1056,6 +1055,7 @@ impl SectorView3D {
                 selected_obj,
                 selected_entity,
                 model_preview,
+                tr,
             );
             self.last_preview_rect = preview_resp.rect;
             chrome_interacted |= preview_resp.interacted;
@@ -1349,24 +1349,25 @@ fn draw_hud_cam_buttons(
     ui: &mut egui::Ui,
     camera: &mut OrbitCamera,
     fit_all_clicked: &mut bool,
+    tr: Tr,
 ) -> bool {
     let mut clicked = false;
-    if hud_btn(ui, "Fit", false)
-        .on_hover_text("Frame entire sector (F or Dbl-Click empty)")
+    if hud_btn(ui, tr.map_fit, false)
+        .on_hover_text(tr.sector3d_hud_fit_tip)
         .clicked()
     {
         *fit_all_clicked = true;
         clicked = true;
     }
-    if hud_btn(ui, "Top", false)
-        .on_hover_text("Top-down tactical view (T)")
+    if hud_btn(ui, tr.sector3d_hud_top, false)
+        .on_hover_text(tr.sector3d_hud_top_tip)
         .clicked()
     {
         camera.animate_top_down();
         clicked = true;
     }
-    if hud_btn(ui, "Iso", false)
-        .on_hover_text("3D isometric overview")
+    if hud_btn(ui, tr.sector3d_hud_iso, false)
+        .on_hover_text(tr.sector3d_hud_iso_tip)
         .clicked()
     {
         camera.animate_isometric();
@@ -1375,24 +1376,24 @@ fn draw_hud_cam_buttons(
     clicked
 }
 
-fn draw_hud_layer_group_a(ui: &mut egui::Ui, settings: &mut AppSettings) -> bool {
+fn draw_hud_layer_group_a(ui: &mut egui::Ui, settings: &mut AppSettings, tr: Tr) -> bool {
     let mut clicked = false;
-    if hud_btn(ui, "Grid", settings.show_3d_grid)
-        .on_hover_text("Toggle tactical ecliptic grid & sector hex")
+    if hud_btn(ui, tr.sector3d_hud_grid, settings.show_3d_grid)
+        .on_hover_text(tr.sector3d_hud_grid_tip)
         .clicked()
     {
         settings.show_3d_grid = !settings.show_3d_grid;
         clicked = true;
     }
-    if hud_btn(ui, "Stems", settings.show_3d_stems)
-        .on_hover_text("Toggle vertical 3D elevation drop-lines")
+    if hud_btn(ui, tr.sector3d_hud_stems, settings.show_3d_stems)
+        .on_hover_text(tr.sector3d_hud_stems_tip)
         .clicked()
     {
         settings.show_3d_stems = !settings.show_3d_stems;
         clicked = true;
     }
-    if hud_btn(ui, "Gates", settings.show_3d_gates)
-        .on_hover_text("Toggle jumpgates & superhighways")
+    if hud_btn(ui, tr.sector3d_hud_gates, settings.show_3d_gates)
+        .on_hover_text(tr.sector3d_hud_gates_tip)
         .clicked()
     {
         settings.show_3d_gates = !settings.show_3d_gates;
@@ -1401,38 +1402,38 @@ fn draw_hud_layer_group_a(ui: &mut egui::Ui, settings: &mut AppSettings) -> bool
     clicked
 }
 
-fn draw_hud_layer_group_b(ui: &mut egui::Ui, settings: &mut AppSettings) -> bool {
+fn draw_hud_layer_group_b(ui: &mut egui::Ui, settings: &mut AppSettings, tr: Tr) -> bool {
     let mut clicked = false;
-    if hud_btn(ui, "Labels", settings.show_3d_gate_labels)
-        .on_hover_text("Toggle gate destination tags")
+    if hud_btn(ui, tr.sector3d_hud_labels, settings.show_3d_gate_labels)
+        .on_hover_text(tr.sector3d_hud_labels_tip)
         .clicked()
     {
         settings.show_3d_gate_labels = !settings.show_3d_gate_labels;
         clicked = true;
     }
-    if hud_btn(ui, "Stations", settings.show_3d_stations)
-        .on_hover_text("Toggle live stations")
+    if hud_btn(ui, tr.sector3d_hud_stations, settings.show_3d_stations)
+        .on_hover_text(tr.sector3d_hud_stations_tip)
         .clicked()
     {
         settings.show_3d_stations = !settings.show_3d_stations;
         clicked = true;
     }
-    if hud_btn(ui, "Ships", settings.show_3d_ships)
-        .on_hover_text("Toggle live ships")
+    if hud_btn(ui, tr.sector3d_hud_ships, settings.show_3d_ships)
+        .on_hover_text(tr.sector3d_hud_ships_tip)
         .clicked()
     {
         settings.show_3d_ships = !settings.show_3d_ships;
         clicked = true;
     }
-    if hud_btn(ui, "Wrecks", settings.show_3d_wrecks)
-        .on_hover_text("Toggle destroyed ship & station wrecks")
+    if hud_btn(ui, tr.sector3d_hud_wrecks, settings.show_3d_wrecks)
+        .on_hover_text(tr.sector3d_hud_wrecks_tip)
         .clicked()
     {
         settings.show_3d_wrecks = !settings.show_3d_wrecks;
         clicked = true;
     }
-    if hud_btn(ui, "Vaults", settings.show_3d_vaults)
-        .on_hover_text("Toggle Data & Erlking Vaults")
+    if hud_btn(ui, tr.sector3d_hud_vaults, settings.show_3d_vaults)
+        .on_hover_text(tr.sector3d_hud_vaults_tip)
         .clicked()
     {
         settings.show_3d_vaults = !settings.show_3d_vaults;
@@ -2427,25 +2428,32 @@ fn draw_hover_card(
     target: ClickedTarget,
     hud_guard_rect: Rect,
     preview_guard_rect: Option<Rect>,
+    tr: Tr,
 ) -> Option<Rect> {
     let mut lines: Vec<(String, Color32, bool)> = Vec::new();
     let anchor_pos: Option<Pos2> = match target {
         ClickedTarget::Static(obj_id) => {
             if let Some(obj) = sector.static_objects.iter().find(|o| o.id == obj_id) {
-                lines.push((obj.name.clone(), theme::TEXT_PRIMARY, true));
-                let kind_str = static_kind_label(&obj.kind);
+                lines.push((
+                    tr.format_static_object_name(&obj.name),
+                    theme::TEXT_PRIMARY,
+                    true,
+                ));
+                let kind_str = tr.static_kind(&obj.kind);
                 let elev = format!(" · Y {:+.1} km", obj.position.y);
                 lines.push((format!("{kind_str}{elev}"), theme::TEXT_SECONDARY, false));
                 if matches!(obj.kind, StaticObjectKind::Gate | StaticObjectKind::Highway) {
                     let dest = cached.gate_destinations.get(&obj.id);
                     if is_gate_inactive(obj) {
                         let status_line = dest
-                            .map(|(_, dest_name)| format!("⊘ Inactive · {dest_name}"))
-                            .unwrap_or_else(|| "⊘ Inactive Gate (Dormant)".to_string());
+                            .map(|(_, dest_name)| {
+                                tr.fmt1(tr.sector3d_hover_inactive_dest, dest_name)
+                            })
+                            .unwrap_or_else(|| tr.sector3d_hover_inactive_dormant.to_string());
                         lines.push((status_line, theme::TEXT_MUTED, false));
                     } else if let Some((_, dest_name)) = dest {
                         lines.push((
-                            format!("→ {dest_name} (Double-click to jump)"),
+                            tr.fmt1(tr.sector3d_hover_gate_jump, dest_name),
                             theme::ACCENT,
                             false,
                         ));
@@ -2458,7 +2466,8 @@ fn draw_hover_card(
         }
         ClickedTarget::Entity(eid) => {
             if let Some(world) = world {
-                let name = crate::colors::resolve_entity_label_without_code(world, universe, eid);
+                let name =
+                    crate::colors::resolve_entity_label_without_code_tr(world, universe, eid, tr);
                 if !name.is_empty() {
                     lines.push((name, theme::TEXT_PRIMARY, true));
                 }
@@ -2473,8 +2482,12 @@ fn draw_hover_card(
                 if is_vault {
                     let vs = world.vault_state_of(eid);
                     let is_opened = vs.is_some_and(|v| v.is_opened);
-                    let subtype = vs.map(|v| v.kind.label()).unwrap_or("Data Vault");
-                    let state_tag = if is_opened { "OPENED" } else { "CLOSED" };
+                    let subtype = vs.map(|v| tr.vault_kind(&v.kind)).unwrap_or(tr.vault_data);
+                    let state_tag = if is_opened {
+                        tr.vault_badge_opened
+                    } else {
+                        tr.vault_badge_closed
+                    };
                     let state_col = if is_wreck {
                         theme::DANGER_RED
                     } else if is_opened {
@@ -2492,21 +2505,13 @@ fn draw_hover_card(
                     if let Some(vs) = vs {
                         let mut details = Vec::new();
                         if vs.remaining_pickups > 0 {
-                            details.push(format!(
-                                "{} pickup{}",
-                                vs.remaining_pickups,
-                                if vs.remaining_pickups == 1 { "" } else { "s" }
-                            ));
+                            details.push(tr.plural_pickups(u64::from(vs.remaining_pickups)));
                         }
                         if vs.has_data_leak {
-                            details.push("Data leak".to_string());
+                            details.push(tr.panel_vault_field_data_leak.to_string());
                         }
                         if !vs.blueprint_ids.is_empty() {
-                            details.push(format!(
-                                "{} blueprint{}",
-                                vs.blueprint_ids.len(),
-                                if vs.blueprint_ids.len() == 1 { "" } else { "s" }
-                            ));
+                            details.push(tr.plural_blueprints(vs.blueprint_ids.len()));
                         }
                         if !details.is_empty() {
                             let detail_col = if is_opened {
@@ -2516,7 +2521,11 @@ fn draw_hover_card(
                             };
                             lines.push((details.join(" · "), detail_col, false));
                         } else if is_opened {
-                            lines.push(("Unlocked / looted".to_string(), theme::TEXT_MUTED, false));
+                            lines.push((
+                                tr.sector3d_hover_vault_looted.to_string(),
+                                theme::TEXT_MUTED,
+                                false,
+                            ));
                         }
                     }
 
@@ -2526,9 +2535,9 @@ fn draw_hover_card(
                         .map(|p| format!("Y {:+.1} km", p.y));
                     let disc_part = vs.map(|v| {
                         if v.known_to_player {
-                            "Discovered"
+                            tr.vault_discovered
                         } else {
-                            "Undiscovered"
+                            tr.vault_undiscovered
                         }
                     });
                     match (disc_part, alt_part) {
@@ -2542,18 +2551,22 @@ fn draw_hover_card(
                 } else {
                     let kind_part = if let Some(ent) = cached_ent {
                         if matches!(ent.kind, LiveObjectKind::Station) {
-                            ent.icon.role_label()
+                            tr.icon_role(ent.icon)
                         } else {
-                            live_kind_label(&ent.kind)
+                            tr.live_kind(&ent.kind)
                         }
                     } else {
                         world
                             .kinds
                             .get(&eid)
-                            .map(live_kind_label)
-                            .unwrap_or("Object")
+                            .map(|k| tr.live_kind(k))
+                            .unwrap_or(tr.fallback_object)
                     };
-                    let wreck_tag = if is_wreck { " · WRECK" } else { "" };
+                    let wreck_tag = if is_wreck {
+                        format!(" · {}", tr.search_badge_wreck)
+                    } else {
+                        String::new()
+                    };
                     let sub = if code_part.is_empty() {
                         format!("{kind_part}{wreck_tag}")
                     } else {
@@ -2570,7 +2583,7 @@ fn draw_hover_card(
                     ));
 
                     if let Some(&fid) = world.factions.get(&eid) {
-                        let f_name = crate::colors::faction_name(universe, fid);
+                        let f_name = crate::colors::faction_name(universe, fid, tr);
                         let f_color = crate::colors::faction_color(universe, fid);
                         let alt = cached_ent
                             .map(|e| e.pos)
@@ -2586,10 +2599,10 @@ fn draw_hover_card(
                     if trades > 0 || docked > 0 {
                         let mut parts = Vec::new();
                         if trades > 0 {
-                            parts.push(format!("{trades} trade offers"));
+                            parts.push(tr.plural_trade_offers(trades));
                         }
                         if docked > 0 {
-                            parts.push(format!("{docked} docked"));
+                            parts.push(tr.fmt1(tr.sector3d_hover_docked, docked));
                         }
                         lines.push((parts.join(" · "), theme::TEXT_MUTED, false));
                     }
@@ -3074,6 +3087,7 @@ fn draw_gate_overlays_2d(
     compass_rect: Rect,
     hud_guard_rect: Rect,
     preview_guard_rect: Option<Rect>,
+    tr: Tr,
 ) {
     let fov_factor = 2.0 * 30.0_f32.to_radians().tan();
     let safe_vh = view_rect.height().max(1.0);
@@ -3155,7 +3169,7 @@ fn draw_gate_overlays_2d(
             let dest = cached.gate_destinations.get(&obj.id);
             let label = if is_inactive {
                 dest.map(|(_, name)| format!("⊘ {name}"))
-                    .unwrap_or_else(|| "⊘ Inactive Gate".to_string())
+                    .unwrap_or_else(|| tr.sector3d_gate_pill_inactive.to_string())
             } else {
                 dest.map(|(_, name)| {
                     if is_superhighway {
@@ -3168,7 +3182,7 @@ fn draw_gate_overlays_2d(
                         format!("→ {name}")
                     }
                 })
-                .unwrap_or_else(|| obj.name.clone())
+                .unwrap_or_else(|| tr.format_static_object_name(&obj.name))
             };
             if !label.is_empty() && view_rect.contains(s_center) {
                 let font = FontId::proportional(10.0);
@@ -4189,6 +4203,7 @@ mod tests {
                         &universe,
                         settings,
                         preview,
+                        Tr::for_lang(crate::i18n::UiLang::En),
                     );
                 });
                 out.textures_delta.clear();

@@ -11,6 +11,7 @@ use map_domain::resources::ResourceTier;
 use map_domain::universe::{GateType, Universe};
 use map_domain::world::{LiveObjectKind, TradeDirection, World};
 
+use crate::i18n::Tr;
 use crate::settings::AppSettings;
 use crate::theme;
 
@@ -434,6 +435,7 @@ fn filter_tooltip_ui(
     universe: &Universe,
     world: Option<&World>,
     ownerless_fid: Option<FactionId>,
+    tr: Tr,
 ) {
     ui.label(
         egui::RichText::new(sector_name)
@@ -446,7 +448,8 @@ fn filter_tooltip_ui(
         match hit {
             FilterHit::Entity(eid) => {
                 let Some(world) = world else { continue };
-                let name = crate::colors::resolve_entity_label_without_code(world, universe, *eid);
+                let name =
+                    crate::colors::resolve_entity_label_without_code_tr(world, universe, *eid, tr);
                 let vault_state = world.vault_state_of(*eid);
                 let is_vault = matches!(world.kinds.get(eid), Some(LiveObjectKind::Vault))
                     || vault_state.is_some();
@@ -454,8 +457,8 @@ fn filter_tooltip_ui(
                     let is_opened = vault_state.is_some_and(|v| v.is_opened);
                     let display = if name.is_empty() {
                         vault_state
-                            .map(|v| v.kind.label().to_string())
-                            .unwrap_or_else(|| "Data Vault".to_string())
+                            .map(|v| tr.vault_kind(&v.kind).to_string())
+                            .unwrap_or_else(|| tr.vault_data.to_string())
                     } else {
                         name
                     };
@@ -468,7 +471,11 @@ fn filter_tooltip_ui(
                         );
                         theme::pill_badge(
                             ui,
-                            if is_opened { "OPENED" } else { "CLOSED" },
+                            if is_opened {
+                                tr.vault_badge_opened
+                            } else {
+                                tr.vault_badge_closed
+                            },
                             if is_opened {
                                 theme::VAULT_OPENED
                             } else {
@@ -488,21 +495,13 @@ fn filter_tooltip_ui(
                         if let Some(vs) = vault_state {
                             let mut hints = Vec::new();
                             if vs.remaining_pickups > 0 {
-                                hints.push(format!(
-                                    "{} pickup{}",
-                                    vs.remaining_pickups,
-                                    if vs.remaining_pickups == 1 { "" } else { "s" }
-                                ));
+                                hints.push(tr.plural_pickups(u64::from(vs.remaining_pickups)));
                             }
                             if vs.has_data_leak {
-                                hints.push("Data leak".to_string());
+                                hints.push(tr.panel_vault_field_data_leak.to_string());
                             }
                             if !vs.blueprint_ids.is_empty() {
-                                hints.push(format!(
-                                    "{} blueprint{}",
-                                    vs.blueprint_ids.len(),
-                                    if vs.blueprint_ids.len() == 1 { "" } else { "s" }
-                                ));
+                                hints.push(tr.plural_blueprints(vs.blueprint_ids.len()));
                             }
                             if !hints.is_empty() {
                                 if world.codes.contains_key(eid) {
@@ -542,7 +541,7 @@ fn filter_tooltip_ui(
                             && Some(*fid) != ownerless_fid
                         {
                             let f_col = crate::colors::faction_color(universe, *fid);
-                            let f_name = crate::colors::faction_name(universe, *fid);
+                            let f_name = crate::colors::faction_name(universe, *fid, tr);
                             ui.label(egui::RichText::new("·").color(theme::TEXT_FAINT));
                             ui.label(egui::RichText::new(f_name).size(11.0).color(f_col));
                         }
@@ -557,7 +556,7 @@ fn filter_tooltip_ui(
                             .size(12.0)
                             .color(theme::TEXT_PRIMARY),
                     );
-                    theme::pill_badge(ui, res.tier.label(), tier_color(res.tier));
+                    theme::pill_badge(ui, tr.resource_tier(&res.tier), tier_color(res.tier));
                     ui.label(
                         egui::RichText::new(format!("×{}", res.amount))
                             .size(11.0)
@@ -571,7 +570,7 @@ fn filter_tooltip_ui(
     if hits.len() > 12 {
         ui.separator();
         ui.label(
-            egui::RichText::new(format!("+{} more matches", hits.len() - 12))
+            egui::RichText::new(tr.fmt1(tr.map_filter_more_matches, hits.len() - 12))
                 .size(10.5)
                 .color(theme::TEXT_MUTED),
         );
@@ -585,12 +584,9 @@ fn heatmap_tooltip_ui(
     entry: Option<&SectorTradeHeatmap>,
     universe: &Universe,
     world: Option<&World>,
+    tr: Tr,
 ) {
     let ware_name = crate::colors::resolve_ware_name(universe, &heatmap.query.ware_id);
-    let (action_verb, qty_verb, qty_short) = match heatmap.query.direction {
-        TradeDirection::Sell => ("selling", "Available", "avail"),
-        TradeDirection::Buy => ("buying", "Required", "req"),
-    };
 
     ui.label(
         egui::RichText::new(sector_name)
@@ -601,8 +597,12 @@ fn heatmap_tooltip_ui(
 
     let Some(entry) = entry else {
         ui.add_space(2.0);
+        let empty_msg = match heatmap.query.direction {
+            TradeDirection::Sell => tr.fmt1(tr.map_heatmap_no_sellers, &ware_name),
+            TradeDirection::Buy => tr.fmt1(tr.map_heatmap_no_buyers, &ware_name),
+        };
         ui.label(
-            egui::RichText::new(format!("No stations {action_verb} {ware_name} here"))
+            egui::RichText::new(empty_msg)
                 .size(11.0)
                 .color(theme::TEXT_MUTED),
         );
@@ -620,7 +620,7 @@ fn heatmap_tooltip_ui(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.label(
-            egui::RichText::new(format!("Best {ware_name}:"))
+            egui::RichText::new(tr.fmt1(tr.map_heatmap_best_ware, &ware_name))
                 .size(11.5)
                 .color(theme::TEXT_SECONDARY),
         );
@@ -637,7 +637,7 @@ fn heatmap_tooltip_ui(
                     "{} · {} {}",
                     theme::format_signed_pct_tenths(ev.price_delta_pct),
                     theme::deal_tier_glyph(ev.tier),
-                    theme::deal_tier_label(ev.tier),
+                    tr.deal_tier(&ev.tier),
                 ))
                 .size(10.5)
                 .monospace()
@@ -649,8 +649,8 @@ fn heatmap_tooltip_ui(
 
     if let Some(wp) = heatmap.ware_price.filter(|wp| wp.average > 0) {
         ui.label(
-            egui::RichText::new(format!(
-                "Ref: Min {} · Avg {} · Max {} Cr",
+            egui::RichText::new(tr.fmt3(
+                tr.map_heatmap_ref_prices,
                 theme::fmt_thousands(wp.min),
                 theme::fmt_thousands(wp.average),
                 theme::fmt_thousands(wp.max),
@@ -661,26 +661,33 @@ fn heatmap_tooltip_ui(
         );
     }
 
-    let station_word = if entry.offer_count == 1 {
-        "offer"
-    } else {
-        "offers"
+    let qty_summary = match heatmap.query.direction {
+        TradeDirection::Sell => tr.fmt2(
+            tr.map_heatmap_avail_across,
+            theme::fmt_thousands(entry.total_amount.max(0) as u64),
+            tr.plural_offers(entry.offer_count),
+        ),
+        TradeDirection::Buy => tr.fmt2(
+            tr.map_heatmap_req_across,
+            theme::fmt_thousands(entry.total_amount.max(0) as u64),
+            tr.plural_offers(entry.offer_count),
+        ),
     };
     ui.label(
-        egui::RichText::new(format!(
-            "{qty_verb}: {} across {} {station_word}",
-            theme::fmt_thousands(entry.total_amount.max(0) as u64),
-            entry.offer_count,
-        ))
-        .size(10.5)
-        .color(theme::TEXT_SECONDARY),
+        egui::RichText::new(qty_summary)
+            .size(10.5)
+            .color(theme::TEXT_SECONDARY),
     );
 
     if let Some(world) = world {
         ui.separator();
         for offer in &entry.top_offers {
-            let station =
-                crate::colors::resolve_entity_label_without_code(world, universe, offer.entity_id);
+            let station = crate::colors::resolve_entity_label_without_code_tr(
+                world,
+                universe,
+                offer.entity_id,
+                tr,
+            );
             let price_rounded = (offer.price_cents as f64 / 100.0).round() as i64;
             let row_col = offer
                 .eval
@@ -695,7 +702,19 @@ fn heatmap_tooltip_ui(
                     )
                 })
                 .unwrap_or_default();
-            let sup = if offer.is_supply { " [SUP]" } else { "" };
+            let sup = if offer.is_supply {
+                format!(" [{}]", tr.panel_trade_sup)
+            } else {
+                String::new()
+            };
+            let qty_short_tpl = match heatmap.query.direction {
+                TradeDirection::Sell => tr.panel_trade_avail_short,
+                TradeDirection::Buy => tr.panel_trade_req_short,
+            };
+            let qty_txt = tr.fmt1(
+                qty_short_tpl,
+                theme::fmt_thousands(offer.amount.max(0) as u64),
+            );
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(
@@ -711,22 +730,18 @@ fn heatmap_tooltip_ui(
                         .color(row_col),
                 );
                 ui.label(
-                    egui::RichText::new(format!(
-                        "· {} {qty_short}",
-                        theme::fmt_thousands(offer.amount.max(0) as u64)
-                    ))
-                    .size(10.0)
-                    .monospace()
-                    .color(theme::TEXT_MUTED),
+                    egui::RichText::new(format!("· {qty_txt}"))
+                        .size(10.0)
+                        .monospace()
+                        .color(theme::TEXT_MUTED),
                 );
             });
         }
         if entry.offer_count > entry.top_offers.len() {
             ui.label(
-                egui::RichText::new(format!(
-                    "+{} more {station_word} in sector",
-                    entry.offer_count - entry.top_offers.len()
-                ))
+                egui::RichText::new(
+                    tr.format_more_offers_in_sector(entry.offer_count - entry.top_offers.len()),
+                )
                 .size(10.0)
                 .color(theme::TEXT_MUTED),
             );
@@ -741,6 +756,7 @@ fn normal_tooltip_ui(
     world: Option<&World>,
     player_fid: Option<FactionId>,
     is_player_here: bool,
+    tr: Tr,
 ) {
     ui.horizontal(|ui| {
         ui.label(
@@ -750,7 +766,7 @@ fn normal_tooltip_ui(
                 .color(theme::TEXT_PRIMARY),
         );
         if is_player_here {
-            theme::pill_badge(ui, "YOU", theme::PLAYER_CYAN);
+            theme::pill_badge(ui, tr.map_badge_you, theme::PLAYER_CYAN);
         }
     });
     if let Some(cid) = sector.cluster_id
@@ -766,14 +782,14 @@ fn normal_tooltip_ui(
     }
     if let Some(fid) = sector.faction {
         let f_col = crate::colors::faction_color(universe, fid);
-        let f_name = crate::colors::faction_name(universe, fid);
+        let f_name = crate::colors::faction_name(universe, fid, tr);
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("●").size(9.0).color(f_col));
             ui.label(egui::RichText::new(f_name).size(11.5).color(f_col));
         });
     } else {
         ui.label(
-            egui::RichText::new("Unclaimed Space")
+            egui::RichText::new(tr.map_unclaimed_space)
                 .size(11.0)
                 .color(theme::TEXT_MUTED),
         );
@@ -826,55 +842,53 @@ fn normal_tooltip_ui(
         }
         if stations > 0 || ships > 0 || player_assets > 0 {
             ui.add_space(2.0);
+            let counts_txt = if player_assets > 0 {
+                tr.fmt3(
+                    tr.map_sector_counts_with_player,
+                    stations,
+                    ships,
+                    player_assets,
+                )
+            } else {
+                tr.fmt2(tr.map_sector_counts, stations, ships)
+            };
             ui.label(
-                egui::RichText::new(format!(
-                    "{stations} stations · {ships} ships{}",
-                    if player_assets > 0 {
-                        format!(" · {player_assets} player")
-                    } else {
-                        String::new()
-                    }
-                ))
-                .size(11.0)
-                .color(theme::TEXT_SECONDARY),
+                egui::RichText::new(counts_txt)
+                    .size(11.0)
+                    .color(theme::TEXT_SECONDARY),
             );
         }
         if has_shipyard || has_wharf || has_trade || vaults_closed > 0 || vaults_opened > 0 {
             ui.horizontal_wrapped(|ui| {
                 if has_shipyard {
-                    theme::pill_badge(ui, "Shipyard", theme::ACCENT);
+                    theme::pill_badge(ui, tr.map_badge_shipyard, theme::ACCENT);
                 }
                 if has_wharf {
-                    theme::pill_badge(ui, "Wharf", theme::SUCCESS_GREEN);
+                    theme::pill_badge(ui, tr.map_badge_wharf, theme::SUCCESS_GREEN);
                 }
                 if has_trade {
-                    theme::pill_badge(ui, "Trade", theme::WARN_AMBER);
+                    theme::pill_badge(ui, tr.map_badge_trade, theme::WARN_AMBER);
                 }
                 if vaults_closed > 0 {
                     theme::pill_badge(
                         ui,
-                        &format!(
-                            "◆ {} Vault{}",
-                            vaults_closed,
-                            if vaults_closed == 1 { "" } else { "s" }
-                        ),
+                        &format!("◆ {}", tr.plural_vaults(vaults_closed)),
                         theme::VAULT_CLOSED,
                     );
                 }
                 if vaults_opened > 0 {
                     theme::pill_badge(
                         ui,
-                        &format!("✓ {vaults_opened} Opened"),
+                        &tr.fmt1(tr.map_badge_opened_count, vaults_opened),
                         theme::VAULT_OPENED,
                     );
                 }
                 if opened_vault_pickups > 0 {
                     theme::pill_badge(
                         ui,
-                        &format!(
-                            "{} pickup{} left",
-                            opened_vault_pickups,
-                            if opened_vault_pickups == 1 { "" } else { "s" }
+                        &tr.fmt1(
+                            tr.map_badge_pickups_left,
+                            tr.plural_pickups(u64::from(opened_vault_pickups)),
                         ),
                         theme::VAULT_CLOSED,
                     );
@@ -885,7 +899,7 @@ fn normal_tooltip_ui(
 
     ui.add_space(2.0);
     ui.label(
-        egui::RichText::new("Double-click for 3D Sector View")
+        egui::RichText::new(tr.map_dblclick_3d_hint)
             .size(10.0)
             .color(theme::TEXT_FAINT),
     );
@@ -2011,6 +2025,7 @@ impl MapView {
         filter: Option<&HashMap<SectorId, Vec<FilterHit>>>,
         trade_heatmap: Option<&TradeHeatmap>,
         settings: &AppSettings,
+        tr: Tr,
     ) -> MapViewResponse {
         let avail = ui.available_size();
         let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
@@ -2104,7 +2119,7 @@ impl MapView {
 
         // Clean empty-state onboarding when no X4 installation was detected
         if universe.sectors.is_empty() {
-            draw_empty_universe_overlay(ui, rect);
+            draw_empty_universe_overlay(ui, rect, tr);
             return MapViewResponse {
                 clicked_sector: None,
                 double_clicked_sector: None,
@@ -2722,7 +2737,15 @@ impl MapView {
                 )
                 .at_pointer()
                 .show(|ui| {
-                    heatmap_tooltip_ui(ui, &sec.name, hm, hm.sectors.get(&hid), universe, world);
+                    heatmap_tooltip_ui(
+                        ui,
+                        &sec.name,
+                        hm,
+                        hm.sectors.get(&hid),
+                        universe,
+                        world,
+                        tr,
+                    );
                 });
             } else if let Some(hits) = filter.and_then(|f| f.get(&hid)) {
                 egui::Tooltip::always_open(
@@ -2733,7 +2756,7 @@ impl MapView {
                 )
                 .at_pointer()
                 .show(|ui| {
-                    filter_tooltip_ui(ui, &sec.name, hits, universe, world, ownerless_fid);
+                    filter_tooltip_ui(ui, &sec.name, hits, universe, world, ownerless_fid, tr);
                 });
             } else if filter.is_none() {
                 egui::Tooltip::always_open(
@@ -2751,6 +2774,7 @@ impl MapView {
                         world,
                         player_faction_id,
                         player_sector == Some(hid),
+                        tr,
                     );
                 });
             }
@@ -2792,10 +2816,18 @@ impl MapView {
         if let Some(hm) = trade_heatmap {
             let ware_name = crate::colors::resolve_ware_name(universe, &hm.query.ware_id);
             let (mode_badge, mode_accent, switch_lbl) = match hm.query.direction {
-                TradeDirection::Sell => ("BUY", theme::WARN_AMBER, "⇄ Sell"),
-                TradeDirection::Buy => ("SELL", theme::SUCCESS_GREEN, "⇄ Buy"),
+                TradeDirection::Sell => (
+                    tr.map_heatmap_badge_buy,
+                    theme::WARN_AMBER,
+                    tr.map_heatmap_switch_to_sell,
+                ),
+                TradeDirection::Buy => (
+                    tr.map_heatmap_badge_sell,
+                    theme::SUCCESS_GREEN,
+                    tr.map_heatmap_switch_to_buy,
+                ),
             };
-            let banner_w = (rect.width() - 28.0).clamp(240.0, 680.0);
+            let banner_w = (rect.width() - 28.0).clamp(240.0, 740.0);
             let show_legend = banner_w >= 460.0;
             let banner_rect = Rect::from_center_size(
                 Pos2::new(rect.center().x, rect.top() + 26.0),
@@ -2816,20 +2848,15 @@ impl MapView {
                             .strong()
                             .color(theme::TEXT_PRIMARY),
                     );
-                    let sec_word = if hm.sectors.len() == 1 {
-                        "sector"
-                    } else {
-                        "sectors"
-                    };
                     let stats_txt = if let Some(best_c) = hm.best_price_cents {
                         let rounded = (best_c as f64 / 100.0).round() as i64;
-                        format!(
-                            "· {} {sec_word} · best {}",
-                            hm.sectors.len(),
-                            theme::format_credits(rounded)
+                        tr.fmt2(
+                            tr.map_heatmap_stats_best,
+                            tr.plural_sectors(hm.sectors.len()),
+                            theme::format_credits(rounded),
                         )
                     } else {
-                        "· 0 sectors".to_string()
+                        format!("· {}", tr.plural_sectors(0))
                     };
                     ui.label(
                         egui::RichText::new(stats_txt)
@@ -2841,7 +2868,7 @@ impl MapView {
                     if show_legend {
                         ui.label(egui::RichText::new("·").color(theme::TEXT_FAINT));
                         ui.label(
-                            egui::RichText::new("Poor")
+                            egui::RichText::new(tr.deal_poor)
                                 .size(9.5)
                                 .color(theme::heatmap_color(-1.0)),
                         );
@@ -2875,7 +2902,7 @@ impl MapView {
                             ui.painter().rect_filled(seg_r, cr, theme::heatmap_color(s));
                         }
                         ui.label(
-                            egui::RichText::new("Great")
+                            egui::RichText::new(tr.deal_great)
                                 .size(9.5)
                                 .color(theme::heatmap_color(1.0)),
                         );
@@ -2893,9 +2920,7 @@ impl MapView {
                             .corner_radius(CornerRadius::same(4))
                             .min_size(Vec2::new(0.0, 18.0)),
                         )
-                        .on_hover_text(
-                            "Toggle between Buying (station sells) and Selling (station buys)",
-                        )
+                        .on_hover_text(tr.map_heatmap_toggle_tip)
                         .clicked()
                     {
                         toggle_trade_heatmap_direction = true;
@@ -2904,14 +2929,16 @@ impl MapView {
                     if ui
                         .add(
                             egui::Button::new(
-                                egui::RichText::new("Clear").size(10.5).color(theme::ACCENT),
+                                egui::RichText::new(tr.map_clear)
+                                    .size(10.5)
+                                    .color(theme::ACCENT),
                             )
                             .fill(theme::ACCENT_SOFT)
                             .stroke(Stroke::new(1.0, theme::with_alpha(theme::ACCENT, 120)))
                             .corner_radius(CornerRadius::same(4))
                             .min_size(Vec2::new(0.0, 18.0)),
                         )
-                        .on_hover_text("Exit trade heat map (Esc)")
+                        .on_hover_text(tr.map_heatmap_exit_tip)
                         .clicked()
                     {
                         clear_trade_heatmap_clicked = true;
@@ -2922,9 +2949,9 @@ impl MapView {
             hud_rects.push(hud_resp.response.rect);
         } else if let Some(fmap) = filter {
             let max_w = if filter_mode == MapFilterMode::Vaults {
-                460.0
+                540.0
             } else {
-                380.0
+                480.0
             };
             let banner_w = (rect.width() - 28.0).clamp(180.0, max_w);
             let banner_rect = Rect::from_center_size(
@@ -2953,7 +2980,7 @@ impl MapView {
                                 .color(theme::VAULT_CLOSED),
                         );
                         ui.label(
-                            egui::RichText::new(format!("{total_closed} closed"))
+                            egui::RichText::new(tr.fmt1(tr.map_vault_banner_closed, total_closed))
                                 .size(11.5)
                                 .strong()
                                 .color(theme::VAULT_CLOSED),
@@ -2965,13 +2992,13 @@ impl MapView {
                                 .color(theme::VAULT_OPENED),
                         );
                         ui.label(
-                            egui::RichText::new(format!("{total_opened} opened"))
+                            egui::RichText::new(tr.fmt1(tr.map_vault_banner_opened, total_opened))
                                 .size(11.5)
                                 .strong()
                                 .color(theme::VAULT_OPENED),
                         );
                         ui.label(
-                            egui::RichText::new(format!("({} sectors)", fmap.len()))
+                            egui::RichText::new(format!("({})", tr.plural_sectors(fmap.len())))
                                 .size(11.0)
                                 .color(theme::TEXT_MUTED),
                         );
@@ -2982,20 +3009,18 @@ impl MapView {
                                 .color(theme::FILTER_MATCH),
                         );
                         ui.label(
-                            egui::RichText::new(format!(
-                                "{} filter: {} matching sectors",
-                                filter_mode.label(),
-                                fmap.len()
-                            ))
-                            .size(11.5)
-                            .strong()
-                            .color(theme::TEXT_PRIMARY),
+                            egui::RichText::new(tr.format_filter_banner(&filter_mode, fmap.len()))
+                                .size(11.5)
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
                         );
                     }
                     if ui
                         .add(
                             egui::Button::new(
-                                egui::RichText::new("Clear").size(10.5).color(theme::ACCENT),
+                                egui::RichText::new(tr.map_clear)
+                                    .size(10.5)
+                                    .color(theme::ACCENT),
                             )
                             .fill(theme::ACCENT_SOFT)
                             .stroke(Stroke::new(1.0, theme::with_alpha(theme::ACCENT, 120)))
@@ -3016,7 +3041,7 @@ impl MapView {
         let zoom_hud_rect = Rect::from_min_max(
             Pos2::new(rect.left() + 14.0, rect.bottom() - 48.0),
             Pos2::new(
-                (rect.left() + 220.0).min(rect.right() - 14.0),
+                (rect.left() + 240.0).min(rect.right() - 14.0),
                 rect.bottom() - 12.0,
             ),
         );
@@ -3035,7 +3060,7 @@ impl MapView {
                             .corner_radius(CornerRadius::same(5))
                             .min_size(Vec2::new(24.0, 22.0)),
                     )
-                    .on_hover_text("Zoom out (-)")
+                    .on_hover_text(tr.map_zoom_out_tip)
                     .clicked()
                 {
                     self.zoom_by(1.0 / 1.25);
@@ -3055,7 +3080,7 @@ impl MapView {
                             .corner_radius(CornerRadius::same(5))
                             .min_size(Vec2::new(24.0, 22.0)),
                     )
-                    .on_hover_text("Zoom in (+)")
+                    .on_hover_text(tr.map_zoom_in_tip)
                     .clicked()
                 {
                     self.zoom_by(1.25);
@@ -3065,7 +3090,7 @@ impl MapView {
                 if ui
                     .add(
                         egui::Button::new(
-                            egui::RichText::new("Fit")
+                            egui::RichText::new(tr.map_fit)
                                 .size(11.0)
                                 .color(theme::TEXT_PRIMARY),
                         )
@@ -3073,7 +3098,7 @@ impl MapView {
                         .corner_radius(CornerRadius::same(5))
                         .min_size(Vec2::new(32.0, 22.0)),
                     )
-                    .on_hover_text("Fit entire galaxy (F)")
+                    .on_hover_text(tr.map_fit_galaxy_tip)
                     .clicked()
                 {
                     self.reset_camera_fit();
@@ -3087,7 +3112,8 @@ impl MapView {
         // and hides below 480px so it never collides with the Zoom HUD).
         if rect.width() >= 480.0 {
             let full_legend = rect.width() >= 680.0;
-            let max_leg_w = if full_legend { 430.0 } else { 250.0 };
+            let max_leg_w = (if full_legend { 480.0_f32 } else { 290.0_f32 })
+                .min((rect.width() - 250.0).max(160.0));
             let leg_rect = Rect::from_min_max(
                 Pos2::new(rect.right() - max_leg_w, rect.bottom() - 48.0),
                 Pos2::new(rect.right() - 14.0, rect.bottom() - 12.0),
@@ -3102,32 +3128,36 @@ impl MapView {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(
-                        egui::RichText::new("─ Gate")
+                        egui::RichText::new(tr.map_legend_gate)
                             .size(10.5)
                             .color(theme::GATE_BLUE),
                     );
                     ui.label(egui::RichText::new("·").size(10.5).color(theme::TEXT_FAINT));
                     ui.label(
                         egui::RichText::new(if full_legend {
-                            "═ Highway"
+                            tr.map_legend_highway
                         } else {
-                            "═ Hwy"
+                            tr.map_legend_hwy_short
                         })
                         .size(10.5)
                         .color(theme::GATE_GREEN),
                     );
                     ui.label(egui::RichText::new("·").size(10.5).color(theme::TEXT_FAINT));
-                    ui.label(egui::RichText::new("› 1-Way").size(10.5).color(oneway_col));
+                    ui.label(
+                        egui::RichText::new(tr.map_legend_oneway)
+                            .size(10.5)
+                            .color(oneway_col),
+                    );
                     if full_legend {
                         ui.label(egui::RichText::new("·").size(10.5).color(theme::TEXT_FAINT));
                         ui.label(
-                            egui::RichText::new("■ Player")
+                            egui::RichText::new(tr.map_legend_player)
                                 .size(10.5)
                                 .color(theme::PLAYER_CYAN),
                         );
                         ui.label(egui::RichText::new("·").size(10.5).color(theme::TEXT_FAINT));
                         ui.label(
-                            egui::RichText::new("■ Assets")
+                            egui::RichText::new(tr.map_legend_assets)
                                 .size(10.5)
                                 .color(theme::TEXT_MUTED),
                         );
@@ -3389,7 +3419,7 @@ fn build_tactical_grid_mesh(rect: Rect, pan: Vec2, zoom: f32) -> egui::Mesh {
     mesh
 }
 
-fn draw_empty_universe_overlay(ui: &mut egui::Ui, rect: Rect) {
+fn draw_empty_universe_overlay(ui: &mut egui::Ui, rect: Rect, tr: Tr) {
     let card_rect = Rect::from_center_size(rect.center(), Vec2::new(430.0, 175.0));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(card_rect));
     theme::popover_frame()
@@ -3397,26 +3427,22 @@ fn draw_empty_universe_overlay(ui: &mut egui::Ui, rect: Rect) {
         .show(&mut child, |ui| {
             ui.vertical_centered(|ui| {
                 ui.label(
-                    egui::RichText::new("X4: Foundations Not Detected")
+                    egui::RichText::new(tr.empty_universe_title)
                         .size(16.0)
                         .strong()
                         .color(theme::TEXT_PRIMARY),
                 );
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new(
-                        "Foundations Map reads universe data directly from your local X4: Foundations installation archives (01.cat–08.cat & DLCs).",
-                    )
-                    .size(12.5)
-                    .color(theme::TEXT_SECONDARY),
+                    egui::RichText::new(tr.empty_universe_body)
+                        .size(12.5)
+                        .color(theme::TEXT_SECONDARY),
                 );
                 ui.add_space(10.0);
                 ui.label(
-                    egui::RichText::new(
-                        "Install X4 via Steam in a standard library path, then restart Foundations Map.",
-                    )
-                    .size(11.5)
-                    .color(theme::TEXT_MUTED),
+                    egui::RichText::new(tr.empty_universe_hint)
+                        .size(11.5)
+                        .color(theme::TEXT_MUTED),
                 );
             });
         });
@@ -4183,6 +4209,7 @@ mod tests {
                     Some(&filter_map),
                     None,
                     &settings,
+                    Tr::for_lang(crate::i18n::UiLang::En),
                 );
             });
         });

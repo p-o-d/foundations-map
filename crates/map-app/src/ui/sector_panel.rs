@@ -7,13 +7,12 @@ use map_domain::resources::{ResourceTier, combine_resources};
 use map_domain::universe::{GateType, Sector, Universe, WarePrice};
 use map_domain::view::ViewMode;
 use map_domain::world::{
-    DealEvaluation, DealTier, EntityId, LiveObjectKind, ResolvedHealth, ResolvedShipCargo,
-    TradeDirection, TradeOffer, World, WreckScrapEntry,
+    DealEvaluation, EntityId, LiveObjectKind, ResolvedHealth, ResolvedShipCargo, TradeDirection,
+    TradeOffer, World, WreckScrapEntry,
 };
 
-use crate::renderer::atlas::{
-    IconId, classify_live_entity, classify_static, live_kind_label, static_kind_label,
-};
+use crate::i18n::{Tr, UiLang};
+use crate::renderer::atlas::{IconId, classify_live_entity, classify_static};
 use crate::renderer::icons;
 use crate::theme;
 
@@ -38,8 +37,43 @@ struct CachedEntityRow {
     icon: IconId,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum EntityGroupKind {
+    Vaults,
+    Stations,
+    Capitals,
+    MediumShips,
+    SmallShips,
+    Wrecks,
+}
+
+impl EntityGroupKind {
+    const fn stable_id(self) -> &'static str {
+        match self {
+            Self::Vaults => "vaults",
+            Self::Stations => "stations",
+            Self::Capitals => "capitals",
+            Self::MediumShips => "medium-ships",
+            Self::SmallShips => "small-ships",
+            Self::Wrecks => "wrecks",
+        }
+    }
+
+    fn header_text(self, count: usize, tr: Tr) -> String {
+        let tpl = match self {
+            Self::Vaults => tr.panel_section_vaults,
+            Self::Stations => tr.panel_group_stations,
+            Self::Capitals => tr.panel_group_capitals,
+            Self::MediumShips => tr.panel_group_medium_ships,
+            Self::SmallShips => tr.panel_group_small_ships,
+            Self::Wrecks => tr.panel_group_wrecks,
+        };
+        tr.fmt1(tpl, count)
+    }
+}
+
 struct SectorEntityCache {
-    key: (SectorId, String, bool, u64),
+    key: (SectorId, String, bool, u64, UiLang),
     vaults: Vec<CachedEntityRow>,
     stations: Vec<CachedEntityRow>,
     capitals: Vec<CachedEntityRow>,
@@ -56,11 +90,12 @@ pub struct SectorPanel {
     player_only: bool,
     /// Tracks the last displayed sector so `list_filter` resets cleanly on sector change.
     last_sector_id: Option<SectorId>,
-    /// Cached sorted entity lists keyed by `(sector_id, filter_lc, player_only, snapshot_gen)`.
+    /// Cached sorted entity lists keyed by `(sector_id, filter_lc, player_only, snapshot_gen, ui_lang)`.
     entity_cache: Option<SectorEntityCache>,
 }
 
 impl SectorPanel {
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -69,6 +104,7 @@ impl SectorPanel {
         view_mode: &ViewMode,
         world: Option<&World>,
         snapshot_gen: u64,
+        tr: Tr,
     ) -> SectorPanelResponse {
         let mut resp = SectorPanelResponse::default();
 
@@ -84,14 +120,14 @@ impl SectorPanel {
             ui.add_space(16.0);
             ui.vertical_centered(|ui| {
                 ui.label(
-                    egui::RichText::new("No Sector Selected")
+                    egui::RichText::new(tr.panel_no_sector_title)
                         .size(14.0)
                         .strong()
                         .color(theme::TEXT_SECONDARY),
                 );
                 ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new("Click a sector on the map to inspect it.")
+                    egui::RichText::new(tr.panel_no_sector_hint)
                         .size(12.0)
                         .color(theme::TEXT_MUTED),
                 );
@@ -138,7 +174,7 @@ impl SectorPanel {
                             .corner_radius(CornerRadius::same(6))
                             .min_size(Vec2::new(24.0, 24.0)),
                         )
-                        .on_hover_text("Close inspector (Esc)")
+                        .on_hover_text(tr.panel_close_inspector_tip)
                         .clicked()
                     {
                         resp.deselect_sector_clicked = true;
@@ -146,7 +182,7 @@ impl SectorPanel {
                 } else if ui
                     .add(
                         egui::Button::new(
-                            egui::RichText::new("← Map")
+                            egui::RichText::new(tr.sector3d_back_map)
                                 .size(11.0)
                                 .color(theme::TEXT_SECONDARY),
                         )
@@ -155,7 +191,7 @@ impl SectorPanel {
                         .corner_radius(CornerRadius::same(6))
                         .min_size(Vec2::new(0.0, 24.0)),
                     )
-                    .on_hover_text("Back to 2D Universe Map (Esc)")
+                    .on_hover_text(tr.panel_back_to_map_tip)
                     .clicked()
                 {
                     resp.back_to_map_clicked = true;
@@ -167,10 +203,10 @@ impl SectorPanel {
         ui.horizontal_wrapped(|ui| {
             if let Some(fid) = sector.faction {
                 let f_color = crate::colors::faction_color(universe, fid);
-                let f_name = crate::colors::faction_name(universe, fid);
+                let f_name = crate::colors::faction_name(universe, fid, tr);
                 theme::pill_badge(ui, f_name, f_color);
             } else {
-                theme::pill_badge(ui, "Unclaimed", theme::TEXT_MUTED);
+                theme::pill_badge(ui, tr.panel_unclaimed, theme::TEXT_MUTED);
             }
         });
 
@@ -206,9 +242,10 @@ impl SectorPanel {
                         *selected_obj,
                         *selected_entity,
                         &mut resp,
+                        tr,
                     );
                 } else {
-                    show_2d_sector_dashboard(ui, sector, universe, world, &mut resp);
+                    show_2d_sector_dashboard(ui, sector, universe, world, &mut resp, tr);
                 }
             });
 
@@ -218,7 +255,7 @@ impl SectorPanel {
             let cta = ui.add_sized(
                 Vec2::new(ui.available_width(), 34.0),
                 egui::Button::new(
-                    egui::RichText::new("◈  Open 3D Sector View")
+                    egui::RichText::new(tr.panel_open_3d_cta)
                         .size(13.0)
                         .strong()
                         .color(theme::BG_VOID),
@@ -230,10 +267,7 @@ impl SectorPanel {
             if cta.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            if cta
-                .on_hover_text("Inspect sector in interactive 3D holotable (Enter)")
-                .clicked()
-            {
+            if cta.on_hover_text(tr.panel_open_3d_tip).clicked() {
                 resp.open_3d_clicked = true;
             }
         }
@@ -252,6 +286,7 @@ impl SectorPanel {
         selected_obj: Option<ObjectId>,
         selected_entity: Option<EntityId>,
         resp: &mut SectorPanelResponse,
+        tr: Tr,
     ) {
         let mut fid_to_str: HashMap<FactionId, &str> =
             HashMap::with_capacity(universe.faction_strings.len());
@@ -262,13 +297,13 @@ impl SectorPanel {
         // ── A. Pinned Selected Object / Entity Inspector Card (TOP!) ──────
         if let Some(eid) = selected_entity {
             if let Some(world) = world {
-                render_selected_entity_card(ui, eid, world, universe, &fid_to_str, resp);
+                render_selected_entity_card(ui, eid, world, universe, &fid_to_str, resp, tr);
                 ui.add_space(10.0);
             }
         } else if let Some(obj) =
             selected_obj.and_then(|id| sector.static_objects.iter().find(|o| o.id == id))
         {
-            render_selected_static_card(ui, obj, universe, resp);
+            render_selected_static_card(ui, obj, universe, resp, tr);
             ui.add_space(10.0);
         }
 
@@ -279,7 +314,7 @@ impl SectorPanel {
             let filter_w = (ui.available_width() - extra_w).max(80.0);
             let filter_out = ui.add(
                 egui::TextEdit::singleline(&mut self.list_filter)
-                    .hint_text("⌕ Filter objects…")
+                    .hint_text(tr.panel_filter_placeholder)
                     .desired_width(filter_w)
                     .margin(Margin::symmetric(7, 3)),
             );
@@ -298,19 +333,21 @@ impl SectorPanel {
                         .corner_radius(CornerRadius::same(5))
                         .min_size(Vec2::new(20.0, 22.0)),
                     )
-                    .on_hover_text("Clear filter")
+                    .on_hover_text(tr.panel_clear_filter_tip)
                     .clicked()
             {
                 self.list_filter.clear();
             }
             let p_btn = ui.add(
-                egui::Button::new(egui::RichText::new("Player").size(11.0).color(
-                    if self.player_only {
-                        theme::PLAYER_CYAN
-                    } else {
-                        theme::TEXT_MUTED
-                    },
-                ))
+                egui::Button::new(
+                    egui::RichText::new(tr.panel_player_toggle)
+                        .size(11.0)
+                        .color(if self.player_only {
+                            theme::PLAYER_CYAN
+                        } else {
+                            theme::TEXT_MUTED
+                        }),
+                )
                 .fill(if self.player_only {
                     theme::with_alpha(theme::PLAYER_CYAN, 28)
                 } else {
@@ -327,10 +364,7 @@ impl SectorPanel {
                 .corner_radius(CornerRadius::same(5))
                 .min_size(Vec2::new(52.0, 22.0)),
             );
-            if p_btn
-                .on_hover_text("Show only player-owned assets")
-                .clicked()
-            {
+            if p_btn.on_hover_text(tr.panel_player_toggle_tip).clicked() {
                 self.player_only = !self.player_only;
             }
         });
@@ -341,16 +375,26 @@ impl SectorPanel {
 
         // ── C. Static Objects ─────────────────────────────────────────────
         if !self.player_only {
-            let mut statics: Vec<&map_domain::objects::StaticObject> = sector
+            let mut statics: Vec<(&map_domain::objects::StaticObject, String)> = sector
                 .static_objects
                 .iter()
-                .filter(|o| q.is_empty() || o.name.to_lowercase().contains(&q))
+                .filter_map(|o| {
+                    let display_name = tr.format_static_object_name(&o.name);
+                    if q.is_empty()
+                        || o.name.to_lowercase().contains(&q)
+                        || display_name.to_lowercase().contains(&q)
+                    {
+                        Some((o, display_name))
+                    } else {
+                        None
+                    }
+                })
                 .collect();
-            statics.sort_by(|a, b| a.name.cmp(&b.name));
+            statics.sort_by(|a, b| a.1.cmp(&b.1));
 
             if !statics.is_empty() {
                 egui::CollapsingHeader::new(
-                    egui::RichText::new(format!("LANDMARKS & GATES ({})", statics.len()))
+                    egui::RichText::new(tr.fmt1(tr.panel_group_landmarks, statics.len()))
                         .size(11.0)
                         .strong()
                         .color(theme::TEXT_SECONDARY),
@@ -358,7 +402,7 @@ impl SectorPanel {
                 .id_salt("group-static-objects")
                 .default_open(true)
                 .show(ui, |ui| {
-                    for obj in statics {
+                    for (obj, display_name) in statics {
                         let is_sel = selected_obj == Some(obj.id);
                         let is_inactive = obj.is_inactive();
                         let accent = if is_inactive {
@@ -371,19 +415,19 @@ impl SectorPanel {
                             }
                         };
                         let badge = if is_inactive {
-                            "INACT"
+                            tr.panel_tag_inact
                         } else {
                             match obj.kind {
-                                StaticObjectKind::Gate => "GATE",
-                                StaticObjectKind::Highway => "HWY",
-                                StaticObjectKind::Anomaly => "ANOM",
-                                StaticObjectKind::ResourceZone => "RES",
-                                StaticObjectKind::Station => "STN",
+                                StaticObjectKind::Gate => tr.panel_conn_gate,
+                                StaticObjectKind::Highway => tr.panel_conn_hwy,
+                                StaticObjectKind::Anomaly => tr.panel_tag_anom,
+                                StaticObjectKind::ResourceZone => tr.panel_tag_res,
+                                StaticObjectKind::Station => tr.panel_tag_stn,
                             }
                         };
                         if selectable_object_row(
                             ui,
-                            &obj.name,
+                            &display_name,
                             badge,
                             accent,
                             is_sel,
@@ -399,7 +443,13 @@ impl SectorPanel {
 
         // ── D. Live Entities (Cached, Sorted, Virtualized via `show_rows`) ─
         if let Some(world) = world {
-            let cache_key = (sector.id, q.clone(), self.player_only, snapshot_gen);
+            let cache_key = (
+                sector.id,
+                q.clone(),
+                self.player_only,
+                snapshot_gen,
+                tr.lang(),
+            );
             let needs_rebuild = self
                 .entity_cache
                 .as_ref()
@@ -412,6 +462,11 @@ impl SectorPanel {
                 let mut smalls = Vec::new();
                 let mut wrecks = Vec::new();
 
+                let opened_tr_lc = tr.vault_badge_opened.to_lowercase();
+                let closed_tr_lc = tr.vault_badge_closed.to_lowercase();
+                let sub_opened_tr_lc = tr.search_sub_opened.to_lowercase();
+                let sub_closed_tr_lc = tr.search_sub_closed.to_lowercase();
+
                 for &eid in world.entities_in_sector(sector.id) {
                     if world.parent_of(eid).is_some() {
                         continue;
@@ -421,7 +476,7 @@ impl SectorPanel {
                     {
                         continue;
                     }
-                    let label = crate::colors::resolve_entity_label(world, universe, eid);
+                    let label = crate::colors::resolve_entity_label_tr(world, universe, eid, tr);
                     let kind = world
                         .kinds
                         .get(&eid)
@@ -431,14 +486,46 @@ impl SectorPanel {
                     let is_vault = kind.is_vault() || vault_state.is_some();
                     if !q.is_empty() {
                         let label_hit = label.to_lowercase().contains(&q);
-                        let vault_hit = is_vault
-                            && (vault_state
-                                .is_some_and(|v| v.kind.label().to_lowercase().contains(&q))
-                                || "vault".contains(&q)
-                                || (vault_state.is_some_and(|v| v.is_opened)
-                                    && "opened".contains(&q))
-                                || (!vault_state.is_some_and(|v| v.is_opened)
-                                    && "closed".contains(&q)));
+                        let is_opened = vault_state.is_some_and(|v| v.is_opened);
+                        let vault_hit = is_vault && {
+                            let vkind = vault_state
+                                .map(|v| v.kind)
+                                .unwrap_or(map_domain::world::VaultKind::DataVault);
+                            let other_kinds: &[map_domain::world::VaultKind] = match vkind {
+                                map_domain::world::VaultKind::DataVault => &[
+                                    map_domain::world::VaultKind::ErlkingVault,
+                                    map_domain::world::VaultKind::TimelinesVault,
+                                ],
+                                map_domain::world::VaultKind::ErlkingVault => &[
+                                    map_domain::world::VaultKind::DataVault,
+                                    map_domain::world::VaultKind::TimelinesVault,
+                                ],
+                                map_domain::world::VaultKind::TimelinesVault => &[
+                                    map_domain::world::VaultKind::DataVault,
+                                    map_domain::world::VaultKind::ErlkingVault,
+                                ],
+                            };
+                            vault_state.is_some_and(|v| {
+                                v.kind.label().to_lowercase().contains(&q)
+                                    || tr.vault_kind(&v.kind).to_lowercase().contains(&q)
+                            }) || "vault".contains(&q)
+                                || tr.search_keywords_vault().iter().any(|kw| {
+                                    let kw_lc = kw.to_lowercase();
+                                    let is_other_kind = other_kinds.iter().any(|ok| {
+                                        kw_lc == tr.vault_kind(ok).to_lowercase()
+                                            || kw_lc == ok.label().to_lowercase()
+                                    });
+                                    !is_other_kind && kw_lc.contains(&q)
+                                })
+                                || (is_opened
+                                    && ("opened".contains(&q)
+                                        || opened_tr_lc.contains(&q)
+                                        || sub_opened_tr_lc.contains(&q)))
+                                || (!is_opened
+                                    && ("closed".contains(&q)
+                                        || closed_tr_lc.contains(&q)
+                                        || sub_closed_tr_lc.contains(&q)))
+                        };
                         if !label_hit && !vault_hit {
                             continue;
                         }
@@ -453,9 +540,9 @@ impl SectorPanel {
                     let (f_short, f_col) = if is_vault {
                         let is_opened = vault_state.is_some_and(|v| v.is_opened);
                         if is_opened {
-                            ("OPENED".to_string(), theme::VAULT_OPENED)
+                            (tr.vault_badge_opened.to_string(), theme::VAULT_OPENED)
                         } else {
-                            ("CLOSED".to_string(), theme::VAULT_CLOSED)
+                            (tr.vault_badge_closed.to_string(), theme::VAULT_CLOSED)
                         }
                     } else {
                         let f_meta = world
@@ -528,25 +615,26 @@ impl SectorPanel {
             }
 
             if let Some(cache) = self.entity_cache.as_ref() {
-                let groups: [(&str, &[CachedEntityRow], bool, bool); 6] = [
-                    ("VAULTS", &cache.vaults, true, false),
-                    ("STATIONS", &cache.stations, true, false),
-                    ("CAPITALS", &cache.capitals, false, false),
-                    ("MEDIUM SHIPS", &cache.mediums, false, false),
-                    ("SMALL SHIPS", &cache.smalls, false, false),
-                    ("WRECKS", &cache.wrecks, false, true),
+                let groups: [(EntityGroupKind, &[CachedEntityRow], bool); 6] = [
+                    (EntityGroupKind::Vaults, &cache.vaults, true),
+                    (EntityGroupKind::Stations, &cache.stations, true),
+                    (EntityGroupKind::Capitals, &cache.capitals, false),
+                    (EntityGroupKind::MediumShips, &cache.mediums, false),
+                    (EntityGroupKind::SmallShips, &cache.smalls, false),
+                    (EntityGroupKind::Wrecks, &cache.wrecks, false),
                 ];
 
                 const VIRTUAL_ROW_H: f32 = 25.0;
                 const VIRTUAL_MAX_H: f32 = 280.0;
 
-                for (title, items, default_open, is_wreck_group) in groups {
+                for (group_kind, items, default_open) in groups {
                     if items.is_empty() {
                         continue;
                     }
+                    let is_wreck_group = group_kind == EntityGroupKind::Wrecks;
                     let header_color = if is_wreck_group {
                         theme::WRECK_SLATE
-                    } else if title == "VAULTS" {
+                    } else if group_kind == EntityGroupKind::Vaults {
                         if items.iter().any(|i| i.icon == IconId::VaultClosed) {
                             theme::VAULT_CLOSED
                         } else {
@@ -556,18 +644,18 @@ impl SectorPanel {
                         theme::TEXT_SECONDARY
                     };
                     egui::CollapsingHeader::new(
-                        egui::RichText::new(format!("{title} ({})", items.len()))
+                        egui::RichText::new(group_kind.header_text(items.len(), tr))
                             .size(11.0)
                             .strong()
                             .color(header_color),
                     )
-                    .id_salt(format!("group-{title}"))
+                    .id_salt(("group", group_kind.stable_id()))
                     .default_open(default_open || !q.is_empty())
                     .show(ui, |ui| {
                         let list_h =
                             ((items.len() as f32) * (VIRTUAL_ROW_H + 3.0)).min(VIRTUAL_MAX_H);
                         egui::ScrollArea::vertical()
-                            .id_salt(("vlist", sector.id, title))
+                            .id_salt(("vlist", sector.id, group_kind.stable_id()))
                             .max_height(list_h)
                             .auto_shrink([false, true])
                             .show_rows(ui, VIRTUAL_ROW_H, items.len(), |ui, row_range| {
@@ -599,6 +687,7 @@ fn show_2d_sector_dashboard(
     universe: &Universe,
     world: Option<&World>,
     resp: &mut SectorPanelResponse,
+    tr: Tr,
 ) {
     // ── A. Live Activity KPI Cards ────────────────────────────────────────
     if let Some(w) = world {
@@ -646,11 +735,16 @@ fn show_2d_sector_dashboard(
         }
 
         ui.columns(3, |cols| {
-            kpi_tile(&mut cols[0], "STATIONS", stations, theme::TEXT_PRIMARY);
-            kpi_tile(&mut cols[1], "SHIPS", ships, theme::TEXT_PRIMARY);
+            kpi_tile(
+                &mut cols[0],
+                tr.panel_kpi_stations,
+                stations,
+                theme::TEXT_PRIMARY,
+            );
+            kpi_tile(&mut cols[1], tr.panel_kpi_ships, ships, theme::TEXT_PRIMARY);
             kpi_tile(
                 &mut cols[2],
-                "PLAYER",
+                tr.panel_kpi_player,
                 player_assets,
                 if player_assets > 0 {
                     theme::PLAYER_CYAN
@@ -667,7 +761,8 @@ fn show_2d_sector_dashboard(
                     theme::pill_badge(
                         ui,
                         &format!(
-                            "Shipyard{}",
+                            "{}{}",
+                            tr.map_badge_shipyard,
                             if shipyards > 1 {
                                 format!(" ×{shipyards}")
                             } else {
@@ -681,7 +776,8 @@ fn show_2d_sector_dashboard(
                     theme::pill_badge(
                         ui,
                         &format!(
-                            "Wharf{}",
+                            "{}{}",
+                            tr.map_badge_wharf,
                             if wharfs > 1 {
                                 format!(" ×{wharfs}")
                             } else {
@@ -695,7 +791,8 @@ fn show_2d_sector_dashboard(
                     theme::pill_badge(
                         ui,
                         &format!(
-                            "Trade Station{}",
+                            "{}{}",
+                            tr.panel_badge_trade_station,
                             if trades > 1 {
                                 format!(" ×{trades}")
                             } else {
@@ -708,18 +805,14 @@ fn show_2d_sector_dashboard(
                 if vaults_closed > 0 {
                     theme::pill_badge(
                         ui,
-                        &format!(
-                            "◆ {} Vault{}",
-                            vaults_closed,
-                            if vaults_closed == 1 { "" } else { "s" }
-                        ),
+                        &format!("◆ {}", tr.plural_vaults(vaults_closed)),
                         theme::VAULT_CLOSED,
                     );
                 }
                 if vaults_opened > 0 {
                     theme::pill_badge(
                         ui,
-                        &format!("✓ {vaults_opened} Opened"),
+                        &tr.fmt1(tr.map_badge_opened_count, vaults_opened),
                         theme::VAULT_OPENED,
                     );
                 }
@@ -731,33 +824,33 @@ fn show_2d_sector_dashboard(
             ui.add_space(8.0);
             theme::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                theme::section_label(ui, &format!("VAULTS ({})", sector_vaults.len()));
+                theme::section_label(ui, &tr.fmt1(tr.panel_section_vaults, sector_vaults.len()));
                 ui.add_space(4.0);
                 for &(eid, is_opened) in &sector_vaults {
-                    let label = crate::colors::resolve_entity_label(w, universe, eid);
+                    let label = crate::colors::resolve_entity_label_tr(w, universe, eid, tr);
                     let remaining_pickups =
                         w.vault_state_of(eid).map_or(0, |v| v.remaining_pickups);
                     let (tag, col, icon) = if is_opened {
                         if remaining_pickups > 0 {
                             (
                                 format!(
-                                    "OPENED · {} pickup{}",
-                                    remaining_pickups,
-                                    if remaining_pickups == 1 { "" } else { "s" }
+                                    "{} · {}",
+                                    tr.vault_badge_opened,
+                                    tr.plural_pickups(u64::from(remaining_pickups)),
                                 ),
                                 theme::VAULT_CLOSED,
                                 IconId::VaultOpened,
                             )
                         } else {
                             (
-                                "OPENED".to_string(),
+                                tr.vault_badge_opened.to_string(),
                                 theme::VAULT_OPENED,
                                 IconId::VaultOpened,
                             )
                         }
                     } else {
                         (
-                            "CLOSED".to_string(),
+                            tr.vault_badge_closed.to_string(),
                             theme::VAULT_CLOSED,
                             IconId::VaultClosed,
                         )
@@ -778,7 +871,7 @@ fn show_2d_sector_dashboard(
         if !combined.is_empty() {
             theme::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                theme::section_label(ui, "NATURAL RESOURCES");
+                theme::section_label(ui, tr.panel_section_resources);
                 ui.add_space(4.0);
                 for res in &combined {
                     let ware = crate::colors::resolve_ware_name(universe, &res.ware);
@@ -801,7 +894,7 @@ fn show_2d_sector_dashboard(
                                     .monospace()
                                     .color(theme::TEXT_MUTED),
                             );
-                            theme::pill_badge(ui, res.tier.label(), tier_col);
+                            theme::pill_badge(ui, tr.resource_tier(&res.tier), tier_col);
                         });
                     });
                 }
@@ -815,12 +908,12 @@ fn show_2d_sector_dashboard(
         ui.set_width(ui.available_width());
         let rows = classify_neighbour_connections(sector.id, universe);
 
-        theme::section_label(ui, &format!("CONNECTIONS ({})", rows.len()));
+        theme::section_label(ui, &tr.fmt1(tr.panel_section_connections, rows.len()));
         ui.add_space(4.0);
 
         if rows.is_empty() {
             ui.label(
-                egui::RichText::new("No jumpgates or superhighways.")
+                egui::RichText::new(tr.panel_no_connections)
                     .size(12.0)
                     .color(theme::TEXT_MUTED),
             );
@@ -836,35 +929,35 @@ fn show_2d_sector_dashboard(
                     NeighbourConnKind::JumpgateActive => (
                         "→",
                         theme::GATE_BLUE,
-                        "GATE",
+                        tr.panel_conn_gate,
                         theme::TEXT_FAINT,
                         theme::TEXT_PRIMARY,
                     ),
                     NeighbourConnKind::JumpgateInactive => (
                         "⊘",
                         theme::WRECK_SLATE,
-                        "INACTIVE",
+                        tr.panel_conn_inactive,
                         theme::WRECK_SLATE,
                         theme::TEXT_MUTED,
                     ),
                     NeighbourConnKind::SuperhighwayBidirectional => (
                         "⇔",
                         theme::GATE_GREEN,
-                        "HWY",
+                        tr.panel_conn_hwy,
                         theme::GATE_GREEN,
                         theme::TEXT_PRIMARY,
                     ),
                     NeighbourConnKind::SuperhighwayOutbound => (
                         "⇒",
                         theme::GATE_GREEN,
-                        "HWY OUT",
+                        tr.panel_conn_hwy_out,
                         theme::GATE_GREEN,
                         theme::TEXT_PRIMARY,
                     ),
                     NeighbourConnKind::SuperhighwayInbound => (
                         "⇐",
                         theme::GATE_GREEN,
-                        "HWY IN",
+                        tr.panel_conn_hwy_in,
                         theme::GATE_GREEN,
                         theme::TEXT_PRIMARY,
                     ),
@@ -1061,6 +1154,7 @@ fn render_selected_entity_card(
     universe: &Universe,
     fid_to_str: &HashMap<FactionId, &str>,
     resp: &mut SectorPanelResponse,
+    tr: Tr,
 ) {
     theme::selected_card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1068,7 +1162,7 @@ fn render_selected_entity_card(
         // Top row: SELECTED tag + Clear button
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new("SELECTED TARGET")
+                egui::RichText::new(tr.panel_selected_target)
                     .size(10.0)
                     .strong()
                     .color(theme::SELECTION),
@@ -1083,7 +1177,7 @@ fn render_selected_entity_card(
                         .corner_radius(CornerRadius::same(4))
                         .min_size(Vec2::new(20.0, 18.0)),
                     )
-                    .on_hover_text("Clear selection (Esc)")
+                    .on_hover_text(tr.panel_clear_selection_tip)
                     .clicked()
                 {
                     resp.clear_selection_clicked = true;
@@ -1094,12 +1188,12 @@ fn render_selected_entity_card(
         // Parent back button if inspecting a docked ship
         if let Some(parent) = world.parent_of(eid) {
             let parent_label =
-                crate::colors::resolve_entity_label_without_code(world, universe, parent);
+                crate::colors::resolve_entity_label_without_code_tr(world, universe, parent, tr);
             ui.add_space(4.0);
             if ui
                 .add(
                     egui::Button::new(
-                        egui::RichText::new(format!("← Docked at {parent_label}"))
+                        egui::RichText::new(tr.fmt1(tr.panel_docked_at, &parent_label))
                             .size(11.5)
                             .color(theme::ACCENT),
                     )
@@ -1114,7 +1208,7 @@ fn render_selected_entity_card(
         }
 
         ui.add_space(4.0);
-        let name = crate::colors::resolve_entity_label_without_code(world, universe, eid);
+        let name = crate::colors::resolve_entity_label_without_code_tr(world, universe, eid, tr);
         let code = world.codes.get(&eid).map(String::as_str);
         ui.label(
             egui::RichText::new(&name)
@@ -1136,20 +1230,26 @@ fn render_selected_entity_card(
                 let is_opened = vault_state.is_some_and(|v| v.is_opened);
                 theme::pill_badge(
                     ui,
-                    if is_opened { "OPENED" } else { "CLOSED" },
+                    if is_opened {
+                        tr.vault_badge_opened
+                    } else {
+                        tr.vault_badge_closed
+                    },
                     if is_opened {
                         theme::VAULT_OPENED
                     } else {
                         theme::VAULT_CLOSED
                     },
                 );
-                let subtype = vault_state.map(|v| v.kind.label()).unwrap_or("Data Vault");
+                let subtype = vault_state
+                    .map(|v| tr.vault_kind(&v.kind))
+                    .unwrap_or(tr.vault_data);
                 theme::pill_badge(ui, subtype, theme::ACCENT);
                 if let Some(vs) = vault_state {
                     if vs.known_to_player {
-                        theme::pill_badge(ui, "Discovered", theme::SUCCESS_GREEN);
+                        theme::pill_badge(ui, tr.vault_discovered, theme::SUCCESS_GREEN);
                     } else {
-                        theme::pill_badge(ui, "Undiscovered", theme::TEXT_MUTED);
+                        theme::pill_badge(ui, tr.vault_undiscovered, theme::TEXT_MUTED);
                     }
                 }
             } else if let Some(kind) = world.kinds.get(&eid) {
@@ -1160,21 +1260,21 @@ fn render_selected_entity_card(
                     .and_then(|f| fid_to_str.get(f).copied());
                 let icon = classify_live_entity(world, eid, kind.clone(), macro_name, owner_str);
                 let type_txt = if matches!(kind, LiveObjectKind::Station) {
-                    icon.role_label()
+                    tr.icon_role(icon)
                 } else {
-                    live_kind_label(kind)
+                    tr.live_kind(kind)
                 };
                 theme::pill_badge(ui, type_txt, theme::ACCENT);
             }
             if world.wreck_entities.contains(&eid) {
-                theme::pill_badge(ui, "WRECK", theme::DANGER_RED);
+                theme::pill_badge(ui, tr.search_badge_wreck, theme::DANGER_RED);
             }
         });
 
         ui.add_space(5.0);
         if !is_vault && let Some(&fid) = world.factions.get(&eid) {
             let f_col = crate::colors::faction_color(universe, fid);
-            let f_name = crate::colors::faction_name(universe, fid);
+            let f_name = crate::colors::faction_name(universe, fid, tr);
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("●").size(9.0).color(f_col));
                 ui.label(egui::RichText::new(f_name).size(12.0).color(f_col));
@@ -1201,24 +1301,24 @@ fn render_selected_entity_card(
             ui.add_space(8.0);
             ui.separator();
             ui.add_space(4.0);
-            render_vault_status_section(ui, vault_state, universe);
+            render_vault_status_section(ui, vault_state, universe, tr);
         } else if world.wreck_entities.contains(&eid) {
             let scrap = world.resolve_wreck_scrap(eid, universe);
             ui.add_space(8.0);
             ui.separator();
             ui.add_space(4.0);
-            render_wreck_scrap_section(ui, &scrap, world.kinds.get(&eid), universe);
+            render_wreck_scrap_section(ui, &scrap, world.kinds.get(&eid), universe, tr);
         } else {
             if let Some(health) = world.resolve_health(eid, universe) {
                 ui.add_space(7.0);
-                render_health_bars(ui, health);
+                render_health_bars(ui, health, tr);
             }
 
             if let Some(cargo) = world.resolve_ship_cargo(eid, universe) {
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(4.0);
-                render_ship_cargo_section(ui, &cargo, universe);
+                render_ship_cargo_section(ui, &cargo, universe, tr);
             }
         }
 
@@ -1228,9 +1328,9 @@ fn render_selected_entity_card(
             ui.add_space(8.0);
             ui.separator();
             ui.add_space(4.0);
-            theme::section_label(ui, &format!("TRADE OFFERS ({})", offers.len()));
+            theme::section_label(ui, &tr.fmt1(tr.panel_section_trade_offers, offers.len()));
             ui.add_space(3.0);
-            render_trade_section(ui, offers, universe);
+            render_trade_section(ui, offers, universe, tr);
         }
 
         // Docked children
@@ -1240,7 +1340,7 @@ fn render_selected_entity_card(
             ui.separator();
             ui.add_space(4.0);
             egui::CollapsingHeader::new(
-                egui::RichText::new(format!("DOCKED SHIPS ({})", kids.len()))
+                egui::RichText::new(tr.fmt1(tr.panel_section_docked_ships, kids.len()))
                     .size(11.0)
                     .strong()
                     .color(theme::TEXT_SECONDARY),
@@ -1249,7 +1349,7 @@ fn render_selected_entity_card(
             .default_open(kids.len() <= 8)
             .show(ui, |ui| {
                 for &cid in kids {
-                    let clabel = crate::colors::resolve_entity_label(world, universe, cid);
+                    let clabel = crate::colors::resolve_entity_label_tr(world, universe, cid, tr);
                     let f_col = world
                         .factions
                         .get(&cid)
@@ -1281,12 +1381,13 @@ fn render_selected_static_card(
     obj: &map_domain::objects::StaticObject,
     universe: &Universe,
     resp: &mut SectorPanelResponse,
+    tr: Tr,
 ) {
     theme::selected_card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new("SELECTED OBJECT")
+                egui::RichText::new(tr.panel_selected_object)
                     .size(10.0)
                     .strong()
                     .color(theme::SELECTION),
@@ -1301,6 +1402,7 @@ fn render_selected_static_card(
                         .corner_radius(CornerRadius::same(4))
                         .min_size(Vec2::new(20.0, 18.0)),
                     )
+                    .on_hover_text(tr.panel_clear_selection_tip)
                     .clicked()
                 {
                     resp.clear_selection_clicked = true;
@@ -1310,7 +1412,7 @@ fn render_selected_static_card(
 
         ui.add_space(4.0);
         ui.label(
-            egui::RichText::new(&obj.name)
+            egui::RichText::new(tr.format_static_object_name(&obj.name))
                 .size(14.5)
                 .strong()
                 .color(theme::TEXT_PRIMARY),
@@ -1323,14 +1425,14 @@ fn render_selected_static_card(
                 StaticObjectKind::Gate => theme::GATE_BLUE,
                 _ => theme::ACCENT,
             };
-            theme::pill_badge(ui, static_kind_label(&obj.kind), kind_col);
+            theme::pill_badge(ui, tr.static_kind(&obj.kind), kind_col);
             if obj.is_inactive() {
-                theme::pill_badge(ui, "INACTIVE", theme::WRECK_SLATE);
+                theme::pill_badge(ui, tr.panel_conn_inactive, theme::WRECK_SLATE);
             }
             if let Some(f) = obj.faction {
                 theme::pill_badge(
                     ui,
-                    crate::colors::faction_name(universe, f),
+                    crate::colors::faction_name(universe, f, tr),
                     crate::colors::faction_color(universe, f),
                 );
             }
@@ -1348,9 +1450,11 @@ fn render_selected_static_card(
         );
         if let Some((pitch, yaw, roll)) = obj.rotation {
             ui.label(
-                egui::RichText::new(format!(
-                    "Pitch {:.1}°  Yaw {:.1}°  Roll {:.1}°",
-                    pitch, yaw, roll
+                egui::RichText::new(tr.fmt3(
+                    tr.panel_rotation,
+                    format!("{pitch:.1}"),
+                    format!("{yaw:.1}"),
+                    format!("{roll:.1}"),
                 ))
                 .size(10.5)
                 .monospace()
@@ -1362,12 +1466,12 @@ fn render_selected_static_card(
             for (k, v) in &obj.details {
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new(format!("{k}:"))
+                        egui::RichText::new(format!("{}:", tr.static_detail_key(k)))
                             .size(11.5)
                             .color(theme::TEXT_MUTED),
                     );
                     ui.label(
-                        egui::RichText::new(v)
+                        egui::RichText::new(tr.static_detail_value(v))
                             .size(11.5)
                             .color(theme::TEXT_SECONDARY),
                     );
@@ -1572,7 +1676,7 @@ fn render_integrity_bar(
     inner.on_hover_text(tooltip);
 }
 
-fn render_health_bars(ui: &mut egui::Ui, health: ResolvedHealth) {
+fn render_health_bars(ui: &mut egui::Ui, health: ResolvedHealth, tr: Tr) {
     // Shield bar on top (matches X4 HUD), shown when entity has shield capacity.
     if let Some(s_frac) = health.shield_fraction() {
         let pct = (s_frac * 100.0).round() as i32;
@@ -1581,12 +1685,13 @@ fn render_health_bars(ui: &mut egui::Ui, health: ResolvedHealth) {
             fmt_compact_stat(health.shield_current),
             fmt_compact_stat(health.shield_max),
         );
-        let tip = format!(
-            "Shield: {} / {} MJ ({pct}%)",
+        let tip = tr.fmt3(
+            tr.panel_shield_tip,
             theme::fmt_thousands(health.shield_current.round().max(0.0) as u64),
             theme::fmt_thousands(health.shield_max.round().max(0.0) as u64),
+            pct,
         );
-        render_integrity_bar(ui, "SHIELD", s_frac, SHIELD_BLUE, &right, &tip);
+        render_integrity_bar(ui, tr.panel_shield, s_frac, SHIELD_BLUE, &right, &tip);
         ui.add_space(5.0);
     }
 
@@ -1599,12 +1704,13 @@ fn render_health_bars(ui: &mut egui::Ui, health: ResolvedHealth) {
             fmt_compact_stat(health.hull_current),
             fmt_compact_stat(health.hull_max),
         );
-        let tip = format!(
-            "Hull: {} / {} HP ({pct}%)",
+        let tip = tr.fmt3(
+            tr.panel_hull_tip,
             theme::fmt_thousands(health.hull_current.round().max(0.0) as u64),
             theme::fmt_thousands(health.hull_max.round().max(0.0) as u64),
+            pct,
         );
-        render_integrity_bar(ui, "HULL", h_frac, col, &right, &tip);
+        render_integrity_bar(ui, tr.panel_hull, h_frac, col, &right, &tip);
     }
 }
 
@@ -1612,13 +1718,14 @@ fn render_vault_status_section(
     ui: &mut egui::Ui,
     vault_state: Option<&map_domain::world::VaultState>,
     universe: &Universe,
+    tr: Tr,
 ) {
-    theme::section_label(ui, "VAULT STATUS");
+    theme::section_label(ui, tr.panel_vault_status);
     ui.add_space(4.0);
 
     let Some(vs) = vault_state else {
         ui.label(
-            egui::RichText::new("No live vault details available")
+            egui::RichText::new(tr.panel_vault_no_details)
                 .size(11.5)
                 .color(theme::TEXT_MUTED),
         );
@@ -1657,25 +1764,25 @@ fn render_vault_status_section(
     let (state_txt, state_col) = if vs.is_opened {
         (
             if vs.has_unlocked_tag {
-                "Opened (Unlocked)"
+                tr.panel_vault_state_unlocked
             } else {
-                "Opened (Cleared)"
+                tr.panel_vault_state_cleared
             },
             theme::VAULT_OPENED,
         )
     } else {
-        ("Closed (Sealed)", theme::VAULT_CLOSED)
+        (tr.panel_vault_state_sealed, theme::VAULT_CLOSED)
     };
-    kv_row(ui, "State", state_txt, state_col);
+    kv_row(ui, tr.panel_vault_field_state, state_txt, state_col);
 
     let pickups_txt = if vs.remaining_pickups == 0 {
-        "None".to_string()
+        tr.panel_vault_pickups_none.to_string()
     } else {
-        format!("{} remaining", vs.remaining_pickups)
+        tr.fmt1(tr.panel_vault_pickups_remaining, vs.remaining_pickups)
     };
     kv_row(
         ui,
-        "Pickups",
+        tr.panel_vault_field_pickups,
         &pickups_txt,
         if vs.remaining_pickups > 0 {
             theme::VAULT_CLOSED
@@ -1686,11 +1793,11 @@ fn render_vault_status_section(
 
     kv_row(
         ui,
-        "Data leak",
+        tr.panel_vault_field_data_leak,
         if vs.has_data_leak {
-            "Active"
+            tr.panel_vault_leak_active
         } else {
-            "Cleared"
+            tr.panel_vault_leak_cleared
         },
         if vs.has_data_leak {
             theme::ACCENT
@@ -1702,7 +1809,7 @@ fn render_vault_status_section(
     if !vs.blueprint_ids.is_empty() {
         ui.add_space(5.0);
         ui.label(
-            egui::RichText::new(format!("BLUEPRINTS ({})", vs.blueprint_ids.len()))
+            egui::RichText::new(tr.fmt1(tr.panel_vault_blueprints, vs.blueprint_ids.len()))
                 .size(10.0)
                 .strong()
                 .color(theme::TEXT_MUTED),
@@ -1727,27 +1834,28 @@ fn render_wreck_scrap_section(
     scrap: &[WreckScrapEntry],
     kind: Option<&LiveObjectKind>,
     universe: &Universe,
+    tr: Tr,
 ) {
     let salvage_mode = kind.and_then(|k| match k {
         LiveObjectKind::ShipExtraSmall | LiveObjectKind::ShipSmall | LiveObjectKind::ShipMedium => {
             Some((
-                "TOWABLE",
+                tr.panel_scrap_towable,
                 theme::SUCCESS_GREEN,
-                "Small/Medium wreck — can be towed directly by a Manticore tug.",
+                tr.panel_scrap_towable_tip,
             ))
         }
         LiveObjectKind::ShipLarge | LiveObjectKind::ShipExtraLarge | LiveObjectKind::Station => {
             Some((
-                "DISMANTLE",
+                tr.panel_scrap_dismantle,
                 theme::WARN_AMBER,
-                "Capital/Station wreck — break into Scrap Cubes with a Teuta compactor first.",
+                tr.panel_scrap_dismantle_tip,
             ))
         }
         LiveObjectKind::Vault => None,
     });
 
     ui.horizontal(|ui| {
-        theme::section_label(ui, "SCRAP");
+        theme::section_label(ui, tr.panel_section_scrap);
         if let Some((badge, color, tip)) = salvage_mode
             && !scrap.is_empty()
         {
@@ -1764,7 +1872,7 @@ fn render_wreck_scrap_section(
 
     if scrap.is_empty() {
         ui.label(
-            egui::RichText::new("No salvageable scrap")
+            egui::RichText::new(tr.panel_scrap_none)
                 .size(11.0)
                 .italics()
                 .color(theme::TEXT_MUTED),
@@ -1847,36 +1955,42 @@ fn render_wreck_scrap_section(
                 let total_cr = (entry.amount as u128).saturating_mul(wp.average as u128);
                 let total_cr_i64 = total_cr.min(i64::MAX as u128) as i64;
                 format!(
-                    "\nEst. value (avg): {}",
-                    theme::format_credits(total_cr_i64)
+                    "\n{}",
+                    tr.fmt1(tr.panel_est_value_avg, theme::format_credits(total_cr_i64))
                 )
             })
             .unwrap_or_default();
         let method_line = salvage_mode
             .map(|(_, _, tip)| format!("\n{tip}"))
             .unwrap_or_default();
-        hover_resp.on_hover_text(format!(
-            "{ware_name}\nAmount: {} units\nVolume: {} m³{avg_val}{method_line}",
+        let body = tr.fmt2(
+            tr.panel_scrap_hover_body,
             theme::fmt_thousands(entry.amount),
             theme::fmt_thousands(total_vol),
-        ));
+        );
+        hover_resp.on_hover_text(format!("{ware_name}\n{body}{avg_val}{method_line}"));
     }
 }
 
-fn render_ship_cargo_section(ui: &mut egui::Ui, cargo: &ResolvedShipCargo, universe: &Universe) {
+fn render_ship_cargo_section(
+    ui: &mut egui::Ui,
+    cargo: &ResolvedShipCargo,
+    universe: &Universe,
+    tr: Tr,
+) {
     ui.horizontal(|ui| {
         theme::section_label(
             ui,
             &if cargo.items.is_empty() {
-                "CARGO".to_string()
+                tr.panel_section_cargo.to_string()
             } else {
-                format!("CARGO ({})", cargo.items.len())
+                tr.fmt1(tr.panel_section_cargo_count, cargo.items.len())
             },
         );
-        if !cargo.storage_labels.is_empty() {
+        if !cargo.storage_classes.is_empty() {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                for lbl in cargo.storage_labels.iter().rev() {
-                    theme::pill_badge(ui, lbl, theme::TEXT_SECONDARY);
+                for sc in cargo.storage_classes.iter().rev() {
+                    theme::pill_badge(ui, tr.storage_class(*sc), theme::TEXT_SECONDARY);
                 }
             });
         }
@@ -1896,10 +2010,11 @@ fn render_ship_cargo_section(ui: &mut egui::Ui, cargo: &ResolvedShipCargo, unive
             theme::fmt_thousands(cargo.max_volume),
         );
         let right = format!("{pct}%");
-        let tip = format!(
-            "Cargo space used: {} / {} m³ ({pct}%)",
+        let tip = tr.fmt3(
+            tr.panel_cargo_space_tip,
             theme::fmt_thousands(cargo.used_volume),
             theme::fmt_thousands(cargo.max_volume),
+            pct,
         );
         render_integrity_bar(ui, &label, fill, bar_col, &right, &tip);
         ui.add_space(5.0);
@@ -1907,7 +2022,7 @@ fn render_ship_cargo_section(ui: &mut egui::Ui, cargo: &ResolvedShipCargo, unive
 
     if cargo.items.is_empty() {
         ui.label(
-            egui::RichText::new("Cargo hold empty")
+            egui::RichText::new(tr.panel_cargo_empty)
                 .size(11.0)
                 .italics()
                 .color(theme::TEXT_MUTED),
@@ -2013,17 +2128,18 @@ fn render_ship_cargo_section(ui: &mut egui::Ui, cargo: &ResolvedShipCargo, unive
                 let total_cr = (item.amount as u128).saturating_mul(wp.average as u128);
                 let total_cr_i64 = total_cr.min(i64::MAX as u128) as i64;
                 format!(
-                    "\nEst. value (avg): {}",
-                    theme::format_credits(total_cr_i64)
+                    "\n{}",
+                    tr.fmt1(tr.panel_est_value_avg, theme::format_credits(total_cr_i64))
                 )
             })
             .unwrap_or_default();
-        hover_resp.on_hover_text(format!(
-            "{ware_name}\nQuantity: {}\nVolume: {} m³ ({} m³/unit){avg_val}",
+        let body = tr.fmt3(
+            tr.panel_cargo_hover_body,
             theme::fmt_thousands(item.amount),
             theme::fmt_thousands(item.total_volume),
             theme::fmt_thousands(item.unit_volume),
-        ));
+        );
+        hover_resp.on_hover_text(format!("{ware_name}\n{body}{avg_val}"));
     }
 }
 
@@ -2083,61 +2199,47 @@ fn prepare_trade_offers<'a>(
     list
 }
 
-fn deal_verdict_sentence(direction: TradeDirection, tier: DealTier) -> &'static str {
-    match (direction, tier) {
-        (TradeDirection::Buy, DealTier::Great) => "Great sell — station pays well above average",
-        (TradeDirection::Buy, DealTier::Good) => "Good sell — station pays above average",
-        (TradeDirection::Buy, DealTier::Average) => "Average sell — near galaxy average price",
-        (TradeDirection::Buy, DealTier::BelowAverage) => {
-            "Below-avg sell — station pays below average"
-        }
-        (TradeDirection::Buy, DealTier::Poor) => "Poor sell — station pays well below average",
-        (TradeDirection::Sell, DealTier::Great) => "Great buy — station sells well below average",
-        (TradeDirection::Sell, DealTier::Good) => "Good buy — station sells below average",
-        (TradeDirection::Sell, DealTier::Average) => "Average buy — near galaxy average price",
-        (TradeDirection::Sell, DealTier::BelowAverage) => {
-            "Below-avg buy — station sells above average"
-        }
-        (TradeDirection::Sell, DealTier::Poor) => "Poor buy — station sells well above average",
-    }
-}
-
-fn render_trade_section(ui: &mut egui::Ui, offers: &[TradeOffer], universe: &Universe) {
+fn render_trade_section(ui: &mut egui::Ui, offers: &[TradeOffer], universe: &Universe, tr: Tr) {
     let buys = prepare_trade_offers(offers, TradeDirection::Buy, universe);
     let sells = prepare_trade_offers(offers, TradeDirection::Sell, universe);
 
-    render_offer_group(ui, "BUYS", theme::SUCCESS_GREEN, &buys);
-    render_offer_group(ui, "SELLS", theme::WARN_AMBER, &sells);
+    render_offer_group(ui, TradeDirection::Buy, theme::SUCCESS_GREEN, &buys, tr);
+    render_offer_group(ui, TradeDirection::Sell, theme::WARN_AMBER, &sells, tr);
 }
 
 fn render_offer_group(
     ui: &mut egui::Ui,
-    label: &str,
+    direction: TradeDirection,
     accent: Color32,
     offers: &[PreparedTradeOffer<'_>],
+    tr: Tr,
 ) {
     if offers.is_empty() {
         return;
     }
+    let (dir_id, header_tpl) = match direction {
+        TradeDirection::Buy => ("buy", tr.panel_trade_buys),
+        TradeDirection::Sell => ("sell", tr.panel_trade_sells),
+    };
     egui::CollapsingHeader::new(
-        egui::RichText::new(format!("{label} ({})", offers.len()))
+        egui::RichText::new(tr.fmt1(header_tpl, offers.len()))
             .size(11.0)
             .strong()
             .color(accent),
     )
-    .id_salt(format!("trade-group-{label}"))
+    .id_salt(("trade-group", dir_id))
     .default_open(true)
     .show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
         for (idx, item) in offers.iter().enumerate() {
-            ui.push_id((label, idx), |ui| {
-                render_offer_row(ui, item);
+            ui.push_id((dir_id, idx), |ui| {
+                render_offer_row(ui, item, tr);
             });
         }
     });
 }
 
-fn render_offer_row(ui: &mut egui::Ui, item: &PreparedTradeOffer<'_>) {
+fn render_offer_row(ui: &mut egui::Ui, item: &PreparedTradeOffer<'_>, tr: Tr) {
     let o = item.offer;
     let bg_idx = ui.painter().add(egui::Shape::Noop);
     let frame = egui::Frame::new()
@@ -2224,7 +2326,7 @@ fn render_offer_row(ui: &mut egui::Ui, item: &PreparedTradeOffer<'_>) {
                                     .show(ui, |ui| {
                                         ui.add(
                                             egui::Label::new(
-                                                egui::RichText::new("SUP")
+                                                egui::RichText::new(tr.panel_trade_sup)
                                                     .size(8.5)
                                                     .monospace()
                                                     .strong()
@@ -2250,7 +2352,7 @@ fn render_offer_row(ui: &mut egui::Ui, item: &PreparedTradeOffer<'_>) {
                         let verdict = format!(
                             "{} {}",
                             theme::deal_tier_glyph(eval.tier),
-                            theme::deal_tier_label(eval.tier),
+                            tr.deal_tier(&eval.tier),
                         );
                         ui.add(
                             egui::Label::new(
@@ -2270,10 +2372,10 @@ fn render_offer_row(ui: &mut egui::Ui, item: &PreparedTradeOffer<'_>) {
                         |ui| {
                             let qty_txt = match o.direction {
                                 TradeDirection::Buy => {
-                                    format!("{} req", fmt_thousands(o.amount))
+                                    tr.fmt1(tr.panel_trade_req_short, fmt_thousands(o.amount))
                                 }
                                 TradeDirection::Sell => {
-                                    format!("{} avail", fmt_thousands(o.amount))
+                                    tr.fmt1(tr.panel_trade_avail_short, fmt_thousands(o.amount))
                                 }
                             };
                             let qty_galley = theme::layout_truncated_text(
@@ -2306,16 +2408,16 @@ fn render_offer_row(ui: &mut egui::Ui, item: &PreparedTradeOffer<'_>) {
             egui::StrokeKind::Inside,
         )),
     );
-    resp.on_hover_ui(|ui| render_offer_tooltip(ui, item));
+    resp.on_hover_ui(|ui| render_offer_tooltip(ui, item, tr));
 }
 
-fn render_offer_tooltip(ui: &mut egui::Ui, item: &PreparedTradeOffer<'_>) {
+fn render_offer_tooltip(ui: &mut egui::Ui, item: &PreparedTradeOffer<'_>, tr: Tr) {
     let o = item.offer;
     ui.set_max_width(280.0);
     ui.spacing_mut().item_spacing.y = 3.0;
 
     let title = if o.is_supply {
-        format!("{} (Supply)", item.ware_name)
+        tr.fmt1(tr.panel_trade_supply_title, &item.ware_name)
     } else {
         item.ware_name.clone()
     };
@@ -2328,7 +2430,7 @@ fn render_offer_tooltip(ui: &mut egui::Ui, item: &PreparedTradeOffer<'_>) {
 
     ui.horizontal(|ui| {
         ui.label(
-            egui::RichText::new("Unit price:")
+            egui::RichText::new(tr.panel_trade_unit_price)
                 .size(11.0)
                 .color(theme::TEXT_MUTED),
         );
@@ -2347,8 +2449,8 @@ fn render_offer_tooltip(ui: &mut egui::Ui, item: &PreparedTradeOffer<'_>) {
 
     if let Some(wp) = item.ware_price.filter(|wp| wp.average > 0) {
         ui.label(
-            egui::RichText::new(format!(
-                "Min {} · Avg {} · Max {} Cr",
+            egui::RichText::new(tr.fmt3(
+                tr.panel_trade_price_range,
                 theme::fmt_thousands(wp.min),
                 theme::fmt_thousands(wp.average),
                 theme::fmt_thousands(wp.max),
@@ -2360,18 +2462,18 @@ fn render_offer_tooltip(ui: &mut egui::Ui, item: &PreparedTradeOffer<'_>) {
 
         if let Some(eval) = item.eval {
             let tier_col = theme::deal_tier_color(eval.tier);
-            let shortage_note = if o.direction == TradeDirection::Buy
+            let is_shortage = o.direction == TradeDirection::Buy
                 && wp.max > 0
-                && o.price_cr() > wp.max as f64 + 0.01
-            {
-                " (shortage bonus)"
+                && o.price_cr() > wp.max as f64 + 0.01;
+            let delta_tpl = if is_shortage {
+                tr.panel_trade_vs_avg_shortage
             } else {
-                ""
+                tr.panel_trade_vs_avg
             };
             ui.label(
-                egui::RichText::new(format!(
-                    "{} vs avg{shortage_note}",
-                    theme::format_signed_pct_tenths(eval.price_delta_pct)
+                egui::RichText::new(tr.fmt1(
+                    delta_tpl,
+                    theme::format_signed_pct_tenths(eval.price_delta_pct),
                 ))
                 .size(10.5)
                 .monospace()
@@ -2379,20 +2481,20 @@ fn render_offer_tooltip(ui: &mut egui::Ui, item: &PreparedTradeOffer<'_>) {
                 .color(tier_col),
             );
             ui.label(
-                egui::RichText::new(deal_verdict_sentence(o.direction, eval.tier))
+                egui::RichText::new(tr.deal_verdict(o.direction, eval.tier))
                     .size(11.0)
                     .color(tier_col),
             );
         }
     }
 
-    let qty_label = match o.direction {
-        TradeDirection::Buy => "Required",
-        TradeDirection::Sell => "Available",
+    let qty_tpl = match o.direction {
+        TradeDirection::Buy => tr.panel_trade_required_total,
+        TradeDirection::Sell => tr.panel_trade_available_total,
     };
     ui.label(
-        egui::RichText::new(format!(
-            "{qty_label}: {}  (Total: {})",
+        egui::RichText::new(tr.fmt2(
+            qty_tpl,
             fmt_thousands(o.amount),
             theme::format_credits(o.total_value_cr_rounded()),
         ))
@@ -2651,9 +2753,15 @@ mod tests {
         assert_eq!(sells.len(), 3);
         // Hull Parts @ 150 Cr (near min 146 -> Great buy) floats above Energy Cells @ 21 Cr (Poor buy) and unknown ware
         assert_eq!(sells[0].offer.ware_id, "hullparts");
-        assert_eq!(sells[0].eval.unwrap().tier, DealTier::Great);
+        assert_eq!(
+            sells[0].eval.unwrap().tier,
+            map_domain::world::DealTier::Great
+        );
         assert_eq!(sells[1].offer.ware_id, "energycells");
-        assert_eq!(sells[1].eval.unwrap().tier, DealTier::Poor);
+        assert_eq!(
+            sells[1].eval.unwrap().tier,
+            map_domain::world::DealTier::Poor
+        );
         assert_eq!(sells[2].offer.ware_id, "mysteryware");
         assert!(sells[2].eval.is_none());
     }
@@ -2712,7 +2820,7 @@ mod tests {
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         ui.set_max_width(max_width);
-                        render_trade_section(ui, &offers, &u);
+                        render_trade_section(ui, &offers, &u, Tr::for_lang(UiLang::En));
                     },
                 );
                 observed_right = inner.response.rect.width();
@@ -2770,8 +2878,9 @@ mod tests {
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         ui.set_max_width(max_width);
-                        render_health_bars(ui, health);
-                        render_ship_cargo_section(ui, &cargo, &u);
+                        let tr = Tr::for_lang(UiLang::En);
+                        render_health_bars(ui, health, tr);
+                        render_ship_cargo_section(ui, &cargo, &u, tr);
                         render_wreck_scrap_section(
                             ui,
                             &[WreckScrapEntry {
@@ -2780,6 +2889,7 @@ mod tests {
                             }],
                             Some(&LiveObjectKind::ShipExtraLarge),
                             &u,
+                            tr,
                         );
                     },
                 );
@@ -2878,7 +2988,15 @@ mod tests {
                     |ui| {
                         ui.set_max_width(max_width);
                         let mut resp = SectorPanelResponse::default();
-                        render_selected_entity_card(ui, 701, &w, &u, &fid_to_str, &mut resp);
+                        render_selected_entity_card(
+                            ui,
+                            701,
+                            &w,
+                            &u,
+                            &fid_to_str,
+                            &mut resp,
+                            Tr::for_lang(UiLang::En),
+                        );
                     },
                 );
                 observed_closed_w = c.response.rect.width();
@@ -2889,7 +3007,15 @@ mod tests {
                     |ui| {
                         ui.set_max_width(max_width);
                         let mut resp = SectorPanelResponse::default();
-                        render_selected_entity_card(ui, 702, &w, &u, &fid_to_str, &mut resp);
+                        render_selected_entity_card(
+                            ui,
+                            702,
+                            &w,
+                            &u,
+                            &fid_to_str,
+                            &mut resp,
+                            Tr::for_lang(UiLang::En),
+                        );
                     },
                 );
                 observed_opened_w = o.response.rect.width();
@@ -2900,7 +3026,14 @@ mod tests {
                     |ui| {
                         ui.set_max_width(max_width);
                         let mut resp = SectorPanelResponse::default();
-                        show_2d_sector_dashboard(ui, &sector, &u, Some(&w), &mut resp);
+                        show_2d_sector_dashboard(
+                            ui,
+                            &sector,
+                            &u,
+                            Some(&w),
+                            &mut resp,
+                            Tr::for_lang(UiLang::En),
+                        );
                     },
                 );
                 observed_dash_w = d.response.rect.width();

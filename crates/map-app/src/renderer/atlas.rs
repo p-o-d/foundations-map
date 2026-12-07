@@ -76,7 +76,8 @@ impl IconId {
     }
 }
 
-/// Human-readable display label for a `LiveObjectKind` (never raw Rust Debug).
+/// Human-readable display label for a `LiveObjectKind` (tests only; UI uses `Tr::live_kind`).
+#[cfg(test)]
 pub fn live_kind_label(kind: &LiveObjectKind) -> &'static str {
     match kind {
         LiveObjectKind::Station => "Station",
@@ -86,17 +87,6 @@ pub fn live_kind_label(kind: &LiveObjectKind) -> &'static str {
         LiveObjectKind::ShipMedium => "Medium Ship",
         LiveObjectKind::ShipSmall => "Small Ship",
         LiveObjectKind::ShipExtraSmall => "XS Ship / Drone",
-    }
-}
-
-/// Human-readable display label for a `StaticObjectKind`.
-pub fn static_kind_label(kind: &StaticObjectKind) -> &'static str {
-    match kind {
-        StaticObjectKind::Station => "Station",
-        StaticObjectKind::Gate => "Jumpgate",
-        StaticObjectKind::ResourceZone => "Resource Zone",
-        StaticObjectKind::Anomaly => "Anomaly",
-        StaticObjectKind::Highway => "Superhighway",
     }
 }
 

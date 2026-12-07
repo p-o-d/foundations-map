@@ -25,6 +25,7 @@ use map_domain::world::{
 };
 use map_io::model_loader::{ModelLoader, ModelMesh};
 
+use crate::i18n::{Tr, UiLang};
 use crate::renderer::preview_gpu::{PreviewCamera, PreviewMeshData, PreviewVertex};
 use crate::theme;
 
@@ -265,6 +266,7 @@ pub fn resolve_selected_object(
     universe: &Universe,
     selected_obj: Option<ObjectId>,
     selected_entity: Option<EntityId>,
+    tr: Tr,
 ) -> Option<SelectedObjectInfo> {
     if let Some(eid) = selected_entity {
         let world = world?;
@@ -272,9 +274,9 @@ pub fn resolve_selected_object(
             return None;
         }
         let mut display_name =
-            crate::colors::resolve_entity_label_without_code(world, universe, eid);
+            crate::colors::resolve_entity_label_without_code_tr(world, universe, eid, tr);
         if display_name.trim().is_empty() {
-            display_name = "Selected Object".to_string();
+            display_name = tr.fallback_selected_object.to_string();
         }
         let is_wreck = world.wreck_entities.contains(&eid);
         let vault_state = world.vault_state_of(eid);
@@ -337,9 +339,9 @@ pub fn resolve_selected_object(
         let sector = sector?;
         let obj = sector.static_objects.iter().find(|o| o.id == oid)?;
         let display_name = if !obj.name.trim().is_empty() {
-            obj.name.clone()
+            tr.format_static_object_name(&obj.name)
         } else {
-            crate::renderer::atlas::static_kind_label(&obj.kind).to_string()
+            tr.static_kind(&obj.kind).to_string()
         };
         let accent_color = match obj.kind {
             StaticObjectKind::Gate => {
@@ -655,6 +657,7 @@ struct SelectionCacheKey {
     sector_id: Option<SectorId>,
     snapshot_revision: u64,
     world_entity_count: Option<usize>,
+    ui_lang: UiLang,
 }
 
 /// Non-blocking manager owning the lazy model loader worker, bounded LRU caches,
@@ -846,6 +849,7 @@ impl ModelPreviewManager {
         universe: &Universe,
         selected_obj: Option<ObjectId>,
         selected_entity: Option<EntityId>,
+        tr: Tr,
     ) -> Option<Arc<SelectedObjectInfo>> {
         let key = SelectionCacheKey {
             selected_obj,
@@ -853,6 +857,7 @@ impl ModelPreviewManager {
             sector_id: sector.map(|s| s.id),
             snapshot_revision: self.snapshot_revision,
             world_entity_count: world.map(|w| w.names.len()),
+            ui_lang: tr.lang(),
         };
 
         if let Some((cached_key, cached_info)) = &self.selection_cache
@@ -866,7 +871,7 @@ impl ModelPreviewManager {
             self.selection_resolve_count += 1;
         }
         let resolved =
-            resolve_selected_object(sector, world, universe, selected_obj, selected_entity)
+            resolve_selected_object(sector, world, universe, selected_obj, selected_entity, tr)
                 .map(Arc::new);
         self.selection_cache = Some((key, resolved.as_ref().map(Arc::clone)));
         resolved
@@ -1337,16 +1342,19 @@ mod tests {
         );
         world.wreck_entities.insert(30);
 
+        let tr = Tr::for_lang(UiLang::En);
         // Ship: [macro_name]
-        let ship = resolve_selected_object(Some(&sector), Some(&world), &universe, None, Some(10))
-            .expect("ship resolves");
+        let ship =
+            resolve_selected_object(Some(&sector), Some(&world), &universe, None, Some(10), tr)
+                .expect("ship resolves");
         assert_eq!(ship.macro_candidates, vec!["ship_arg_s_fighter_01_a_macro"]);
         assert_eq!(ship.macro_key, "ship_arg_s_fighter_01_a_macro");
         assert!(!ship.is_wreck);
 
         // Station: [macro_name, first production module]
-        let stn = resolve_selected_object(Some(&sector), Some(&world), &universe, None, Some(20))
-            .expect("station resolves");
+        let stn =
+            resolve_selected_object(Some(&sector), Some(&world), &universe, None, Some(20), tr)
+                .expect("station resolves");
         assert_eq!(
             stn.macro_candidates,
             vec![
@@ -1360,8 +1368,9 @@ mod tests {
         );
 
         // Wreck flag propagated
-        let wreck = resolve_selected_object(Some(&sector), Some(&world), &universe, None, Some(30))
-            .expect("wreck resolves");
+        let wreck =
+            resolve_selected_object(Some(&sector), Some(&world), &universe, None, Some(30), tr)
+                .expect("wreck resolves");
         assert!(wreck.is_wreck);
         assert_eq!(wreck.accent_color, theme::WRECK_SLATE);
 
@@ -1372,6 +1381,7 @@ mod tests {
             &universe,
             Some(ObjectId(1)),
             None,
+            tr,
         )
         .expect("gate resolves");
         assert_eq!(gate.macro_candidates, vec!["props_gates_anc_gate_macro"]);
@@ -1383,6 +1393,7 @@ mod tests {
             &universe,
             Some(ObjectId(2)),
             None,
+            tr,
         )
         .expect("custom gate resolves");
         assert_eq!(custom_gate.macro_candidates, vec!["custom_mod_gate_macro"]);
@@ -1394,6 +1405,7 @@ mod tests {
             &universe,
             Some(ObjectId(3)),
             None,
+            tr,
         )
         .expect("highway resolves");
         assert_eq!(
@@ -1411,6 +1423,7 @@ mod tests {
             &universe,
             Some(ObjectId(4)),
             None,
+            tr,
         )
         .expect("anomaly resolves");
         assert!(anom.macro_candidates.is_empty());
@@ -1422,6 +1435,7 @@ mod tests {
             &universe,
             Some(ObjectId(5)),
             None,
+            tr,
         )
         .expect("resource zone resolves");
         assert!(res.macro_candidates.is_empty());
@@ -1807,9 +1821,10 @@ mod tests {
         world.station_modules.insert(10, mods_a.clone());
         world.station_modules.insert(11, mods_b);
 
-        let info_a = resolve_selected_object(None, Some(&world), &universe, None, Some(10))
+        let tr = Tr::for_lang(UiLang::En);
+        let info_a = resolve_selected_object(None, Some(&world), &universe, None, Some(10), tr)
             .expect("station A");
-        let info_b = resolve_selected_object(None, Some(&world), &universe, None, Some(11))
+        let info_b = resolve_selected_object(None, Some(&world), &universe, None, Some(11), tr)
             .expect("station B");
         assert_eq!(info_a.station_modules.len(), 2);
         assert_eq!(info_b.station_modules.len(), 2);
@@ -1903,7 +1918,15 @@ mod tests {
 
         world.ship_modules.insert(eid, mods_a.clone());
         let universe = Universe::default();
-        let info = resolve_selected_object(None, Some(&world), &universe, None, Some(eid)).unwrap();
+        let info = resolve_selected_object(
+            None,
+            Some(&world),
+            &universe,
+            None,
+            Some(eid),
+            Tr::for_lang(UiLang::En),
+        )
+        .unwrap();
         assert_eq!(info.ship_modules.len(), 2);
         assert!(info.macro_key.starts_with("ship:"));
 
@@ -2001,6 +2024,7 @@ mod tests {
         );
 
         let mut mgr = ModelPreviewManager::new(None, None);
+        let tr = Tr::for_lang(UiLang::En);
         assert_eq!(mgr.snapshot_revision(), 0);
 
         // 1. First resolve populates cache; repeated frames hit cache with zero re-resolve & Arc reuse.
@@ -2011,6 +2035,7 @@ mod tests {
                 &universe,
                 None,
                 Some(10),
+                tr,
             )
             .expect("station resolves");
         assert_eq!(mgr.selection_resolve_count, 1);
@@ -2022,6 +2047,7 @@ mod tests {
                     &universe,
                     None,
                     Some(10),
+                    tr,
                 )
                 .expect("station cache hit");
             assert!(
@@ -2050,6 +2076,7 @@ mod tests {
                 &universe,
                 None,
                 Some(10),
+                tr,
             )
             .expect("refreshed station");
         assert_eq!(mgr.selection_resolve_count, 2);
@@ -2064,6 +2091,7 @@ mod tests {
                 &universe,
                 None,
                 Some(20),
+                tr,
             )
             .expect("ship resolves");
         assert_eq!(mgr.selection_resolve_count, 3);
@@ -2087,6 +2115,7 @@ mod tests {
                 &universe,
                 None,
                 Some(20),
+                tr,
             )
             .expect("re-resolved after world size change");
         assert_eq!(mgr.selection_resolve_count, 4);
@@ -2099,6 +2128,7 @@ mod tests {
                 &universe,
                 Some(ObjectId(1)),
                 None,
+                tr,
             )
             .expect("gate in sector A");
         assert_eq!(gate_a.display_name, "Gate Alpha");
@@ -2111,6 +2141,7 @@ mod tests {
                 &universe,
                 Some(ObjectId(1)),
                 None,
+                tr,
             )
             .expect("gate in sector B");
         assert_eq!(gate_b.display_name, "Gate Beta");
@@ -2125,10 +2156,24 @@ mod tests {
                 &universe,
                 Some(ObjectId(1)),
                 None,
+                tr,
             )
             .expect("gate in sector B after clear");
         assert_eq!(gate_b_again.display_name, "Gate Beta");
         assert_eq!(mgr.selection_resolve_count, 7);
+
+        // 7. UiLang change invalidates cache immediately.
+        let _ = mgr
+            .resolve_selected_object_cached(
+                Some(&sector_b),
+                Some(&world),
+                &universe,
+                Some(ObjectId(1)),
+                None,
+                Tr::for_lang(UiLang::De),
+            )
+            .expect("gate in sector B in DE");
+        assert_eq!(mgr.selection_resolve_count, 8);
     }
 
     #[test]
@@ -2284,13 +2329,14 @@ mod tests {
             },
         );
 
-        let closed = resolve_selected_object(None, Some(&w), &u, None, Some(801)).unwrap();
+        let tr = Tr::for_lang(UiLang::En);
+        let closed = resolve_selected_object(None, Some(&w), &u, None, Some(801), tr).unwrap();
         assert_eq!(closed.accent_color, theme::VAULT_CLOSED);
         assert_eq!(closed.faction_tint, color32_to_rgb_f32(theme::VAULT_CLOSED));
         assert!(closed.ship_modules.is_empty());
         assert_eq!(closed.macro_candidates, vec!["landmarks_vault_01_macro"]);
 
-        let opened = resolve_selected_object(None, Some(&w), &u, None, Some(802)).unwrap();
+        let opened = resolve_selected_object(None, Some(&w), &u, None, Some(802), tr).unwrap();
         assert_eq!(opened.accent_color, theme::VAULT_OPENED);
         assert_eq!(opened.faction_tint, color32_to_rgb_f32(theme::VAULT_OPENED));
         assert!(opened.ship_modules.is_empty());

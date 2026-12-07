@@ -17,6 +17,7 @@ use map_domain::ids::ObjectId;
 use map_domain::universe::{Sector, Universe};
 use map_domain::world::{EntityId, World};
 
+use crate::i18n::Tr;
 use crate::model_preview::{ModelPreviewManager, PreviewState};
 use crate::renderer::preview_gpu::{PreviewCallback, PreviewRenderParams};
 use crate::theme;
@@ -165,6 +166,7 @@ pub fn show(
     selected_obj: Option<ObjectId>,
     selected_entity: Option<EntityId>,
     manager: &mut ModelPreviewManager,
+    tr: Tr,
 ) -> PreviewCardResponse {
     if selected_obj.is_none() && selected_entity.is_none() {
         manager.clear_selection();
@@ -183,6 +185,7 @@ pub fn show(
         universe,
         selected_obj,
         selected_entity,
+        tr,
     ) else {
         manager.clear_selection();
         return PreviewCardResponse::default();
@@ -266,9 +269,9 @@ pub fn show(
 
                             let collapse_glyph = if manager.collapsed { "▸" } else { "▾" };
                             let collapse_tip = if manager.collapsed {
-                                "Expand 3D model preview"
+                                tr.preview_expand_tip
                             } else {
-                                "Collapse 3D model preview"
+                                tr.preview_collapse_tip
                             };
                             if draw_header_icon_btn(ui, collapse_glyph, collapse_tip).clicked() {
                                 manager.collapsed = !manager.collapsed;
@@ -279,9 +282,9 @@ pub fn show(
                             if show_size_toggle {
                                 let enlarged = dims.is_enlarged();
                                 let tip = if enlarged {
-                                    "Restore default preview size"
+                                    tr.preview_restore_size_tip
                                 } else {
-                                    "Enlarge 3D model preview"
+                                    tr.preview_enlarge_tip
                                 };
                                 if draw_resize_toggle_btn(ui, enlarged, tip).clicked() {
                                     manager.custom_size = if enlarged {
@@ -297,9 +300,9 @@ pub fn show(
                             if show_spin_toggle {
                                 let paused = manager.is_turntable_paused();
                                 let tip = if paused {
-                                    "Resume turntable rotation"
+                                    tr.preview_resume_spin_tip
                                 } else {
-                                    "Pause turntable rotation"
+                                    tr.preview_pause_spin_tip
                                 };
                                 if draw_spin_toggle_btn(ui, paused, tip).clicked() {
                                     manager.toggle_spin_paused();
@@ -309,7 +312,7 @@ pub fn show(
                             }
 
                             if show_reset
-                                && draw_header_icon_btn(ui, "↺", "Reset view (double-click)")
+                                && draw_header_icon_btn(ui, "↺", tr.preview_reset_view_tip)
                                     .clicked()
                             {
                                 manager.camera.reset();
@@ -480,7 +483,7 @@ pub fn show(
                                     ui.painter().text(
                                         Pos2::new(vp_rect.center().x, vp_rect.bottom() - 6.0),
                                         egui::Align2::CENTER_BOTTOM,
-                                        "Drag orbit · Scroll zoom",
+                                        tr.preview_orbit_hint,
                                         FontId::proportional(9.5),
                                         theme::with_alpha(theme::TEXT_MUTED, 150),
                                     );
@@ -489,14 +492,14 @@ pub fn show(
                             PreviewState::Loading => {
                                 manager.reset_spin_clock();
                                 let time = ui.input(|i| i.time) as f32;
-                                draw_loading_stub(ui.painter(), vp_rect, time);
+                                draw_loading_stub(ui.painter(), vp_rect, time, tr);
                                 if ctx.input(|i| i.focused) {
                                     ctx.request_repaint_after(Duration::from_millis(ANIM_TICK_MS));
                                 }
                             }
                             PreviewState::Unavailable => {
                                 manager.reset_spin_clock();
-                                draw_unavailable_stub(ui.painter(), vp_rect);
+                                draw_unavailable_stub(ui.painter(), vp_rect, tr);
                             }
                         }
 
@@ -516,7 +519,7 @@ pub fn show(
                                 theme::with_alpha(theme::TEXT_MUTED, 145)
                             };
                             draw_resize_grip_bottom_left(ui.painter(), vp_rect, grip_col);
-                            g.on_hover_text("Drag to resize · Double-click to reset");
+                            g.on_hover_text(tr.preview_resize_grip_tip);
                         }
                         if let Some(g) = grip_br_resp {
                             let grip_col = if g.dragged() || g.hovered() {
@@ -525,7 +528,7 @@ pub fn show(
                                 theme::with_alpha(theme::TEXT_MUTED, 145)
                             };
                             draw_resize_grip_bottom_right(ui.painter(), vp_rect, grip_col);
-                            g.on_hover_text("Drag to resize · Double-click to reset");
+                            g.on_hover_text(tr.preview_resize_grip_tip);
                         }
                     } else {
                         manager.reset_spin_clock();
@@ -699,7 +702,7 @@ fn draw_resize_grip_bottom_right(painter: &egui::Painter, vp_rect: Rect, color: 
 }
 
 /// Animated cyan 3-arc tactical spinner + crosshair reticle + centered status label.
-fn draw_loading_stub(painter: &egui::Painter, vp_rect: Rect, time: f32) {
+fn draw_loading_stub(painter: &egui::Painter, vp_rect: Rect, time: f32, tr: Tr) {
     let center = Pos2::new(vp_rect.center().x, vp_rect.center().y - 12.0);
     let reticle_stroke = Stroke::new(1.0, theme::BORDER_SUBTLE);
 
@@ -769,7 +772,7 @@ fn draw_loading_stub(painter: &egui::Painter, vp_rect: Rect, time: f32) {
     painter.text(
         Pos2::new(vp_rect.center().x, center.y + 44.0),
         egui::Align2::CENTER_TOP,
-        "Loading 3D preview…",
+        tr.preview_loading,
         FontId::proportional(11.5),
         theme::TEXT_SECONDARY,
     );
@@ -777,7 +780,7 @@ fn draw_loading_stub(painter: &egui::Painter, vp_rect: Rect, time: f32) {
 
 /// Calm muted slate empty state shown when no 3D mesh is available.
 /// Intentionally surfaces ZERO technical error details, paths, or macro IDs.
-fn draw_unavailable_stub(painter: &egui::Painter, vp_rect: Rect) {
+fn draw_unavailable_stub(painter: &egui::Painter, vp_rect: Rect, tr: Tr) {
     let center = Pos2::new(vp_rect.center().x, vp_rect.center().y - 20.0);
     let stroke = Stroke::new(1.2, theme::TEXT_FAINT);
     let r = 12.0; // 24 px diameter wireframe cube/hex emblem
@@ -800,7 +803,7 @@ fn draw_unavailable_stub(painter: &egui::Painter, vp_rect: Rect) {
     let max_text_w = (vp_rect.width() - 16.0).max(80.0);
     let primary_galley = theme::layout_truncated_text(
         painter,
-        "3D preview unavailable",
+        tr.preview_unavailable_title,
         FontId::proportional(12.0),
         theme::TEXT_SECONDARY,
         max_text_w,
@@ -815,7 +818,7 @@ fn draw_unavailable_stub(painter: &egui::Painter, vp_rect: Rect) {
 
     let secondary_galley = theme::layout_truncated_text(
         painter,
-        "No 3D model available for this object",
+        tr.preview_unavailable_subtitle,
         FontId::proportional(10.5),
         theme::TEXT_MUTED,
         max_text_w,
@@ -899,6 +902,7 @@ mod tests {
                 None,
                 None,
                 &mut manager,
+                Tr::for_lang(crate::i18n::UiLang::En),
             );
         });
         out.textures_delta.clear();
@@ -925,6 +929,7 @@ mod tests {
                 Some(ObjectId(7)),
                 None,
                 &mut manager,
+                Tr::for_lang(crate::i18n::UiLang::En),
             )
             .rect;
         });
@@ -945,6 +950,7 @@ mod tests {
                 Some(ObjectId(7)),
                 None,
                 &mut manager,
+                Tr::for_lang(crate::i18n::UiLang::En),
             )
             .rect;
         });
@@ -1003,6 +1009,7 @@ mod tests {
                 Some(ObjectId(7)),
                 None,
                 &mut manager,
+                Tr::for_lang(crate::i18n::UiLang::En),
             )
             .rect;
         });
@@ -1046,6 +1053,7 @@ mod tests {
                 Some(ObjectId(7)),
                 None,
                 &mut manager,
+                Tr::for_lang(crate::i18n::UiLang::En),
             );
         });
         out.textures_delta.clear();
@@ -1064,6 +1072,7 @@ mod tests {
                 Some(ObjectId(7)),
                 None,
                 &mut manager,
+                Tr::for_lang(crate::i18n::UiLang::En),
             );
         });
         out2.textures_delta.clear();
@@ -1082,6 +1091,7 @@ mod tests {
                 Some(ObjectId(7)),
                 None,
                 &mut manager,
+                Tr::for_lang(crate::i18n::UiLang::En),
             );
         });
         out3.textures_delta.clear();
@@ -1098,6 +1108,7 @@ mod tests {
                 Some(ObjectId(7)),
                 None,
                 &mut manager,
+                Tr::for_lang(crate::i18n::UiLang::En),
             );
         });
         out4.textures_delta.clear();
@@ -1115,6 +1126,7 @@ mod tests {
                 Some(ObjectId(7)),
                 None,
                 &mut manager,
+                Tr::for_lang(crate::i18n::UiLang::En),
             );
         });
         out5.textures_delta.clear();
@@ -1130,6 +1142,7 @@ mod tests {
                 None,
                 None,
                 &mut manager,
+                Tr::for_lang(crate::i18n::UiLang::En),
             );
         });
         out6.textures_delta.clear();
@@ -1203,6 +1216,7 @@ mod tests {
                         Some(ObjectId(8)),
                         None,
                         manager,
+                        Tr::for_lang(crate::i18n::UiLang::En),
                     );
                 });
                 out.textures_delta.clear();
@@ -1269,6 +1283,7 @@ mod tests {
                     Some(ObjectId(7)),
                     None,
                     &mut manager,
+                    Tr::for_lang(crate::i18n::UiLang::En),
                 )
                 .rect
                 .expect("preview card should render");
@@ -1310,6 +1325,7 @@ mod tests {
                         Some(ObjectId(7)),
                         None,
                         manager,
+                        Tr::for_lang(crate::i18n::UiLang::En),
                     );
                 });
                 out_press.textures_delta.clear();
@@ -1338,6 +1354,7 @@ mod tests {
                         Some(ObjectId(7)),
                         None,
                         manager,
+                        Tr::for_lang(crate::i18n::UiLang::En),
                     );
                 });
                 out_release.textures_delta.clear();
@@ -1376,6 +1393,7 @@ mod tests {
                     Some(ObjectId(7)),
                     None,
                     &mut manager,
+                    Tr::for_lang(crate::i18n::UiLang::En),
                 )
                 .rect
                 .expect("collapsed preview card should render");
@@ -1530,6 +1548,7 @@ mod tests {
                     Some(ObjectId(9)),
                     None,
                     &mut manager,
+                    Tr::for_lang(crate::i18n::UiLang::En),
                 )
                 .rect
                 .expect("preview card should render");
@@ -1562,6 +1581,7 @@ mod tests {
                     Some(ObjectId(9)),
                     None,
                     manager,
+                    Tr::for_lang(crate::i18n::UiLang::En),
                 )
                 .rect
                 .expect("preview card should render");

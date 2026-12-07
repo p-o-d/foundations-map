@@ -11,6 +11,7 @@ use map_domain::world::{SnapshotMeta, World};
 use map_io::game_path::{self, ResolvedPath};
 
 use crate::folder_picker::{self, FolderTarget};
+use crate::i18n::{Tr, UiLang};
 use crate::model_preview::{ModelPreviewManager, PreviewConfig};
 use crate::renderer::camera::OrbitCamera;
 use crate::settings::AppSettings;
@@ -21,7 +22,24 @@ use crate::ui::{
     sector_view::{ClickedTarget, SectorView3D, sector_frame_positions},
     top_bar::{SearchTarget, TopBar},
 };
-use crate::{SnapshotMessage, WatcherParseState};
+use crate::{GameLoadError, SnapshotMessage, WatcherParseState};
+
+/// Structured snapshot/reload error so UI language switches immediately
+/// re-translate localized reload errors while preserving raw I/O errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapshotError {
+    Raw(String),
+    LocaleReloadFailed(GameLoadError),
+}
+
+impl SnapshotError {
+    pub fn format(&self, tr: Tr) -> String {
+        match self {
+            Self::Raw(msg) => msg.clone(),
+            Self::LocaleReloadFailed(err) => tr.fmt1(tr.err_locale_reload_failed, err.format(tr)),
+        }
+    }
+}
 
 pub struct App {
     pub universe: Universe,
@@ -29,7 +47,7 @@ pub struct App {
     pub filter_mode: MapFilterMode,
     pub camera: OrbitCamera,
     pub snapshot: Option<(SnapshotMeta, World)>,
-    pub snapshot_error: Option<String>,
+    pub snapshot_error: Option<SnapshotError>,
     pub snapshot_loading: bool,
     pub snapshot_generation: u64,
     pub snapshot_revision: u64,
@@ -40,7 +58,7 @@ pub struct App {
     last_saved_settings: AppSettings,
     active_game_dir: Option<ResolvedPath>,
     active_save_dir: Option<ResolvedPath>,
-    game_load_error: Option<String>,
+    game_load_error: Option<GameLoadError>,
     setup_game_input: String,
     setup_save_input: String,
     setup_validation_cache: SetupValidationCache,
@@ -88,7 +106,7 @@ impl App {
         settings: AppSettings,
         active_game_dir: Option<ResolvedPath>,
         active_save_dir: Option<ResolvedPath>,
-        game_load_error: Option<String>,
+        game_load_error: Option<GameLoadError>,
         initial_loading: bool,
         initial_generation: u64,
         snapshot_tx: mpsc::Sender<SnapshotMessage>,
@@ -96,7 +114,8 @@ impl App {
         watcher_state: Arc<Mutex<WatcherParseState>>,
         save_watcher: Option<map_io::save_watcher::RecommendedWatcher>,
     ) -> Self {
-        crate::theme::apply(&cc.egui_ctx);
+        let initial_ui_locale = settings.effective_ui_locale(settings.locale);
+        crate::theme::apply_with_locale(&cc.egui_ctx, initial_ui_locale);
 
         // Populate the shared watcher state with egui_ctx immediately so background
         // autosave watcher events can wake an unfocused window without delay.
@@ -328,7 +347,10 @@ impl App {
         );
         if universe.sectors.is_empty() {
             if let Some(e) = err {
-                eprintln!("[map] Save-driven universe reload failed (keeping previous): {e}");
+                eprintln!(
+                    "[map] Save-driven universe reload failed (keeping previous): {}",
+                    e.format(Tr::for_lang(UiLang::En))
+                );
             }
             return false;
         }
@@ -409,13 +431,13 @@ impl App {
         );
     }
 
-    fn open_folder_picker(&mut self, target: FolderTarget) {
+    fn open_folder_picker(&mut self, target: FolderTarget, tr: Tr) {
         if self.folder_picker_rx.is_some() {
             return;
         }
         let (title, initial) = match target {
             FolderTarget::GameDir => (
-                "Select X4 Foundations Installation Folder",
+                tr.picker_title_game_dir,
                 self.active_game_dir
                     .as_ref()
                     .map(|r| r.path.clone())
@@ -425,7 +447,7 @@ impl App {
                     }),
             ),
             FolderTarget::SaveDir => (
-                "Select X4 Foundations Save Folder",
+                tr.picker_title_save_dir,
                 self.active_save_dir
                     .as_ref()
                     .map(|r| r.path.clone())
@@ -494,12 +516,7 @@ impl App {
                 self.bump_galaxy_revision();
                 self.bump_data_revision();
                 self.bump_generation();
-                self.game_load_error = manual_dir.map(|p| {
-                    format!(
-                        "Selected directory does not contain 01.cat and 01.dat: {}",
-                        p.display()
-                    )
-                });
+                self.game_load_error = manual_dir.map(GameLoadError::SelectedDirMissingArchives);
             }
         }
         self.model_preview.set_config(self.current_preview_config());
@@ -560,9 +577,12 @@ impl App {
             active_exts,
             galaxy_macro,
         );
-        if let Some(msg) = err {
-            eprintln!("[map] Locale switch failed (parse error): {msg}");
-            self.snapshot_error = Some(format!("Locale reload failed: {msg}"));
+        if let Some(load_err) = err {
+            eprintln!(
+                "[map] Locale switch failed (parse error): {}",
+                load_err.format(Tr::for_lang(UiLang::En))
+            );
+            self.snapshot_error = Some(SnapshotError::LocaleReloadFailed(load_err));
             return;
         }
         self.universe = universe;
@@ -625,7 +645,7 @@ impl App {
 
     /// Guided onboarding / recovery card shown in the central viewport when no
     /// valid X4 Foundations installation directory has been found yet.
-    fn show_missing_game_setup(&mut self, ui: &mut egui::Ui) {
+    fn show_missing_game_setup(&mut self, ui: &mut egui::Ui, tr: Tr) {
         self.setup_validation_cache
             .ensure(&self.setup_game_input, &self.setup_save_input);
         let picker_busy = self.folder_picker_rx.is_some();
@@ -653,7 +673,7 @@ impl App {
                                 crate::ui::top_bar::draw_brand_emblem(ui);
                                 ui.add_space(4.0);
                                 ui.label(
-                                    egui::RichText::new("Locate X4: Foundations")
+                                    egui::RichText::new(tr.setup_title)
                                         .size(16.5)
                                         .strong()
                                         .color(theme::TEXT_PRIMARY),
@@ -661,11 +681,9 @@ impl App {
                             });
                             ui.add_space(6.0);
                             ui.label(
-                                egui::RichText::new(
-                                    "Could not automatically locate your X4 Foundations installation across Steam libraries, GOG, or standard game folders. Select the folder containing 01.cat and 01.dat to load the galaxy.",
-                                )
-                                .size(12.0)
-                                .color(theme::TEXT_SECONDARY),
+                                egui::RichText::new(tr.setup_description)
+                                    .size(12.0)
+                                    .color(theme::TEXT_SECONDARY),
                             );
 
                             if let Some(ref err) = self.game_load_error {
@@ -680,7 +698,7 @@ impl App {
                                     .inner_margin(Margin::symmetric(10, 6))
                                     .show(ui, |ui| {
                                         ui.label(
-                                            egui::RichText::new(err)
+                                            egui::RichText::new(err.format(tr))
                                                 .size(11.5)
                                                 .color(theme::DANGER_RED),
                                         );
@@ -688,7 +706,7 @@ impl App {
                             }
 
                             ui.add_space(14.0);
-                            theme::section_label(ui, "X4 GAME DIRECTORY (REQUIRED)");
+                            theme::section_label(ui, tr.setup_game_dir_section);
                             ui.add_space(4.0);
 
                             let game_nonempty = self.setup_validation_cache.result.game_nonempty;
@@ -699,7 +717,7 @@ impl App {
                                 let game_edit = ui.add_sized(
                                     [edit_w, 28.0],
                                     egui::TextEdit::singleline(&mut self.setup_game_input)
-                                        .hint_text("e.g. /path/to/Steam/steamapps/common/X4 Foundations")
+                                        .hint_text(tr.setup_game_dir_hint)
                                         .font(egui::TextStyle::Monospace),
                                 );
                                 if game_edit.changed() {
@@ -709,43 +727,44 @@ impl App {
                                     .add_enabled(
                                         !picker_busy,
                                         egui::Button::new(
-                                            egui::RichText::new("Browse…").size(12.0),
+                                            egui::RichText::new(tr.setup_browse).size(12.0),
                                         )
                                         .min_size(Vec2::new(76.0, 28.0)),
                                     )
                                     .clicked()
                                 {
-                                    self.open_folder_picker(FolderTarget::GameDir);
+                                    self.open_folder_picker(FolderTarget::GameDir, tr);
                                 }
                             });
                             ui.add_space(3.0);
                             if game_valid {
                                 ui.label(
-                                    egui::RichText::new("● Valid X4 installation (01.cat & 01.dat found)")
+                                    egui::RichText::new(tr.setup_game_dir_valid)
                                         .size(11.0)
                                         .color(theme::SUCCESS_GREEN),
                                 );
                             } else if game_nonempty {
                                 ui.label(
-                                    egui::RichText::new("Folder must contain 01.cat and 01.dat")
+                                    egui::RichText::new(tr.setup_game_dir_invalid)
                                         .size(11.0)
                                         .color(theme::WARN_AMBER),
                                 );
                             }
 
                             ui.add_space(12.0);
-                            theme::section_label(ui, "X4 SAVE DIRECTORY (OPTIONAL)");
+                            theme::section_label(ui, tr.setup_save_dir_section);
                             ui.add_space(4.0);
 
                             let save_nonempty = self.setup_validation_cache.result.save_nonempty;
-                            let save_dir_exists = self.setup_validation_cache.result.save_dir_exists;
+                            let save_dir_exists =
+                                self.setup_validation_cache.result.save_dir_exists;
 
                             ui.horizontal(|ui| {
                                 let edit_w = (ui.available_width() - 84.0).max(160.0);
                                 let save_edit = ui.add_sized(
                                     [edit_w, 28.0],
                                     egui::TextEdit::singleline(&mut self.setup_save_input)
-                                        .hint_text("Auto-detected if left empty (Egosoft/X4/<id>/save)")
+                                        .hint_text(tr.setup_save_dir_hint)
                                         .font(egui::TextStyle::Monospace),
                                 );
                                 if save_edit.changed() {
@@ -755,37 +774,35 @@ impl App {
                                     .add_enabled(
                                         !picker_busy,
                                         egui::Button::new(
-                                            egui::RichText::new("Browse…").size(12.0),
+                                            egui::RichText::new(tr.setup_browse).size(12.0),
                                         )
                                         .min_size(Vec2::new(76.0, 28.0)),
                                     )
                                     .clicked()
                                 {
-                                    self.open_folder_picker(FolderTarget::SaveDir);
+                                    self.open_folder_picker(FolderTarget::SaveDir, tr);
                                 }
                             });
                             ui.add_space(3.0);
-                            if let Some(ref found_label) =
-                                self.setup_validation_cache.result.save_found_label
+                            if let Some(ref found_fname) =
+                                self.setup_validation_cache.result.save_found_filename
                             {
                                 ui.label(
-                                    egui::RichText::new(found_label)
+                                    egui::RichText::new(tr.fmt1(tr.setup_save_found, found_fname))
                                         .size(11.0)
                                         .color(theme::SUCCESS_GREEN),
                                 );
                             } else if save_nonempty && !save_dir_exists {
                                 ui.label(
-                                    egui::RichText::new("Folder does not exist")
+                                    egui::RichText::new(tr.setup_folder_not_exist)
                                         .size(11.0)
                                         .color(theme::WARN_AMBER),
                                 );
                             } else {
                                 ui.label(
-                                    egui::RichText::new(
-                                        "Optional — static 2D/3D galaxy works without a savegame.",
-                                    )
-                                    .size(11.0)
-                                    .color(theme::TEXT_MUTED),
+                                    egui::RichText::new(tr.setup_save_optional_hint)
+                                        .size(11.0)
+                                        .color(theme::TEXT_MUTED),
                                 );
                             }
 
@@ -797,7 +814,8 @@ impl App {
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            egui::RichText::new("Retry Auto-Detect").size(12.0),
+                                            egui::RichText::new(tr.setup_retry_autodetect)
+                                                .size(12.0),
                                         )
                                         .min_size(Vec2::new(0.0, 30.0)),
                                     )
@@ -812,7 +830,7 @@ impl App {
                                         let load_btn = ui.add_enabled(
                                             game_valid,
                                             egui::Button::new(
-                                                egui::RichText::new("Load Universe")
+                                                egui::RichText::new(tr.setup_load_universe)
                                                     .size(12.5)
                                                     .strong()
                                                     .color(if game_valid {
@@ -832,12 +850,15 @@ impl App {
                                         if load_btn.clicked() {
                                             let game_path_buf =
                                                 PathBuf::from(self.setup_game_input.trim());
-                                            let chosen_save = (!self.setup_save_input.trim().is_empty())
-                                                .then(|| PathBuf::from(self.setup_save_input.trim()));
+                                            let chosen_save =
+                                                (!self.setup_save_input.trim().is_empty()).then(
+                                                    || PathBuf::from(self.setup_save_input.trim()),
+                                                );
                                             if chosen_save.is_some() {
-                                                self.settings.save_dir = chosen_save.and_then(|p| {
-                                                    game_path::resolve_save_dir(&p).or(Some(p))
-                                                });
+                                                self.settings.save_dir =
+                                                    chosen_save.and_then(|p| {
+                                                        game_path::resolve_save_dir(&p).or(Some(p))
+                                                    });
                                             }
                                             self.apply_game_dir(Some(game_path_buf));
                                         }
@@ -848,10 +869,9 @@ impl App {
                             if let Some(cfg) = crate::settings::settings_file_path() {
                                 ui.add_space(8.0);
                                 ui.label(
-                                    egui::RichText::new(format!(
-                                        "Settings saved to {}",
-                                        cfg.display()
-                                    ))
+                                    egui::RichText::new(
+                                        tr.fmt1(tr.setup_settings_saved_to, cfg.display()),
+                                    )
                                     .size(10.5)
                                     .monospace()
                                     .color(theme::TEXT_FAINT),
@@ -1041,12 +1061,17 @@ impl eframe::App for App {
                 }
                 SnapshotMessage::Error { message, .. } => {
                     eprintln!("[map] Save parse error: {}", message);
-                    self.snapshot_error = Some(message);
+                    self.snapshot_error = Some(SnapshotError::Raw(message));
                     self.snapshot_loading = false;
                     ui.ctx().request_repaint();
                 }
             }
         }
+
+        // Compute effective UI locale, keep locale-bucket fonts active, and build Tr.
+        let mut effective_ui_locale = self.settings.effective_ui_locale(self.settings.locale);
+        crate::theme::apply_fonts_for_locale(ui.ctx(), effective_ui_locale);
+        let mut tr = Tr::for_locale(effective_ui_locale);
 
         // Cached map filter matches keyed by `(filter_mode, snapshot_revision)`.
         let in_3d = matches!(self.view_mode, ViewMode::SectorView { .. });
@@ -1069,6 +1094,7 @@ impl eframe::App for App {
         // ── 1. Top Command Bar (44px, crisp bottom hairline) ──────────────
         let mut top_resp = crate::ui::top_bar::TopBarResponse::default();
         let picker_busy = self.folder_picker_rx.is_some();
+        let snapshot_error_text = self.snapshot_error.as_ref().map(|e| e.format(tr));
         egui::Panel::top("top_bar")
             .exact_size(44.0)
             .frame(
@@ -1087,7 +1113,7 @@ impl eframe::App for App {
                     world,
                     meta,
                     self.snapshot_revision,
-                    self.snapshot_error.as_deref(),
+                    snapshot_error_text.as_deref(),
                     self.snapshot_loading,
                     in_3d,
                     has_selected_sector,
@@ -1097,14 +1123,15 @@ impl eframe::App for App {
                     self.active_game_dir.as_ref(),
                     self.active_save_dir.as_ref(),
                     picker_busy,
+                    tr,
                 );
             });
 
         if top_resp.browse_game_dir_clicked {
-            self.open_folder_picker(FolderTarget::GameDir);
+            self.open_folder_picker(FolderTarget::GameDir, tr);
         }
         if top_resp.browse_save_dir_clicked {
-            self.open_folder_picker(FolderTarget::SaveDir);
+            self.open_folder_picker(FolderTarget::SaveDir, tr);
         }
         if let Some(dir) = top_resp.apply_game_dir {
             self.apply_game_dir(Some(dir));
@@ -1138,6 +1165,13 @@ impl eframe::App for App {
             && let Some(game_dir) = self.active_game_dir.as_ref().map(|r| r.path.clone())
         {
             self.reload_galaxy(new_locale, &game_dir);
+        }
+        let next_effective_ui_locale = self.settings.effective_ui_locale(self.settings.locale);
+        if next_effective_ui_locale != effective_ui_locale || top_resp.ui_locale_changed {
+            effective_ui_locale = next_effective_ui_locale;
+            crate::theme::apply_fonts_for_locale(ui.ctx(), effective_ui_locale);
+            tr = Tr::for_locale(effective_ui_locale);
+            ui.ctx().request_repaint();
         }
         let search_just_selected = top_resp.search_selected.is_some();
         if let Some(target) = top_resp.search_selected {
@@ -1315,6 +1349,7 @@ impl eframe::App for App {
                         &self.view_mode,
                         self.snapshot.as_ref().map(|(_, w)| w),
                         self.snapshot_revision,
+                        tr,
                     );
                     panel_action_open_3d = resp.open_3d_clicked;
                     panel_action_back_map = resp.back_to_map_clicked;
@@ -1387,7 +1422,7 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(theme::BG_VOID))
             .show(ui, |ui| {
                 if self.universe.sectors.is_empty() {
-                    self.show_missing_game_setup(ui);
+                    self.show_missing_game_setup(ui, tr);
                     return;
                 }
 
@@ -1413,6 +1448,7 @@ impl eframe::App for App {
                             &self.universe,
                             &mut self.settings,
                             &mut self.model_preview,
+                            tr,
                         );
                         if sec.is_some() {
                             rendered_sector_3d = true;
@@ -1470,26 +1506,23 @@ impl eframe::App for App {
                         #[cfg(feature = "profiling")]
                         puffin::profile_scope!("map_view_2d");
                         let world = self.snapshot.as_ref().map(|(_, w)| w);
-                        let active_trade_heatmap =
-                            if let Some(query) = self.active_trade_heatmap.as_ref() {
-                                let key = (
-                                    query.clone(),
-                                    self.snapshot_revision,
-                                    self.galaxy_revision,
-                                );
-                                if self.trade_heatmap_cache_key.as_ref() != Some(&key) {
-                                    self.cached_trade_heatmap =
-                                        Some(map_domain::filter::compute_trade_heatmap(
-                                            query,
-                                            &self.universe,
-                                            world,
-                                        ));
-                                    self.trade_heatmap_cache_key = Some(key);
-                                }
-                                self.cached_trade_heatmap.as_ref()
-                            } else {
-                                None
-                            };
+                        let active_trade_heatmap = if let Some(query) =
+                            self.active_trade_heatmap.as_ref()
+                        {
+                            let key = (query.clone(), self.snapshot_revision, self.galaxy_revision);
+                            if self.trade_heatmap_cache_key.as_ref() != Some(&key) {
+                                self.cached_trade_heatmap =
+                                    Some(map_domain::filter::compute_trade_heatmap(
+                                        query,
+                                        &self.universe,
+                                        world,
+                                    ));
+                                self.trade_heatmap_cache_key = Some(key);
+                            }
+                            self.cached_trade_heatmap.as_ref()
+                        } else {
+                            None
+                        };
                         let active_filter = (active_trade_heatmap.is_none() && filter_active)
                             .then_some(&self.cached_filter_matches);
                         let mvr = self.map_view.show(
@@ -1503,6 +1536,7 @@ impl eframe::App for App {
                             active_filter,
                             active_trade_heatmap,
                             &self.settings,
+                            tr,
                         );
                         let mut post_render_mutated = false;
                         if mvr.clear_filter_clicked {
@@ -1566,18 +1600,16 @@ impl eframe::App for App {
                                                         .color(theme::WARN_AMBER),
                                                 );
                                                 ui.label(
-                                                    egui::RichText::new(
-                                                        "No X4 savegame found — showing static universe",
-                                                    )
-                                                    .size(11.5)
-                                                    .color(theme::TEXT_SECONDARY),
+                                                    egui::RichText::new(tr.banner_no_save_message)
+                                                        .size(11.5)
+                                                        .color(theme::TEXT_SECONDARY),
                                                 );
                                                 if ui
                                                     .add_enabled(
                                                         self.folder_picker_rx.is_none(),
                                                         egui::Button::new(
                                                             egui::RichText::new(
-                                                                "Select Save Folder…",
+                                                                tr.banner_select_save_folder,
                                                             )
                                                             .size(11.5)
                                                             .strong()
@@ -1606,7 +1638,7 @@ impl eframe::App for App {
                                                         .stroke(Stroke::NONE)
                                                         .min_size(Vec2::new(20.0, 20.0)),
                                                     )
-                                                    .on_hover_text("Dismiss notice")
+                                                    .on_hover_text(tr.banner_dismiss_notice)
                                                     .clicked()
                                                 {
                                                     dismiss = true;
@@ -1615,7 +1647,7 @@ impl eframe::App for App {
                                         });
                                 });
                             if pick_save {
-                                self.open_folder_picker(FolderTarget::SaveDir);
+                                self.open_folder_picker(FolderTarget::SaveDir, tr);
                             }
                             if dismiss {
                                 self.save_banner_dismissed = true;
@@ -1631,6 +1663,7 @@ impl eframe::App for App {
                         self.galaxy_revision,
                         &self.universe,
                         self.snapshot.as_ref(),
+                        tr,
                     )
                 {
                     let banner_top = if rendered_sector_3d {
@@ -1652,10 +1685,7 @@ impl eframe::App for App {
                         )
                         .show(ui.ctx(), |ui| {
                             theme::hud_frame()
-                                .stroke(Stroke::new(
-                                    1.0,
-                                    theme::with_alpha(theme::WARN_AMBER, 140),
-                                ))
+                                .stroke(Stroke::new(1.0, theme::with_alpha(theme::WARN_AMBER, 140)))
                                 .inner_margin(Margin::symmetric(12, 6))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
@@ -1684,7 +1714,7 @@ impl eframe::App for App {
                                                 .stroke(Stroke::NONE)
                                                 .min_size(Vec2::new(20.0, 20.0)),
                                             )
-                                            .on_hover_text("Dismiss mod warning")
+                                            .on_hover_text(tr.banner_dismiss_mod_warning)
                                             .clicked()
                                         {
                                             dismiss_mod_warn = true;
@@ -1772,7 +1802,7 @@ struct SetupValidationResult {
     game_valid: bool,
     save_nonempty: bool,
     save_dir_exists: bool,
-    save_found_label: Option<String>,
+    save_found_filename: Option<String>,
 }
 
 /// Cached filesystem validation for the missing-game setup screen, keyed by
@@ -1807,12 +1837,14 @@ impl SetupValidationCache {
                 .then(|| game_path::resolve_save_dir(std::path::Path::new(save_trimmed)))
                 .flatten();
             let save_dir_exists = save_resolved.is_some();
-            let save_found_label = save_resolved
+            let save_found_filename = save_resolved
                 .as_deref()
                 .and_then(game_path::find_latest_save_in_dir)
                 .map(|file| {
-                    let fname = file.file_name().and_then(|n| n.to_str()).unwrap_or("save");
-                    format!("● Found savegame: {fname}")
+                    file.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("save")
+                        .to_owned()
                 });
 
             self.result = SetupValidationResult {
@@ -1820,7 +1852,7 @@ impl SetupValidationCache {
                 game_valid,
                 save_nonempty,
                 save_dir_exists,
-                save_found_label,
+                save_found_filename,
             };
             self.key = Some((game_input.to_owned(), save_input.to_owned()));
             #[cfg(test)]
@@ -1839,10 +1871,10 @@ struct ModWarningBannerText {
 }
 
 /// Cached mod-extension / unmapped-sector warning banner strings keyed by
-/// `(snapshot_revision, galaxy_revision)`.
+/// `(snapshot_revision, galaxy_revision, ui_lang)`.
 #[derive(Default)]
 struct ModWarningBannerCache {
-    key: Option<(u64, u64)>,
+    key: Option<(u64, u64, UiLang)>,
     banner: Option<ModWarningBannerText>,
     #[cfg(test)]
     compute_count: usize,
@@ -1855,10 +1887,11 @@ impl ModWarningBannerCache {
         galaxy_revision: u64,
         universe: &Universe,
         snapshot: Option<&(SnapshotMeta, World)>,
+        tr: Tr,
     ) -> Option<&ModWarningBannerText> {
-        let key = (snapshot_revision, galaxy_revision);
+        let key = (snapshot_revision, galaxy_revision, tr.lang());
         if self.key != Some(key) {
-            self.banner = format_mod_warning_banner(universe, snapshot);
+            self.banner = format_mod_warning_banner(universe, snapshot, tr);
             self.key = Some(key);
             #[cfg(test)]
             {
@@ -1872,6 +1905,7 @@ impl ModWarningBannerCache {
 fn format_mod_warning_banner(
     universe: &Universe,
     snapshot: Option<&(SnapshotMeta, World)>,
+    tr: Tr,
 ) -> Option<ModWarningBannerText> {
     let unmapped_entities = snapshot
         .map(|(_, w)| w.unmapped_sector_entities)
@@ -1891,29 +1925,29 @@ fn format_mod_warning_banner(
             .map(String::as_str)
             .collect();
         let suffix = if universe.missing_extensions.len() > 3 {
-            format!(" (+{} more)", universe.missing_extensions.len() - 3)
+            tr.fmt1(
+                tr.banner_mod_more_suffix,
+                universe.missing_extensions.len() - 3,
+            )
         } else {
             String::new()
         };
-        parts.push(format!(
-            "Missing mod extensions: {}{}",
-            preview.join(", "),
-            suffix
+        parts.push(tr.fmt1(
+            tr.banner_mod_missing_exts,
+            format!("{}{}", preview.join(", "), suffix),
         ));
-        hover_lines.push(format!(
-            "Save references extensions not found on disk:\n{}",
-            universe.missing_extensions.join(", ")
+        hover_lines.push(tr.fmt1(
+            tr.banner_mod_missing_exts_hover,
+            universe.missing_extensions.join(", "),
         ));
     }
     if unmapped_entities > 0 {
         let sector_cnt = snapshot
             .map(|(_, w)| w.unmapped_sector_macros.len())
             .unwrap_or(0);
-        parts.push(format!(
-            "{} entities in {} unmapped sector(s) skipped",
-            theme::fmt_thousands(unmapped_entities as u64),
-            sector_cnt
-        ));
+        parts.push(
+            tr.format_unmapped_skipped(theme::fmt_thousands(unmapped_entities as u64), sector_cnt),
+        );
         if let Some((_, w)) = snapshot
             && !w.unmapped_sector_macros.is_empty()
         {
@@ -1923,7 +1957,7 @@ fn format_mod_warning_banner(
                 .take(8)
                 .map(String::as_str)
                 .collect();
-            hover_lines.push(format!("Unmapped sector macros:\n{}", sample.join(", ")));
+            hover_lines.push(tr.fmt1(tr.banner_mod_unmapped_hover, sample.join(", ")));
         }
     }
 
@@ -2223,7 +2257,7 @@ mod tests {
         // Initial empty inputs.
         let r0 = cache.ensure("", "").clone();
         assert!(!r0.game_nonempty && !r0.game_valid);
-        assert!(!r0.save_nonempty && !r0.save_dir_exists && r0.save_found_label.is_none());
+        assert!(!r0.save_nonempty && !r0.save_dir_exists && r0.save_found_filename.is_none());
         assert_eq!(cache.compute_count, 1);
 
         // Steady frame with identical inputs hits cache (zero filesystem syscalls).
@@ -2233,7 +2267,7 @@ mod tests {
         // Changing game input invalidates cache and detects 01.cat + 01.dat.
         let r1 = cache.ensure(&game_str, &missing_str).clone();
         assert!(r1.game_nonempty && r1.game_valid);
-        assert!(r1.save_nonempty && !r1.save_dir_exists && r1.save_found_label.is_none());
+        assert!(r1.save_nonempty && !r1.save_dir_exists && r1.save_found_filename.is_none());
         assert_eq!(cache.compute_count, 2);
 
         // Repeating same inputs hits cache.
@@ -2243,10 +2277,7 @@ mod tests {
         // Changing save input invalidates cache and finds save_001.xml.gz.
         let r2 = cache.ensure(&game_str, &save_str).clone();
         assert!(r2.game_valid && r2.save_dir_exists);
-        assert_eq!(
-            r2.save_found_label.as_deref(),
-            Some("● Found savegame: save_001.xml.gz")
-        );
+        assert_eq!(r2.save_found_filename.as_deref(), Some("save_001.xml.gz"));
         assert_eq!(cache.compute_count, 3);
 
         // Explicit invalidation forces re-check even when strings match.
@@ -2263,18 +2294,20 @@ mod tests {
         let mut world = World::default();
         let meta = make_test_meta("");
         let mut cache = ModWarningBannerCache::default();
+        let tr_en = Tr::for_lang(UiLang::En);
+        let tr_de = Tr::for_lang(UiLang::De);
 
         // Clean universe and snapshot produce no banner and cache the negative result.
         let snap_clean = (meta.clone(), World::default());
         assert_eq!(
-            cache.get_or_compute(1, 1, &universe, Some(&snap_clean)),
+            cache.get_or_compute(1, 1, &universe, Some(&snap_clean), tr_en),
             None
         );
         assert_eq!(cache.compute_count, 1);
 
         // Same revision hits cache.
         assert_eq!(
-            cache.get_or_compute(1, 1, &universe, Some(&snap_clean)),
+            cache.get_or_compute(1, 1, &universe, Some(&snap_clean), tr_en),
             None
         );
         assert_eq!(cache.compute_count, 1);
@@ -2282,7 +2315,7 @@ mod tests {
         // Galaxy revision bump rebuilds banner for missing extensions.
         universe.missing_extensions = vec!["swi".into(), "vro".into()];
         let banner1 = cache
-            .get_or_compute(1, 2, &universe, Some(&snap_clean))
+            .get_or_compute(1, 2, &universe, Some(&snap_clean), tr_en)
             .expect("missing extensions should produce banner")
             .clone();
         assert!(banner1.summary.contains("Missing mod extensions: swi, vro"));
@@ -2291,7 +2324,7 @@ mod tests {
 
         // Repeat frame with same revisions hits cache.
         assert_eq!(
-            cache.get_or_compute(1, 2, &universe, Some(&snap_clean)),
+            cache.get_or_compute(1, 2, &universe, Some(&snap_clean), tr_en),
             Some(&banner1)
         );
         assert_eq!(cache.compute_count, 2);
@@ -2301,15 +2334,21 @@ mod tests {
         world.unmapped_sector_macros = vec!["cluster_999_sector001_macro".into()];
         let snap_unmapped = (meta, world);
         let banner2 = cache
-            .get_or_compute(2, 2, &universe, Some(&snap_unmapped))
+            .get_or_compute(2, 2, &universe, Some(&snap_unmapped), tr_en)
             .expect("unmapped entities should be included in banner")
             .clone();
         assert!(
             banner2
                 .summary
-                .contains("1,234 entities in 1 unmapped sector(s) skipped")
+                .contains("1,234 entities in 1 unmapped sector skipped")
         );
         assert!(banner2.hover_tip.contains("cluster_999_sector001_macro"));
         assert_eq!(cache.compute_count, 3);
+
+        // Switching UI language invalidates cache and recomputes.
+        let _ = cache
+            .get_or_compute(2, 2, &universe, Some(&snap_unmapped), tr_de)
+            .expect("localized banner should still be produced");
+        assert_eq!(cache.compute_count, 4);
     }
 }

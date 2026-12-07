@@ -6,6 +6,7 @@ use map_domain::world::{
     EntityId, LiveObjectKind, SnapshotMeta, TradeDirection, TradeOffer, World,
 };
 
+use crate::i18n::{Tr, UiLang};
 use crate::settings::AppSettings;
 use crate::theme;
 
@@ -52,12 +53,12 @@ pub struct TopBar {
     /// Draft text fields for manual Game & Save directory editing inside Settings.
     pub game_dir_draft: String,
     pub save_dir_draft: String,
-    /// Tracks whether the locale ComboBox inside Settings was open on the
+    /// Tracks whether either language ComboBox inside Settings was open on the
     /// previous frame so clicking an option never dismisses the Settings popover.
-    settings_locale_combo_was_open: bool,
+    settings_combo_was_open: bool,
     settings_was_open: bool,
-    /// Cached `search_universe` results keyed by `(query, snapshot_gen)`.
-    search_cache_key: (String, u64),
+    /// Cached `search_universe` results keyed by `(query, snapshot_gen, ui_lang)`.
+    search_cache_key: Option<(String, u64, UiLang)>,
     cached_search_hits: Vec<SearchHit>,
 }
 
@@ -65,6 +66,7 @@ pub struct TopBar {
 pub struct TopBarResponse {
     pub refresh_clicked: bool,
     pub locale_changed_to: Option<u32>,
+    pub ui_locale_changed: bool,
     pub filter_changed_to: Option<MapFilterMode>,
     pub search_selected: Option<SearchTarget>,
     pub locate_player_clicked: bool,
@@ -88,6 +90,7 @@ pub fn search_universe(
     universe: &Universe,
     world: Option<&World>,
     limit: usize,
+    tr: Tr,
 ) -> Vec<SearchHit> {
     let q = query.trim().to_lowercase();
     if q.is_empty() || limit == 0 {
@@ -125,8 +128,8 @@ pub fn search_universe(
                 .unwrap_or(theme::ACCENT);
             let f_name = sec
                 .faction
-                .map(|fid| crate::colors::faction_name(universe, fid))
-                .unwrap_or("Unclaimed");
+                .map(|fid| crate::colors::faction_name(universe, fid, tr))
+                .unwrap_or(tr.panel_unclaimed);
             let subtitle = if !cluster_name.is_empty() && cluster_name != sec.name {
                 format!("{cluster_name} · {f_name}")
             } else {
@@ -135,7 +138,7 @@ pub fn search_universe(
             hits.push(SearchHit {
                 title: sec.name.clone(),
                 subtitle,
-                badge: "SECTOR",
+                badge: tr.search_badge_sector,
                 accent: f_col,
                 target: SearchTarget::Sector(sec.id),
                 score,
@@ -207,19 +210,53 @@ pub fn search_universe(
                 continue;
             }
 
-            let label = crate::colors::resolve_entity_label_without_code(world, universe, eid);
+            let label =
+                crate::colors::resolve_entity_label_without_code_tr(world, universe, eid, tr);
             let label_lc = label.to_lowercase();
-            let vault_kind_lc = if is_vault {
-                vault_state
-                    .map(|v| v.kind.label().to_lowercase())
-                    .unwrap_or_else(|| "data vault".to_string())
+            let (vault_kind_en_lc, vault_kind_tr_lc) = if is_vault {
+                (
+                    vault_state
+                        .map(|v| v.kind.label().to_lowercase())
+                        .unwrap_or_else(|| "data vault".to_string()),
+                    vault_state
+                        .map(|v| tr.vault_kind(&v.kind).to_lowercase())
+                        .unwrap_or_else(|| tr.vault_data.to_lowercase()),
+                )
             } else {
-                String::new()
+                (String::new(), String::new())
             };
-            let vault_kw_match = is_vault
-                && (vault_kind_lc.contains(&q)
-                    || "data vault".contains(&q)
-                    || "vault".contains(&q));
+            let vault_kw_match = if is_vault {
+                let kind = vault_state
+                    .map(|v| v.kind)
+                    .unwrap_or(map_domain::world::VaultKind::DataVault);
+                let other_kinds: &[map_domain::world::VaultKind] = match kind {
+                    map_domain::world::VaultKind::DataVault => &[
+                        map_domain::world::VaultKind::ErlkingVault,
+                        map_domain::world::VaultKind::TimelinesVault,
+                    ],
+                    map_domain::world::VaultKind::ErlkingVault => &[
+                        map_domain::world::VaultKind::DataVault,
+                        map_domain::world::VaultKind::TimelinesVault,
+                    ],
+                    map_domain::world::VaultKind::TimelinesVault => &[
+                        map_domain::world::VaultKind::DataVault,
+                        map_domain::world::VaultKind::ErlkingVault,
+                    ],
+                };
+                vault_kind_en_lc.contains(&q)
+                    || vault_kind_tr_lc.contains(&q)
+                    || "vault".contains(&q)
+                    || tr.search_keywords_vault().iter().any(|kw| {
+                        let kw_lc = kw.to_lowercase();
+                        let is_other_kind = other_kinds.iter().any(|ok| {
+                            kw_lc == tr.vault_kind(ok).to_lowercase()
+                                || kw_lc == ok.label().to_lowercase()
+                        });
+                        !is_other_kind && kw_lc.contains(&q)
+                    })
+            } else {
+                false
+            };
             let label_match = label_lc.contains(&q) || vault_kw_match;
 
             if !code_match && !label_match {
@@ -239,7 +276,11 @@ pub fn search_universe(
                 }
             } else if is_station && label_lc.starts_with(&q) {
                 88
-            } else if is_vault && (label_lc.starts_with(&q) || vault_kind_lc.starts_with(&q)) {
+            } else if is_vault
+                && (label_lc.starts_with(&q)
+                    || vault_kind_en_lc.starts_with(&q)
+                    || vault_kind_tr_lc.starts_with(&q))
+            {
                 86
             } else if (is_station && code_match) || is_vault {
                 80
@@ -267,7 +308,7 @@ pub fn search_universe(
             let sec_name = universe
                 .sector(sector_id)
                 .map(|s| s.name.as_str())
-                .unwrap_or("Unknown Sector");
+                .unwrap_or(tr.search_unknown_sector);
             let f_col = if is_wreck {
                 theme::WRECK_SLATE
             } else if is_vault {
@@ -289,23 +330,27 @@ pub fn search_universe(
                 sub_parts.push(code);
             }
             if is_vault {
-                sub_parts.push(if vault_opened { "Opened" } else { "Closed" });
+                sub_parts.push(if vault_opened {
+                    tr.search_sub_opened
+                } else {
+                    tr.search_sub_closed
+                });
             } else if is_docked {
-                sub_parts.push("Docked");
+                sub_parts.push(tr.search_sub_docked);
             }
             sub_parts.push(sec_name);
             let subtitle = sub_parts.join(" · ");
 
             let badge = if is_wreck {
-                "WRECK"
+                tr.search_badge_wreck
             } else if is_vault {
-                "VAULT"
+                tr.search_badge_vault
             } else if is_station {
-                "STATION"
+                tr.search_badge_station
             } else if is_docked {
-                "DOCKED"
+                tr.search_badge_docked
             } else {
-                "SHIP"
+                tr.search_badge_ship
             };
 
             entity_hits.push(SearchHit {
@@ -336,23 +381,20 @@ pub fn search_universe(
         hits.extend(entity_hits);
 
         // 2b. Ware Trade Search — stations actively Selling or Buying matching wares
-        hits.extend(search_ware_trades(&q, universe, world));
+        hits.extend(search_ware_trades(&q, universe, world, tr));
     }
 
     // 3. Static landmarks / anomalies / gates
     if q.len() >= 2 {
         for sec in &universe.sectors {
             for obj in &sec.static_objects {
-                let name_lc = obj.name.to_lowercase();
-                if name_lc.contains(&q) {
+                let display_name = tr.format_static_object_name(&obj.name);
+                if obj.name.to_lowercase().contains(&q) || display_name.to_lowercase().contains(&q)
+                {
                     hits.push(SearchHit {
-                        title: obj.name.clone(),
-                        subtitle: format!(
-                            "{} · {}",
-                            crate::renderer::atlas::static_kind_label(&obj.kind),
-                            sec.name
-                        ),
-                        badge: "OBJECT",
+                        title: display_name,
+                        subtitle: format!("{} · {}", tr.static_kind(&obj.kind), sec.name),
+                        badge: tr.search_badge_object,
                         accent: theme::GATE_BLUE,
                         target: SearchTarget::StaticObject {
                             sector: sec.id,
@@ -381,7 +423,7 @@ pub fn search_universe(
 ///    ranked ahead of individual station offers so searching a good immediately
 ///    prompts Buy vs Sell heat map selection.
 /// 2. Individual best Sellers (lowest price first) and Buyers (highest price first).
-fn search_ware_trades(q: &str, universe: &Universe, world: &World) -> Vec<SearchHit> {
+fn search_ware_trades(q: &str, universe: &Universe, world: &World, tr: Tr) -> Vec<SearchHit> {
     if q.len() < 2 || world.trade_offers.is_empty() {
         return Vec::new();
     }
@@ -548,14 +590,6 @@ fn search_ware_trades(q: &str, universe: &Universe, world: &World) -> Vec<Search
             }
         };
 
-    let plural_sectors = |n: usize| -> String {
-        if n == 1 {
-            "1 sector".to_string()
-        } else {
-            format!("{n} sectors")
-        }
-    };
-
     for (idx, s) in summaries.into_iter().take(MAX_WARE_HEATMAPS).enumerate() {
         // Score +2 above individual station offers of the same match tier, while
         // staying below exact sector name matches (100).
@@ -563,18 +597,18 @@ fn search_ware_trades(q: &str, universe: &Universe, world: &World) -> Vec<Search
         let base_tie = ((MAX_WARE_HEATMAPS - idx) as i64) * 100;
 
         let buy_from_sub = if let Some(best) = s.best_sell_price_cents {
-            format!(
-                "Stations selling · {} · best {}",
-                plural_sectors(s.sell_sectors.len()),
-                format_best_price(&s.ware_id, TradeDirection::Sell, best)
+            tr.fmt2(
+                tr.search_stations_selling_best,
+                tr.plural_sectors(s.sell_sectors.len()),
+                format_best_price(&s.ware_id, TradeDirection::Sell, best),
             )
         } else {
-            "Stations selling · No active sellers".to_string()
+            tr.search_stations_selling_none.to_string()
         };
         out.push(SearchHit {
-            title: format!("Buy {} — Heat Map", s.ware_name),
+            title: tr.fmt1(tr.search_buy_heatmap_title, &s.ware_name),
             subtitle: buy_from_sub,
-            badge: "BUY MAP",
+            badge: tr.search_badge_buy_map,
             accent: theme::WARN_AMBER,
             target: SearchTarget::TradeHeatmap {
                 ware_id: s.ware_id.clone(),
@@ -585,18 +619,18 @@ fn search_ware_trades(q: &str, universe: &Universe, world: &World) -> Vec<Search
         });
 
         let sell_to_sub = if let Some(best) = s.best_buy_price_cents {
-            format!(
-                "Stations buying · {} · best {}",
-                plural_sectors(s.buy_sectors.len()),
-                format_best_price(&s.ware_id, TradeDirection::Buy, best)
+            tr.fmt2(
+                tr.search_stations_buying_best,
+                tr.plural_sectors(s.buy_sectors.len()),
+                format_best_price(&s.ware_id, TradeDirection::Buy, best),
             )
         } else {
-            "Stations buying · No active buyers".to_string()
+            tr.search_stations_buying_none.to_string()
         };
         out.push(SearchHit {
-            title: format!("Sell {} — Heat Map", s.ware_name),
+            title: tr.fmt1(tr.search_sell_heatmap_title, &s.ware_name),
             subtitle: sell_to_sub,
-            badge: "SELL MAP",
+            badge: tr.search_badge_sell_map,
             accent: theme::SUCCESS_GREEN,
             target: SearchTarget::TradeHeatmap {
                 ware_id: s.ware_id,
@@ -608,11 +642,12 @@ fn search_ware_trades(q: &str, universe: &Universe, world: &World) -> Vec<Search
     }
 
     let make_hit = |c: TradeCandidate<'_>, rank_tie: i64| -> SearchHit {
-        let station = crate::colors::resolve_entity_label_without_code(world, universe, c.eid);
+        let station =
+            crate::colors::resolve_entity_label_without_code_tr(world, universe, c.eid, tr);
         let sec_name = universe
             .sector(c.sector_id)
             .map(|s| s.name.as_str())
-            .unwrap_or("Unknown Sector");
+            .unwrap_or(tr.search_unknown_sector);
         let price_base = theme::format_credits(c.offer.price_cr_rounded());
         let eval = universe
             .ware_prices
@@ -629,14 +664,20 @@ fn search_ware_trades(q: &str, universe: &Universe, world: &World) -> Vec<Search
         };
         let (badge, accent, stock_txt) = match c.offer.direction {
             TradeDirection::Sell => (
-                "SELLS",
+                tr.search_badge_sells,
                 theme::WARN_AMBER,
-                format!("{} avail", format_money(c.offer.amount.max(0) as u64)),
+                tr.fmt1(
+                    tr.panel_trade_avail_short,
+                    format_money(c.offer.amount.max(0) as u64),
+                ),
             ),
             TradeDirection::Buy => (
-                "BUYS",
+                tr.search_badge_buys,
                 theme::SUCCESS_GREEN,
-                format!("{} req", format_money(c.offer.amount.max(0) as u64)),
+                tr.fmt1(
+                    tr.panel_trade_req_short,
+                    format_money(c.offer.amount.max(0) as u64),
+                ),
             ),
         };
         SearchHit {
@@ -701,6 +742,7 @@ impl TopBar {
         active_game_dir: Option<&map_io::game_path::ResolvedPath>,
         active_save_dir: Option<&map_io::game_path::ResolvedPath>,
         folder_picker_busy: bool,
+        tr: Tr,
     ) -> TopBarResponse {
         let mut resp = TopBarResponse::default();
         let search_id = ui.make_persistent_id("global-omni-search");
@@ -709,7 +751,7 @@ impl TopBar {
         // like a ComboBox dropdown is open — let egui dismiss that dropdown first).
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.settings_open {
-                if !ui.ctx().any_popup_open() && !self.settings_locale_combo_was_open {
+                if !ui.ctx().any_popup_open() && !self.settings_combo_was_open {
                     self.settings_open = false;
                 }
                 resp.consumed_escape = true;
@@ -779,7 +821,11 @@ impl TopBar {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
 
-                        let map_lbl = if show_full_switcher { "2D Map" } else { "2D" };
+                        let map_lbl = if show_full_switcher {
+                            tr.top_2d_map
+                        } else {
+                            tr.top_2d_short
+                        };
                         let map_active = !in_3d_mode;
                         let map_btn = ui.add(
                             egui::Button::new(
@@ -804,18 +850,14 @@ impl TopBar {
                             .corner_radius(CornerRadius::same(5))
                             .min_size(Vec2::new(0.0, 22.0)),
                         );
-                        if map_btn
-                            .on_hover_text("2D Universe Map (Esc from 3D)")
-                            .clicked()
-                            && in_3d_mode
-                        {
+                        if map_btn.on_hover_text(tr.top_2d_tip).clicked() && in_3d_mode {
                             resp.switch_to_2d_clicked = true;
                         }
 
                         let sec_lbl = if show_full_switcher {
-                            "3D Sector"
+                            tr.top_3d_sector
                         } else {
-                            "3D"
+                            tr.top_3d_short
                         };
                         let sec_active = in_3d_mode;
                         let can_enter_3d = in_3d_mode || has_selected_sector;
@@ -846,9 +888,9 @@ impl TopBar {
                             .min_size(Vec2::new(0.0, 22.0)),
                         );
                         let sec_tip = if can_enter_3d {
-                            "3D Sector Holotable (Enter)"
+                            tr.top_3d_tip
                         } else {
-                            "Select a sector on the 2D map first"
+                            tr.top_3d_disabled_tip
                         };
                         if sec_btn
                             .on_hover_text(sec_tip)
@@ -864,9 +906,9 @@ impl TopBar {
 
             // ── Global Omni-Search Input ──────────────────────────────────
             let search_hint = if avail_w >= 1050.0 {
-                "⌕ Search sectors, stations, wares… (/)"
+                tr.search_hint_wide
             } else {
-                "⌕ Search map & wares… (/)"
+                tr.search_hint_compact
             };
             let search_out = ui.add(
                 egui::TextEdit::singleline(&mut self.search_text)
@@ -898,7 +940,7 @@ impl TopBar {
                         .corner_radius(CornerRadius::same(5))
                         .min_size(Vec2::new(22.0, 22.0)),
                     )
-                    .on_hover_text("Clear search")
+                    .on_hover_text(tr.search_clear_tip)
                     .clicked()
             {
                 self.search_text.clear();
@@ -909,8 +951,8 @@ impl TopBar {
             if !in_3d_mode {
                 let filter_active = current_filter != MapFilterMode::Normal;
                 let filter_label = match (filter_active, filter_match_count) {
-                    (true, Some(n)) => format!("{} ({})", current_filter.label(), n),
-                    _ => current_filter.label().to_string(),
+                    (true, Some(n)) => format!("{} ({})", tr.filter_mode(&current_filter), n),
+                    _ => tr.filter_mode(&current_filter).to_string(),
                 };
                 let mut chosen_filter = current_filter;
                 let text = if filter_active {
@@ -928,7 +970,7 @@ impl TopBar {
                     .selected_text(text)
                     .show_ui(ui, |ui| {
                         for mode in MapFilterMode::all() {
-                            ui.selectable_value(&mut chosen_filter, mode, mode.label());
+                            ui.selectable_value(&mut chosen_filter, mode, tr.filter_mode(&mode));
                         }
                     });
                 if chosen_filter != current_filter {
@@ -945,7 +987,7 @@ impl TopBar {
                             .corner_radius(CornerRadius::same(5))
                             .min_size(Vec2::new(22.0, 22.0)),
                         )
-                        .on_hover_text("Clear map filter (1)")
+                        .on_hover_text(tr.top_clear_filter_tip)
                         .clicked()
                 {
                     resp.filter_changed_to = Some(MapFilterMode::Normal);
@@ -982,7 +1024,7 @@ impl TopBar {
                         .corner_radius(CornerRadius::same(6))
                         .min_size(Vec2::new(26.0, 26.0)),
                     )
-                    .on_hover_text("Keyboard shortcuts (?)");
+                    .on_hover_text(tr.top_shortcuts_tip);
                 shortcuts_btn_rect = sc_btn.rect;
                 if sc_btn.clicked() {
                     self.shortcuts_open = !self.shortcuts_open;
@@ -1015,7 +1057,7 @@ impl TopBar {
                         .corner_radius(CornerRadius::same(6))
                         .min_size(Vec2::new(26.0, 26.0)),
                     )
-                    .on_hover_text("Display settings & language");
+                    .on_hover_text(tr.top_settings_tip);
                 settings_btn_rect = set_btn.rect;
                 if set_btn.clicked() {
                     self.settings_open = !self.settings_open;
@@ -1024,7 +1066,7 @@ impl TopBar {
 
                 // Refresh save button (compact icon-only at narrow widths)
                 let refresh_lbl = if show_refresh_label {
-                    "↻ Refresh"
+                    tr.top_refresh
                 } else {
                     "↻"
                 };
@@ -1041,7 +1083,7 @@ impl TopBar {
                         .corner_radius(CornerRadius::same(6))
                         .min_size(Vec2::new(26.0, 26.0)),
                     )
-                    .on_hover_text("Reload latest X4 savegame (R / F5)")
+                    .on_hover_text(tr.top_refresh_tip)
                     .clicked()
                 {
                     resp.refresh_clicked = true;
@@ -1049,6 +1091,11 @@ impl TopBar {
 
                 // Telemetry / Loading / Error status (responsive at narrow widths)
                 if loading {
+                    let load_lbl = if snapshot.is_some() {
+                        tr.top_reloading_save
+                    } else {
+                        tr.top_loading_save
+                    };
                     if show_full_telemetry {
                         egui::Frame::new()
                             .fill(theme::ACCENT_SOFT)
@@ -1060,24 +1107,16 @@ impl TopBar {
                                 // frame hugs its content instead of expanding across the bar.
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        egui::RichText::new(if snapshot.is_some() {
-                                            "Reloading save…"
-                                        } else {
-                                            "Loading save…"
-                                        })
-                                        .size(11.5)
-                                        .color(theme::ACCENT),
+                                        egui::RichText::new(load_lbl)
+                                            .size(11.5)
+                                            .color(theme::ACCENT),
                                     );
                                     ui.add(egui::Spinner::new().size(13.0).color(theme::ACCENT));
                                 });
                             });
                     } else {
                         ui.add(egui::Spinner::new().size(15.0).color(theme::ACCENT))
-                            .on_hover_text(if snapshot.is_some() {
-                                "Reloading save…"
-                            } else {
-                                "Loading save…"
-                            });
+                            .on_hover_text(load_lbl);
                     }
                 } else if let Some(err) = snapshot_error {
                     egui::Frame::new()
@@ -1087,7 +1126,7 @@ impl TopBar {
                         .inner_margin(Margin::symmetric(7, 3))
                         .show(ui, |ui| {
                             let msg = if show_full_telemetry {
-                                "⚠ Save load failed"
+                                tr.top_save_load_failed
                             } else {
                                 "⚠"
                             };
@@ -1100,7 +1139,7 @@ impl TopBar {
                             .on_hover_text(err);
                         });
                 } else if let Some(meta) = snapshot {
-                    let age_txt = format_age(meta.mtime);
+                    let age_txt = format_age(meta.mtime, tr);
                     let money_txt = format!("{} Cr", format_money(meta.player_money));
                     let time_txt = theme::format_game_time(meta.game_time_seconds);
 
@@ -1144,8 +1183,7 @@ impl TopBar {
                             });
                     } else {
                         // Compact live status dot with full telemetry on hover
-                        let tip =
-                            format!("Save: {age_txt}\nCredits: {money_txt}\nPlaytime: {time_txt}");
+                        let tip = tr.fmt3(tr.top_telemetry_hover, &age_txt, &money_txt, &time_txt);
                         egui::Frame::new()
                             .fill(theme::BG_DARK)
                             .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
@@ -1174,7 +1212,7 @@ impl TopBar {
                         } else {
                             "◎".to_string()
                         };
-                        let loc_tip = format!("Jump to player sector: {loc_name}");
+                        let loc_tip = tr.fmt1(tr.top_jump_player_sector_tip, &loc_name);
                         if ui
                             .add(
                                 egui::Button::new(
@@ -1198,9 +1236,9 @@ impl TopBar {
                     }
                 } else if !universe.sectors.is_empty() {
                     let lbl = if show_full_telemetry {
-                        "No save · Set folder"
+                        tr.top_no_save_wide
                     } else {
-                        "Set save"
+                        tr.top_no_save_compact
                     };
                     if ui
                         .add(
@@ -1212,7 +1250,7 @@ impl TopBar {
                             .corner_radius(CornerRadius::same(6))
                             .min_size(Vec2::new(26.0, 24.0)),
                         )
-                        .on_hover_text("No X4 savegame found — click to select your save directory")
+                        .on_hover_text(tr.top_no_save_tip)
                         .clicked()
                     {
                         self.settings_open = true;
@@ -1225,13 +1263,15 @@ impl TopBar {
 
         let screen = ui.ctx().content_rect();
 
-        // ── Floating Omni-Search Results Popover (cached by `(query, snapshot_gen)`) ──
+        // ── Floating Omni-Search Results Popover (cached by `(query, snapshot_gen, ui_lang)`) ──
         if self.search_open && !self.search_text.trim().is_empty() {
-            if self.search_cache_key.0 != self.search_text
-                || self.search_cache_key.1 != snapshot_gen
-            {
-                self.cached_search_hits = search_universe(&self.search_text, universe, world, 16);
-                self.search_cache_key = (self.search_text.clone(), snapshot_gen);
+            let cache_hit = self.search_cache_key.as_ref().is_some_and(|(q, g, lang)| {
+                *q == self.search_text && *g == snapshot_gen && *lang == tr.lang()
+            });
+            if !cache_hit {
+                self.cached_search_hits =
+                    search_universe(&self.search_text, universe, world, 16, tr);
+                self.search_cache_key = Some((self.search_text.clone(), snapshot_gen, tr.lang()));
             }
             let hits = &self.cached_search_hits;
             let mut enter_selected: Option<SearchTarget> = None;
@@ -1275,11 +1315,9 @@ impl TopBar {
                             if hits.is_empty() {
                                 ui.add_space(6.0);
                                 ui.label(
-                                    egui::RichText::new(
-                                        "No matching sectors, stations, ships, or wares.",
-                                    )
-                                    .size(12.0)
-                                    .color(theme::TEXT_MUTED),
+                                    egui::RichText::new(tr.search_no_results)
+                                        .size(12.0)
+                                        .color(theme::TEXT_MUTED),
                                 );
                                 ui.add_space(6.0);
                             } else {
@@ -1420,6 +1458,7 @@ impl TopBar {
             );
             let max_pop_h = (screen.bottom() - pos.y - 20.0).max(220.0);
             let mut locale_combo_open = false;
+            let mut ui_locale_combo_open = false;
             let area = egui::Area::new(egui::Id::unique("settings-popover"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(pos)
@@ -1429,7 +1468,7 @@ impl TopBar {
                         .show(ui, |ui| {
                             ui.set_width(pop_w);
                             ui.label(
-                                egui::RichText::new("Settings & Directories")
+                                egui::RichText::new(tr.settings_title)
                                     .size(13.5)
                                     .strong()
                                     .color(theme::TEXT_PRIMARY),
@@ -1442,15 +1481,15 @@ impl TopBar {
                                 .max_height(max_pop_h - 46.0)
                                 .show(ui, |ui| {
                                     // ── DIRECTORIES ───────────────────────
-                                    theme::section_label(ui, "DIRECTORIES");
+                                    theme::section_label(ui, tr.settings_section_directories);
                                     ui.add_space(4.0);
 
                                     // 1. Game Directory
                                     let (g_badge, g_col) =
-                                        crate::path_source_label(active_game_dir);
+                                        crate::path_source_label(active_game_dir, tr);
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            egui::RichText::new("X4 Game Folder")
+                                            egui::RichText::new(tr.settings_game_folder)
                                                 .size(11.5)
                                                 .strong()
                                                 .color(theme::TEXT_SECONDARY),
@@ -1471,7 +1510,7 @@ impl TopBar {
                                         let ed = ui.add_sized(
                                             [edit_w, 24.0],
                                             egui::TextEdit::singleline(&mut self.game_dir_draft)
-                                                .hint_text("Path to X4 Foundations…")
+                                                .hint_text(tr.settings_game_folder_hint)
                                                 .font(egui::TextStyle::Monospace),
                                         );
                                         if ed.lost_focus()
@@ -1484,7 +1523,7 @@ impl TopBar {
                                             .add_enabled(
                                                 !folder_picker_busy,
                                                 egui::Button::new(
-                                                    egui::RichText::new("Browse…").size(11.5),
+                                                    egui::RichText::new(tr.setup_browse).size(11.5),
                                                 )
                                                 .min_size(Vec2::new(66.0, 24.0)),
                                             )
@@ -1499,7 +1538,8 @@ impl TopBar {
                                                 .add_enabled(
                                                     g_draft_valid,
                                                     egui::Button::new(
-                                                        egui::RichText::new("Apply").size(11.0),
+                                                        egui::RichText::new(tr.settings_apply)
+                                                            .size(11.0),
                                                     )
                                                     .min_size(Vec2::new(48.0, 20.0)),
                                                 )
@@ -1509,7 +1549,7 @@ impl TopBar {
                                             }
                                             if g_nonempty && !g_draft_valid {
                                                 ui.label(
-                                                    egui::RichText::new("Needs 01.cat & 01.dat")
+                                                    egui::RichText::new(tr.settings_needs_archives)
                                                         .size(10.5)
                                                         .color(theme::WARN_AMBER),
                                                 );
@@ -1519,7 +1559,7 @@ impl TopBar {
                                             && ui
                                                 .add(
                                                     egui::Button::new(
-                                                        egui::RichText::new("Reset to Auto")
+                                                        egui::RichText::new(tr.settings_reset_auto)
                                                             .size(10.5)
                                                             .color(theme::TEXT_SECONDARY),
                                                     )
@@ -1535,10 +1575,10 @@ impl TopBar {
 
                                     // 2. Save Directory
                                     let (s_badge, s_col) =
-                                        crate::path_source_label(active_save_dir);
+                                        crate::path_source_label(active_save_dir, tr);
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            egui::RichText::new("X4 Save Folder")
+                                            egui::RichText::new(tr.settings_save_folder)
                                                 .size(11.5)
                                                 .strong()
                                                 .color(theme::TEXT_SECONDARY),
@@ -1558,7 +1598,7 @@ impl TopBar {
                                         let ed = ui.add_sized(
                                             [edit_w, 24.0],
                                             egui::TextEdit::singleline(&mut self.save_dir_draft)
-                                                .hint_text("Path to Egosoft/X4/<id>/save…")
+                                                .hint_text(tr.settings_save_folder_hint)
                                                 .font(egui::TextStyle::Monospace),
                                         );
                                         if ed.lost_focus()
@@ -1571,7 +1611,7 @@ impl TopBar {
                                             .add_enabled(
                                                 !folder_picker_busy,
                                                 egui::Button::new(
-                                                    egui::RichText::new("Browse…").size(11.5),
+                                                    egui::RichText::new(tr.setup_browse).size(11.5),
                                                 )
                                                 .min_size(Vec2::new(66.0, 24.0)),
                                             )
@@ -1586,7 +1626,8 @@ impl TopBar {
                                                 .add_enabled(
                                                     s_draft_valid,
                                                     egui::Button::new(
-                                                        egui::RichText::new("Apply").size(11.0),
+                                                        egui::RichText::new(tr.settings_apply)
+                                                            .size(11.0),
                                                     )
                                                     .min_size(Vec2::new(48.0, 20.0)),
                                                 )
@@ -1596,7 +1637,7 @@ impl TopBar {
                                             }
                                             if s_nonempty && !s_draft_valid {
                                                 ui.label(
-                                                    egui::RichText::new("Folder does not exist")
+                                                    egui::RichText::new(tr.setup_folder_not_exist)
                                                         .size(10.5)
                                                         .color(theme::WARN_AMBER),
                                                 );
@@ -1606,7 +1647,7 @@ impl TopBar {
                                             && ui
                                                 .add(
                                                     egui::Button::new(
-                                                        egui::RichText::new("Reset to Auto")
+                                                        egui::RichText::new(tr.settings_reset_auto)
                                                             .size(10.5)
                                                             .color(theme::TEXT_SECONDARY),
                                                     )
@@ -1622,8 +1663,15 @@ impl TopBar {
                                     ui.separator();
                                     ui.add_space(6.0);
 
-                                    theme::section_label(ui, "GAME LANGUAGE");
-                                    ui.add_space(3.0);
+                                    theme::section_label(ui, tr.settings_section_language);
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(tr.settings_game_language)
+                                            .size(11.5)
+                                            .strong()
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
+                                    ui.add_space(2.0);
                                     let mut chosen = settings.locale;
                                     ui.add_enabled_ui(
                                         !loading && !universe.available_locales.is_empty(),
@@ -1649,44 +1697,89 @@ impl TopBar {
                                         resp.locale_changed_to = Some(chosen);
                                     }
 
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(tr.settings_ui_language)
+                                            .size(11.5)
+                                            .strong()
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
+                                    ui.add_space(2.0);
+                                    let game_lang_name =
+                                        map_io::game_path::locale_display_name(settings.locale);
+                                    let match_game_label =
+                                        tr.fmt1(tr.settings_ui_language_match_game, game_lang_name);
+                                    let selected_ui_text = match settings.ui_locale {
+                                        None => match_game_label.clone(),
+                                        Some(id) => {
+                                            UiLang::from_locale_id(id).native_name().to_string()
+                                        }
+                                    };
+                                    let mut chosen_ui_locale = settings.ui_locale;
+                                    let ui_combo =
+                                        egui::ComboBox::from_id_salt("settings-ui-locale-dropdown")
+                                            .width(pop_w - 16.0)
+                                            .selected_text(selected_ui_text)
+                                            .show_ui(ui, |ui| {
+                                                ui.selectable_value(
+                                                    &mut chosen_ui_locale,
+                                                    None,
+                                                    &match_game_label,
+                                                );
+                                                ui.separator();
+                                                for &lang in UiLang::all() {
+                                                    ui.selectable_value(
+                                                        &mut chosen_ui_locale,
+                                                        Some(lang.locale_id()),
+                                                        lang.native_name(),
+                                                    );
+                                                }
+                                            });
+                                    ui_locale_combo_open = ui_combo.inner.is_some();
+                                    if chosen_ui_locale != settings.ui_locale {
+                                        settings.ui_locale = chosen_ui_locale;
+                                        resp.ui_locale_changed = true;
+                                        ui.ctx().request_repaint();
+                                    }
+
                                     ui.add_space(10.0);
-                                    theme::section_label(ui, "2D UNIVERSE MAP");
+                                    theme::section_label(ui, tr.settings_section_2d_map);
                                     ui.add_space(3.0);
                                     ui.checkbox(
                                         &mut settings.show_map_badges,
-                                        "Show entity count badges",
+                                        tr.settings_show_map_badges,
                                     );
                                     ui.checkbox(
                                         &mut settings.show_cluster_labels,
-                                        "Show cluster names",
+                                        tr.settings_show_cluster_labels,
                                     );
                                     ui.checkbox(
                                         &mut settings.animate_highways,
-                                        "Animate one-way superhighways",
+                                        tr.settings_animate_highways,
                                     );
 
                                     ui.add_space(10.0);
-                                    theme::section_label(ui, "3D SECTOR HOLOTABLE");
+                                    theme::section_label(ui, tr.settings_section_3d_view);
                                     ui.add_space(3.0);
                                     ui.checkbox(
                                         &mut settings.show_3d_starfield,
-                                        "Deep-space starfield & nebula",
+                                        tr.settings_show_3d_starfield,
                                     );
                                     ui.checkbox(
                                         &mut settings.show_3d_grid,
-                                        "Tactical ecliptic grid & sector hex",
+                                        tr.settings_show_3d_grid,
                                     );
                                     ui.checkbox(
                                         &mut settings.show_3d_stems,
-                                        "Vertical 3D elevation drop-lines",
+                                        tr.settings_show_3d_stems,
                                     );
                                     ui.checkbox(
                                         &mut settings.show_3d_gate_labels,
-                                        "Persistent gate destination tags",
+                                        tr.settings_show_3d_gate_labels,
                                     );
                                     ui.checkbox(
                                         &mut settings.show_3d_model_preview,
-                                        "Selected object 3D model preview",
+                                        tr.settings_show_3d_model_preview,
                                     );
 
                                     ui.add_space(8.0);
@@ -1696,9 +1789,9 @@ impl TopBar {
                                         && !meta.game_version.is_empty()
                                     {
                                         ui.label(
-                                            egui::RichText::new(format!(
-                                                "X4 Save Version: v{}",
-                                                meta.game_version
+                                            egui::RichText::new(tr.fmt1(
+                                                tr.settings_save_version,
+                                                &meta.game_version,
                                             ))
                                             .size(11.0)
                                             .color(theme::TEXT_MUTED),
@@ -1707,9 +1800,9 @@ impl TopBar {
                                     if let Some(cfg_path) = crate::settings::settings_file_path() {
                                         ui.add(
                                             egui::Label::new(
-                                                egui::RichText::new(format!(
-                                                    "Config: {}",
-                                                    cfg_path.display()
+                                                egui::RichText::new(tr.fmt1(
+                                                    tr.settings_config_path,
+                                                    cfg_path.display(),
                                                 ))
                                                 .size(10.0)
                                                 .monospace()
@@ -1723,30 +1816,31 @@ impl TopBar {
                         });
                 });
 
-            // Close Settings on click outside UNLESS the locale ComboBox popup or
+            // Close Settings on click outside UNLESS either language ComboBox popup or
             // native OS folder picker is open.
+            let any_combo_open = locale_combo_open || ui_locale_combo_open;
             if ui.input(|i| i.pointer.any_click())
                 && let Some(p) = ui.input(|i| i.pointer.interact_pos())
                 && !settings_btn_rect.contains(p)
                 && !area.response.rect.contains(p)
-                && !locale_combo_open
-                && !self.settings_locale_combo_was_open
+                && !any_combo_open
+                && !self.settings_combo_was_open
                 && !folder_picker_busy
                 && !ui.ctx().any_popup_open()
             {
                 self.settings_open = false;
                 resp.dismissed_popover = true;
             }
-            self.settings_locale_combo_was_open = locale_combo_open;
+            self.settings_combo_was_open = any_combo_open;
             self.settings_was_open = true;
         } else {
-            self.settings_locale_combo_was_open = false;
+            self.settings_combo_was_open = false;
             self.settings_was_open = false;
         }
 
         // ── Keyboard Shortcuts Popover ────────────────────────────────────
         if self.shortcuts_open {
-            let pop_w = 275.0_f32.min((screen.width() - 28.0).max(220.0));
+            let pop_w = 310.0_f32.min((screen.width() - 28.0).max(220.0));
             let pos = Pos2::new(
                 (shortcuts_btn_rect.right() - pop_w).clamp(
                     screen.left() + 10.0,
@@ -1763,7 +1857,7 @@ impl TopBar {
                         .show(ui, |ui| {
                             ui.set_width(pop_w);
                             ui.label(
-                                egui::RichText::new("Keyboard & Mouse Controls")
+                                egui::RichText::new(tr.shortcuts_title)
                                     .size(13.5)
                                     .strong()
                                     .color(theme::TEXT_PRIMARY),
@@ -1773,17 +1867,17 @@ impl TopBar {
                             ui.add_space(6.0);
 
                             let shortcuts = [
-                                ("Ctrl+F / /", "Omni-search (sectors, wares…)"),
-                                ("Esc", "Clear selection / Exit 3D"),
-                                ("Enter", "Open 3D view for sector"),
-                                ("F / 0", "Fit universe map or 3D sector"),
-                                ("T", "3D Top-Down tactical view"),
-                                ("R / F5", "Reload latest X4 save"),
-                                ("1 – 7", "Switch 2D map filter mode"),
-                                ("+ / -", "Zoom map or 3D camera"),
-                                ("L-Drag (3D)", "Orbit sector camera"),
-                                ("R-Drag (3D)", "Pan sector camera"),
-                                ("Dbl-Click Gate", "Jump to destination sector"),
+                                ("Ctrl+F / /", tr.shortcut_desc_search),
+                                ("Esc", tr.shortcut_desc_escape),
+                                ("Enter", tr.shortcut_desc_enter),
+                                ("F / 0", tr.shortcut_desc_fit),
+                                ("T", tr.shortcut_desc_top_down),
+                                ("R / F5", tr.shortcut_desc_refresh),
+                                ("1 – 7", tr.shortcut_desc_filter),
+                                ("+ / -", tr.shortcut_desc_zoom),
+                                (tr.shortcut_key_l_drag, tr.shortcut_desc_orbit),
+                                (tr.shortcut_key_r_drag, tr.shortcut_desc_pan),
+                                (tr.shortcut_key_dbl_click_gate, tr.shortcut_desc_gate_jump),
                             ];
                             egui::Grid::new("shortcuts-grid")
                                 .num_columns(2)
@@ -1907,18 +2001,11 @@ pub fn draw_brand_emblem(ui: &mut egui::Ui) {
     ));
 }
 
-fn format_age(mtime: std::time::SystemTime) -> String {
+fn format_age(mtime: std::time::SystemTime, tr: Tr) -> String {
     let elapsed = std::time::SystemTime::now()
         .duration_since(mtime)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    match elapsed {
-        0..=4 => "just now".to_string(),
-        5..=59 => format!("{}s ago", elapsed),
-        60..=3599 => format!("{}m ago", elapsed / 60),
-        3600..=86399 => format!("{}h ago", elapsed / 3600),
-        _ => format!("{}d ago", elapsed / 86400),
-    }
+        .unwrap_or_default();
+    tr.relative_age(elapsed)
 }
 
 /// Integer thousands separator with commas.
@@ -1969,7 +2056,7 @@ mod tests {
             index_in_cluster: 0,
             cluster_sector_count: 1,
         });
-        let hits = search_universe("argon", &u, None, 10);
+        let hits = search_universe("argon", &u, None, 10, Tr::for_lang(UiLang::En));
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].title, "Argon Prime");
         assert_eq!(hits[0].target, SearchTarget::Sector(SectorId(1)));
@@ -1999,7 +2086,7 @@ mod tests {
             None,
             Some("XYZ-999".into()),
         );
-        let hits = search_universe("xyz-999", &u, Some(&w), 10);
+        let hits = search_universe("xyz-999", &u, Some(&w), 10, Tr::for_lang(UiLang::En));
         assert_eq!(hits.len(), 1);
         assert_eq!(
             hits[0].target,
@@ -2093,7 +2180,8 @@ mod tests {
             }],
         );
 
-        let hits = search_universe("hull parts", &u, Some(&w), 10);
+        let tr = Tr::for_lang(UiLang::En);
+        let hits = search_universe("hull parts", &u, Some(&w), 10, tr);
         // 2 heat map prompts (Buy & Sell) + 3 live station offers = 5 hits
         assert_eq!(hits.len(), 5);
         // First two hits prompt the user with Buy & Sell heat map options
@@ -2168,7 +2256,7 @@ mod tests {
             amount: 55,
             is_supply: false,
         });
-        let unpriced_hits = search_universe("unpriced ware", &u, Some(&w), 10);
+        let unpriced_hits = search_universe("unpriced ware", &u, Some(&w), 10, tr);
         assert_eq!(unpriced_hits.len(), 3);
         assert_eq!(unpriced_hits[0].badge, "BUY MAP");
         assert_eq!(
@@ -2201,11 +2289,18 @@ mod tests {
     fn format_age_buckets() {
         use std::time::{Duration, SystemTime};
         let now = SystemTime::now();
-        assert_eq!(format_age(now), "just now");
-        assert_eq!(format_age(now - Duration::from_secs(30)), "30s ago");
-        assert_eq!(format_age(now - Duration::from_secs(120)), "2m ago");
-        assert_eq!(format_age(now - Duration::from_secs(2 * 3600)), "2h ago");
-        assert_eq!(format_age(now - Duration::from_secs(3 * 86400)), "3d ago");
+        let tr = Tr::for_lang(UiLang::En);
+        assert_eq!(format_age(now, tr), "just now");
+        assert_eq!(format_age(now - Duration::from_secs(30), tr), "30s ago");
+        assert_eq!(format_age(now - Duration::from_secs(120), tr), "2m ago");
+        assert_eq!(
+            format_age(now - Duration::from_secs(2 * 3600), tr),
+            "2h ago"
+        );
+        assert_eq!(
+            format_age(now - Duration::from_secs(3 * 86400), tr),
+            "3d ago"
+        );
     }
 
     #[test]
@@ -2295,7 +2390,8 @@ mod tests {
             Some("NPC-888".into()),
         );
 
-        let hits = search_universe("ar", &u, Some(&w), 16);
+        let tr = Tr::for_lang(UiLang::En);
+        let hits = search_universe("ar", &u, Some(&w), 16, tr);
         assert!(
             hits.iter().any(|h| h.target
                 == SearchTarget::LiveEntity {
@@ -2313,15 +2409,15 @@ mod tests {
             "station 'AR Core Shipyard' must not be dropped among 1,200+ matching ships"
         );
 
-        let wreck_hits = search_universe("WRK-001", &u, Some(&w), 8);
+        let wreck_hits = search_universe("WRK-001", &u, Some(&w), 8, tr);
         assert_eq!(wreck_hits.len(), 1);
         assert_eq!(wreck_hits[0].badge, "WRECK");
 
-        let docked_player = search_universe("PLY-777", &u, Some(&w), 8);
+        let docked_player = search_universe("PLY-777", &u, Some(&w), 8, tr);
         assert_eq!(docked_player.len(), 1);
         assert_eq!(docked_player[0].badge, "DOCKED");
 
-        let docked_npc = search_universe("NPC-888", &u, Some(&w), 8);
+        let docked_npc = search_universe("NPC-888", &u, Some(&w), 8, tr);
         assert!(docked_npc.is_empty());
     }
 
@@ -2389,7 +2485,8 @@ mod tests {
             },
         );
 
-        let hits = search_universe("vault", &u, Some(&w), 12);
+        let tr = Tr::for_lang(UiLang::En);
+        let hits = search_universe("vault", &u, Some(&w), 12, tr);
         assert_eq!(hits.len(), 2);
         // Closed vault ranks ahead of opened vault.
         assert_eq!(
@@ -2414,13 +2511,233 @@ mod tests {
         assert_eq!(hits[1].accent, theme::VAULT_OPENED);
         assert_eq!(hits[1].subtitle, "LHT-192 · Opened · Windfall III");
 
-        let erlking_hits = search_universe("erlking", &u, Some(&w), 8);
+        let erlking_hits = search_universe("erlking", &u, Some(&w), 8, tr);
         assert_eq!(erlking_hits.len(), 1);
         assert_eq!(erlking_hits[0].title, "Erlking Vault");
 
-        let code_hits = search_universe("LHT-192", &u, Some(&w), 8);
+        let code_hits = search_universe("LHT-192", &u, Some(&w), 8, tr);
         assert_eq!(code_hits.len(), 1);
         assert_eq!(code_hits[0].badge, "VAULT");
         assert_eq!(code_hits[0].score, 98);
+    }
+
+    fn find_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+        fn visit(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::epaint::Shape::Text(ts) => {
+                    if ts.galley.text() == needle {
+                        let r = ts.galley.rect.translate(ts.pos.to_vec2());
+                        return Some(r.center());
+                    }
+                    None
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| visit(s, needle)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|cs| visit(&cs.shape, needle))
+    }
+
+    #[test]
+    fn settings_ui_locale_dropdown_switches_none_to_some_to_none_without_reloading_universe() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1280.0, 900.0));
+        let u = Universe::default();
+        let mut settings = AppSettings::default(); // locale = 44 (English), ui_locale = None
+        let mut bar = TopBar {
+            settings_open: true,
+            ..Default::default()
+        };
+
+        let run_frame = |bar: &mut TopBar,
+                         settings: &mut AppSettings,
+                         events: Vec<egui::Event>,
+                         sim_time: f64|
+         -> (TopBarResponse, egui::FullOutput) {
+            let eff = settings.effective_ui_locale(settings.locale);
+            let tr = Tr::for_locale(eff);
+            let mut resp = TopBarResponse::default();
+            let raw = egui::RawInput {
+                focused: true,
+                time: Some(sim_time),
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::Panel::top("top_bar_ui_locale_test").show(ui, |ui| {
+                    resp = bar.show(
+                        ui,
+                        &u,
+                        None,
+                        None,
+                        1,
+                        None,
+                        false,
+                        false,
+                        false,
+                        MapFilterMode::Normal,
+                        None,
+                        settings,
+                        None,
+                        None,
+                        false,
+                        tr,
+                    );
+                });
+            });
+            out.textures_delta.clear();
+            (resp, out)
+        };
+
+        let click = |bar: &mut TopBar,
+                     settings: &mut AppSettings,
+                     pos: egui::Pos2,
+                     t: &mut f64|
+         -> (TopBarResponse, egui::FullOutput) {
+            *t += 0.05;
+            let _ = run_frame(
+                bar,
+                settings,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                *t,
+            );
+            *t += 0.05;
+            run_frame(
+                bar,
+                settings,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                *t,
+            )
+        };
+
+        let mut t = 0.0;
+        let mut last_out = run_frame(&mut bar, &mut settings, vec![], t).1;
+        for _ in 0..3 {
+            t += 0.1;
+            last_out = run_frame(&mut bar, &mut settings, vec![], t).1;
+        }
+
+        // 1. Open the Interface language combo ("Match game language (English)")
+        let combo_pos = find_text_center(&last_out.shapes, "Match game language (English)")
+            .expect("interface language dropdown button should be rendered");
+        let _ = click(&mut bar, &mut settings, combo_pos, &mut t);
+        t += 0.05;
+        let _ = run_frame(&mut bar, &mut settings, vec![], t);
+
+        // Locate "Deutsch" inside the opened combo popup and select it.
+        t += 0.05;
+        let (_, popup_out) = run_frame(&mut bar, &mut settings, vec![], t);
+        let de_pos = find_text_center(&popup_out.shapes, "Deutsch")
+            .expect("Deutsch option should be visible in Interface language dropdown");
+        let (resp_de, _) = click(&mut bar, &mut settings, de_pos, &mut t);
+
+        assert_eq!(settings.ui_locale, Some(49));
+        assert!(resp_de.ui_locale_changed);
+        assert_eq!(
+            resp_de.locale_changed_to, None,
+            "switching Interface language must NOT trigger universe reload"
+        );
+        assert!(
+            bar.settings_open,
+            "selecting Interface language must not dismiss Settings popover"
+        );
+
+        // 2. Re-open the Interface language combo (now showing "Deutsch") and switch back to Match game language (None).
+        t += 0.1;
+        let (_, settled_out) = run_frame(&mut bar, &mut settings, vec![], t);
+        let de_btn_pos = find_text_center(&settled_out.shapes, "Deutsch")
+            .expect("selected Deutsch dropdown button should be visible");
+        let _ = click(&mut bar, &mut settings, de_btn_pos, &mut t);
+        t += 0.05;
+        let (_, popup_out2) = run_frame(&mut bar, &mut settings, vec![], t);
+        let match_pos = find_text_center(&popup_out2.shapes, "Match game language (English)")
+            .expect("Match game language option should be visible in reopened dropdown");
+        let (resp_match, _) = click(&mut bar, &mut settings, match_pos, &mut t);
+
+        assert_eq!(settings.ui_locale, None);
+        assert!(resp_match.ui_locale_changed);
+        assert_eq!(resp_match.locale_changed_to, None);
+    }
+
+    #[test]
+    fn top_bar_renders_cleanly_across_locales_and_invalidates_search_cache_on_ui_lang() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1280.0, 720.0));
+        let mut u = Universe::default();
+        u.sectors.push(Sector {
+            id: SectorId(1),
+            name: "Argon Prime".into(),
+            map_position: glam::Vec2::ZERO,
+            faction: None,
+            static_objects: vec![],
+            cluster_id: None,
+            index_in_cluster: 0,
+            cluster_sector_count: 1,
+        });
+        let mut settings = AppSettings::default();
+        let mut bar = TopBar {
+            search_text: "argon".into(),
+            search_open: true,
+            ..Default::default()
+        };
+
+        for (i, &lang) in [UiLang::En, UiLang::De, UiLang::Ru, UiLang::Ja, UiLang::ZhCn]
+            .iter()
+            .enumerate()
+        {
+            settings.ui_locale = Some(lang.locale_id());
+            let eff = settings.effective_ui_locale(settings.locale);
+            crate::theme::apply_fonts_for_locale(&ctx, eff);
+            let tr = Tr::for_locale(eff);
+            let raw = egui::RawInput {
+                focused: true,
+                time: Some((i as f64) * 0.1),
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::Panel::top("top_bar_locale_render_test").show(ui, |ui| {
+                    let _ = bar.show(
+                        ui,
+                        &u,
+                        None,
+                        None,
+                        1,
+                        None,
+                        false,
+                        false,
+                        true,
+                        MapFilterMode::Vaults,
+                        Some(3),
+                        &mut settings,
+                        None,
+                        None,
+                        false,
+                        tr,
+                    );
+                });
+            });
+            out.textures_delta.clear();
+            assert_eq!(
+                bar.search_cache_key.as_ref().map(|(_, _, l)| *l),
+                Some(lang),
+                "search cache key must track active UiLang"
+            );
+            assert_eq!(bar.cached_search_hits.len(), 1);
+        }
     }
 }

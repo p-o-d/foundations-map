@@ -20,6 +20,31 @@ use map_domain::world::{SnapshotMeta, World};
 use map_io::game_path::{self, ResolvedPath};
 use map_io::save_parser::FactionOverrides;
 
+/// Structured error state for static galaxy loading so UI language switches
+/// immediately re-translate any visible onboarding/error banner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GameLoadError {
+    ConfiguredDirMissingArchives(PathBuf),
+    SelectedDirMissingArchives(PathBuf),
+    ParseGalaxyFailed { dir: PathBuf, error: String },
+}
+
+impl GameLoadError {
+    pub fn format(&self, tr: crate::i18n::Tr) -> String {
+        match self {
+            Self::ConfiguredDirMissingArchives(path) => {
+                tr.fmt1(tr.err_configured_game_dir_missing, path.display())
+            }
+            Self::SelectedDirMissingArchives(path) => {
+                tr.fmt1(tr.err_selected_dir_missing_archives, path.display())
+            }
+            Self::ParseGalaxyFailed { dir, error } => {
+                tr.fmt2(tr.err_parse_galaxy_failed, dir.display(), error)
+            }
+        }
+    }
+}
+
 /// Message produced by the background save-parser thread, tagged with a
 /// monotonic `generation` ID so stale results from earlier game/save/locale
 /// switches are safely discarded.
@@ -157,9 +182,8 @@ fn main() -> eframe::Result<()> {
                 );
                 (
                     Universe::default(),
-                    Some(format!(
-                        "Configured game directory is missing 01.cat / 01.dat: {}",
-                        configured.display()
+                    Some(GameLoadError::ConfiguredDirMissingArchives(
+                        configured.clone(),
                     )),
                 )
             } else {
@@ -310,7 +334,7 @@ pub fn load_universe_from_dir_with_options(
     profile_dir: Option<&Path>,
     active_extensions: Option<&[String]>,
     galaxy_macro: Option<&str>,
-) -> (Universe, Option<String>) {
+) -> (Universe, Option<GameLoadError>) {
     eprintln!(
         "[map] Loading game from: {:?} (locale={}, profile={:?}, exts={:?}, galaxy={:?})",
         game_dir,
@@ -331,12 +355,18 @@ pub fn load_universe_from_dir_with_options(
             (universe, None)
         }
         Err(e) => {
-            let msg = format!(
-                "Failed to parse galaxy data from {}: {e:?}",
+            let error = format!("{e:?}");
+            eprintln!(
+                "[map] Failed to parse galaxy data from {}: {error}",
                 game_dir.display()
             );
-            eprintln!("[map] {msg}");
-            (Universe::default(), Some(msg))
+            (
+                Universe::default(),
+                Some(GameLoadError::ParseGalaxyFailed {
+                    dir: game_dir.to_path_buf(),
+                    error,
+                }),
+            )
         }
     }
 }
@@ -514,13 +544,18 @@ pub fn spawn_save_parse(
 }
 
 /// Convenience helper for UI display of resolved path source badges.
-pub fn path_source_label(resolved: Option<&ResolvedPath>) -> (&'static str, egui::Color32) {
-    match resolved.map(|r| r.source) {
-        Some(game_path::PathSource::Manual) => ("CUSTOM", theme::ACCENT),
-        Some(game_path::PathSource::EnvVar) => ("ENV", theme::GATE_GREEN),
-        Some(game_path::PathSource::AutoDetected) => ("AUTO", theme::SUCCESS_GREEN),
-        None => ("NOT FOUND", theme::WARN_AMBER),
-    }
+pub fn path_source_label(
+    resolved: Option<&ResolvedPath>,
+    tr: crate::i18n::Tr,
+) -> (&'static str, egui::Color32) {
+    let source = resolved.map(|r| r.source);
+    let color = match source {
+        Some(game_path::PathSource::Manual) => theme::ACCENT,
+        Some(game_path::PathSource::EnvVar) => theme::GATE_GREEN,
+        Some(game_path::PathSource::AutoDetected) => theme::SUCCESS_GREEN,
+        None => theme::WARN_AMBER,
+    };
+    (tr.path_source_opt(source), color)
 }
 
 #[cfg(test)]

@@ -204,12 +204,16 @@ pub fn faction_color(universe: &Universe, id: FactionId) -> egui::Color32 {
     egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2])
 }
 
-pub fn faction_name(universe: &Universe, id: FactionId) -> &str {
-    universe
-        .faction_table
-        .get(&id)
-        .map(|m| m.display_name.as_str())
-        .unwrap_or("Unknown")
+pub fn faction_name(universe: &Universe, id: FactionId, tr: crate::i18n::Tr) -> &str {
+    let is_ownerless = universe.faction_strings.get("ownerless").copied() == Some(id);
+    match universe.faction_table.get(&id) {
+        Some(m) if is_ownerless && m.display_name.eq_ignore_ascii_case("Ownerless") => {
+            tr.fallback_ownerless
+        }
+        Some(m) => m.display_name.as_str(),
+        None if is_ownerless => tr.fallback_ownerless,
+        None => tr.fallback_unknown,
+    }
 }
 
 /// Resolve a raw location string from `SnapshotMeta.player_location_name`
@@ -520,6 +524,7 @@ fn compose_body(
     universe: &map_domain::universe::Universe,
     eid: map_domain::world::EntityId,
     macro_name: &str,
+    tr: crate::i18n::Tr,
 ) -> String {
     // A literal (non-ref) save name is a player-assigned custom name: show it
     // alone, exactly as the game does. Any string containing `{` (including
@@ -557,15 +562,15 @@ fn compose_body(
     } else if is_vault {
         let body = resolve_class_name(world, universe, eid, macro_name).unwrap_or_else(|| {
             if let Some(vs) = world.vault_state_of(eid) {
-                vs.kind.label().to_string()
+                tr.vault_kind(&vs.kind).to_string()
             } else {
                 let m = macro_name.to_ascii_lowercase();
                 if m.contains("erlking") {
-                    "Erlking Vault".to_string()
+                    tr.vault_erlking.to_string()
                 } else if m.contains("timelines") {
-                    "Timelines Vault".to_string()
+                    tr.vault_timelines.to_string()
                 } else {
-                    "Data Vault".to_string()
+                    tr.vault_data.to_string()
                 }
             }
         });
@@ -606,16 +611,17 @@ fn compose_body(
 /// the 3D hover tooltip. Returns `"<composed name> (CODE)"`, or the composed
 /// name alone when no code is known. Empty string when the entity id is
 /// unknown to the World.
-pub fn resolve_entity_label(
+pub fn resolve_entity_label_tr(
     world: &map_domain::world::World,
     universe: &map_domain::universe::Universe,
     eid: map_domain::world::EntityId,
+    tr: crate::i18n::Tr,
 ) -> String {
     if !world.names.contains_key(&eid) {
         return String::new();
     }
     let macro_name = world.names.get(&eid).cloned().unwrap_or_default();
-    let body = compose_body(world, universe, eid, &macro_name);
+    let body = compose_body(world, universe, eid, &macro_name, tr);
     match world.codes.get(&eid) {
         Some(code) => format!("{body} ({code})"),
         None => body,
@@ -624,16 +630,47 @@ pub fn resolve_entity_label(
 
 /// Resolve the composed label without the trailing `(CODE)`. Used by callers
 /// that render the code on its own line.
-pub fn resolve_entity_label_without_code(
+pub fn resolve_entity_label_without_code_tr(
     world: &map_domain::world::World,
     universe: &map_domain::universe::Universe,
     eid: map_domain::world::EntityId,
+    tr: crate::i18n::Tr,
 ) -> String {
     if !world.names.contains_key(&eid) {
         return String::new();
     }
     let macro_name = world.names.get(&eid).cloned().unwrap_or_default();
-    compose_body(world, universe, eid, &macro_name)
+    compose_body(world, universe, eid, &macro_name, tr)
+}
+
+/// English-default convenience wrapper preserved for existing unit tests.
+#[cfg(test)]
+pub fn resolve_entity_label(
+    world: &map_domain::world::World,
+    universe: &map_domain::universe::Universe,
+    eid: map_domain::world::EntityId,
+) -> String {
+    resolve_entity_label_tr(
+        world,
+        universe,
+        eid,
+        crate::i18n::Tr::for_lang(crate::i18n::UiLang::En),
+    )
+}
+
+/// English-default convenience wrapper preserved for existing unit tests.
+#[cfg(test)]
+pub fn resolve_entity_label_without_code(
+    world: &map_domain::world::World,
+    universe: &map_domain::universe::Universe,
+    eid: map_domain::world::EntityId,
+) -> String {
+    resolve_entity_label_without_code_tr(
+        world,
+        universe,
+        eid,
+        crate::i18n::Tr::for_lang(crate::i18n::UiLang::En),
+    )
 }
 
 #[cfg(test)]
